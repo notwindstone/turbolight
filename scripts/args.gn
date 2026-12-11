@@ -1,0 +1,6 @@
+is_debug = false
+target_cpu = "x64"
+dcheck_always_on = false
+symbol_level = 0
+v8_enable_disassembler = true
+v8_enable_object_print = true

@@ -1,0 +1,205 @@
+# Turbolight
+
+Turbolight targets the code quality of a warmed V8 top tier on the first
+invocation of strict JavaScript. TypeScript supplies predictions. JavaScript
+semantics, including observable side effects on a failed prediction, are the
+contract. No representative execution or production training run is required.
+
+## Target system
+
+```text
+build host
+  TypeScript program + checker
+    ├─ strict JavaScript + source mapping ──→ V8 parser → Ignition bytecode
+    └─ typed operation sites and allocations ────────────────┘
+                          ↓ bind and verify
+             annotated bytecode + function summaries
+                          ↓
+              TurboFan → Turboshaft → native code
+                          ↓
+                 versioned application image
+                          ↓
+deployment
+  validate → instantiate contexts and layouts → install native entries
+                    ↕                                ↓ deopt
+              V8 runtime and GC ←──────────────── Ignition
+```
+
+The host owns speculation, optimization, instruction selection and linking.
+Use V8's bytecode as the common executable IR. Bind the typed frontend records
+to that IR before building the optimizing graph. This keeps one definition of
+evaluation order, exception handling, live registers and interpreter resume
+positions. Let V8 build SSA. Avoid maintaining a second JS implementation in
+the TypeScript frontend.
+
+The deployed engine needs the object model, builtins, GC, stack walking,
+exception handling, loader, deoptimizer, interpreter and parser/bytecode
+generator for dynamic code. Ship no Sparkplug, Maglev, TurboFan, tiering
+scheduler or optimization profiling. Audit feedback-vector users individually.
+Separate state required by interpreter operations and closures from counters,
+type recording and IC training. Use feedback-independent handlers where needed.
+Build-time tools may still need the optimizer to generate builtins.
+
+Treat this as a separate build target. Move artifact decoding and installation
+out of the compiler library before removing that dependency. Verify the link
+map, binary size and runtime behavior. Disabling tiers in d8 is only a test
+configuration. A loader must be able to install validated native code with
+write/execute separation even when runtime code generation is forbidden.
+
+## Binding predictions to execution
+
+* Identify a module by its content and compilation settings, a function by
+  its lexical declaration within the module, and a frontend site by its
+  source span and operation. Spans use zero-based UTF-16 offsets with an
+  exclusive end. Names are for diagnostics.
+* Map emitted JS positions back to TypeScript. Within the exact bytecode body,
+  check the opcode, operands, property key and applicable source range. Address
+  a bound site by function ID, bytecode identity and bytecode offset. Omit
+  ambiguous or eliminated sites. Traversal ordinals cannot account for
+  constant folding, lowering or duplicated code.
+* Keep declared types, speculative representations and proven facts distinct.
+  A type assertion cannot remove a guard. A dominating check or a validated
+  dependency can. Kill facts across effects that can invalidate them.
+* Feed bound facts directly to graph construction and specialization.
+  Do not fabricate a profiled feedback vector. Unsupported sites retain
+  generic semantics. Report missed specializations with source spans, the
+  failed assumption and the chosen fallback at build time.
+
+### Shapes and numbers
+
+Predict layouts from allocation sites, including initialization order,
+prototype, elements kind and property attributes. An interface describes
+accessible fields. It does not specify their physical order or exclude extra
+keys. Prefer one guarded layout, then a small set of alternatives where
+worthwhile. Reordered or extra fields can take a generic path without forcing
+a dictionary conversion. Accessors, proxies and unknown mutations require
+ordinary JS behavior.
+
+For [milestone 1](benchmarks/milestone1/fixture.ts), validate the captured
+receiver and resolve the real Map and field descriptor in each isolate.
+Only then use the field offset for `outer.value`. The current Double layout
+uses a mutable HeapNumber. Keep arithmetic in float64, preserve NaN and
+negative zero, and respect representation, constness and write barriers on
+stores. Register invalidation dependencies even for descriptor changes that
+can occur without changing Map identity. Never serialize a heap address as
+the layout contract. The local `inner` should become two scalar values with
+no heap allocation in the loop.
+
+### Beyond inlining
+
+Compute summaries to a fixed point across recursive call groups. Track each
+parameter's field reads and writes, return aliases, publication to heap or
+closures, identity observations, exceptions and reentrant calls. Unknown
+targets conservatively escape. Guard specialized call targets and invalidate
+dependent code when assumptions change.
+
+A non-escaping argument still needs a compatible calling convention. Start
+with a non-inlined, read-only helper taking scalar fields through a specialized
+entry. Retain the normal JS entry. Handle aliases and mutation explicitly
+before extending this to writable arguments. Materialize on paths that publish
+the object. Both caller and callee frame states must reconstruct one shared
+object per virtual identity, including on exceptions and deoptimization.
+Consider stack slots for aggregates only with precise tagged root maps and
+a proof that no heap reference can outlive the frame.
+
+Keep moving GC initially. Use stable identity hashes and identity comparison
+for object Map keys, with JS SameValueZero semantics for all keys. An address
+hash requires stability through promotion and compaction or a relocation
+protocol. Evaluate pinning or non-moving spaces separately using Map-heavy
+and allocation-heavy workloads, pause time, throughput, locality, fragmentation
+and peak memory. Scalar replacement needs neither stable addresses nor a
+different collector.
+
+## Image and control transfers
+
+The target image contains a versioned engine/build and CPU contract, function
+table, bytecode and constants, context and shape recipes, native instructions,
+symbolic relocations, guards and dependencies, GC safepoints, exception
+tables, source locations and deopt translations. Validate bounds, build
+compatibility and references before installation. Resolve builtins, constants
+and layout dependencies in the destination isolate. Reject corrupt or
+incompatible images. With valid bytecode and an unavailable specialization,
+keep the interpreter entry. Treat native artifacts as trusted executable input.
+
+Native and interpreted functions can call each other. On guard failure,
+reconstruct interpreter frames, registers, virtual objects and the correct
+continuation without repeating effects. Retire the failed entry and remain
+in Ignition. No recompilation follows. Dynamic eval, Function constructors
+and runtime-only imports use Ignition. An import may resolve to an already
+compiled module. Preserve scope, module initialization and exception semantics.
+
+## Implementation checkpoints
+
+1. **Current prototype.** [The frontend](compiler/ts-hints/frontend.mjs)
+   generates JS and a versioned source-level prediction table from one
+   checked TS program. [The driver](compiler/ts-hints/compile.mjs) instantiates
+   a trusted factory in d8 and emits one cold closure. The temporary
+   [legacy adapter](compiler/ts-hints/extract_hints.mjs) still targets
+   [name-based V8 hints](v8/src/compiler/turbolight-hints.cc). The
+   [x64 serializer](v8/src/compiler/turbolight-aot.cc) needs matching JS and
+   closure setup in a fresh process. The runtime still contains JIT and
+   feedback machinery.
+2. **Bind sites.** Replace the text bridge with verified bytecode bindings.
+   Test duplicate names, folded operators and different receivers sharing
+   a key. Measure missed sites as well as native code quality.
+3. **Own the image.** Package bytecode and module instantiation, extend
+   relocations and frame translations, and test multiple functions, changed
+   shapes, GC and deopt after visible writes across processes.
+4. **Separate deployment.** Split host and runtime builds, remove tiering
+   and profiling, then test dynamic code and native/interpreter transitions.
+5. **Extend escape analysis.** Gate the first scalar call specialization on
+   differential tests for aliasing, side effects, GC and identity after deopt.
+
+Run `bash compiler/ts-hints/verify_native_artifact.sh` for the process boundary.
+Use `verify_milestone1.sh` and `verify_outer_value.sh` in the same directory
+for focused code-generation checks. Compare identical inputs and observable
+state against Ignition, warmed same-revision V8, Node and Bun. Report compiler
+and load time separately from first-call and warmed throughput. Check emitted
+loads, stores and allocations alongside timings. Record versions and use
+multiple independent runs before drawing performance conclusions.
+
+## Running the current compiler
+
+From the repository root with the patched d8 built, TypeScript installed
+under `compiler/ts-hints` and the local Node toolchain available, choose a new
+output directory and run the following.
+
+```sh
+node_bin=tools/node-v26.15.0-linux-x64/bin/node
+"$node_bin" compiler/ts-hints/compile.mjs benchmarks/milestone1/fixture.ts \
+  makeMilestoneFixture run '[1.25]' build-m1
+v8/out/x64.release/d8 --no-sparkplug --no-maglev --no-turbofan \
+  --module build-m1/load.mjs -e '
+    const f = app.makeMilestoneFixture(1.25);
+    Turbolight.loadAot(f.run, globalThis.arguments[0]);
+    print(f.run(1000, 0.01), f.outer.value, Turbolight.isOptimized(f.run));
+  ' -- build-m1/entry.aot
+```
+
+The driver accepts a standalone TS module, exported factory name, own
+function-valued property, JSON array of factory arguments and output directory.
+Use trusted code only. Both module initialization and the factory execute
+during compilation. The driver never invokes the selected closure for warmup.
+Recreate the same initialization at load time. Native code generation is
+currently tested for the milestone pattern and is limited by the serializer.
+
+* `module.mjs` is the ES module emitted by TypeScript. `load.mjs` makes its
+  exports available to d8 as `app`. Keep harness objects out of the module.
+  Even a helper descriptor such as `{ value: true }` can change the allocation
+  history for the fixture's `{ value: 0.5 }` and defeat Double specialization.
+* `module.ir.json` and `module.mjs.map` are build diagnostics. The map embeds
+  the original source. IR v1 covers named function declarations, simple numeric
+  object literals, selected arithmetic and comparisons, property reads and
+  simple property assignments. The adapter omits duplicate declaration names.
+  V8 still receives temporary text predictions. It does not read the JSON
+  or source map at runtime.
+* `entry.aot` is the native artifact for the selected closure. The example
+  needs both JS files and this artifact.
+
+Run `"$node_bin" --test compiler/ts-hints/frontend.test.mjs` to test prediction
+collection and lowering. Run `bash benchmarks/milestone1/compare_native.sh`
+to compare the same emitted module in three fresh processes per engine.
+First-call timing covers one million loop iterations after loading. Each
+process then reports the median of seven ten-million-iteration calls. The
+script checks results and final state across engines and verifies the native
+tier after each AOT call. These measurements exclude startup, build and load.

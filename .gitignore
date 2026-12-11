@@ -1,0 +1,10 @@
+/v8/
+/tools/
+/logs/
+/.cipd/
+/.gclient_*
+/.gcs_entries
+/build-*/
+node_modules/
+*.hints
+*.aot

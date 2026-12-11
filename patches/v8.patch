@@ -1,0 +1,2571 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index 066e2b89..d0d00845 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -4367,6 +4367,8 @@ v8_header_set("v8_internal_headers") {
+     "src/compiler/branch-elimination.h",
+     "src/compiler/bytecode-analysis.h",
+     "src/compiler/bytecode-graph-builder.h",
++    "src/compiler/turbolight-aot.h",
++    "src/compiler/turbolight-hints.h",
+     "src/compiler/bytecode-liveness-map.h",
+     "src/compiler/checkpoint-elimination.h",
+     "src/compiler/code-assembler-compilation-job.h",
+@@ -6030,6 +6032,8 @@ v8_compiler_sources = [
+   "src/compiler/branch-elimination.cc",
+   "src/compiler/bytecode-analysis.cc",
+   "src/compiler/bytecode-graph-builder.cc",
++  "src/compiler/turbolight-aot.cc",
++  "src/compiler/turbolight-hints.cc",
+   "src/compiler/bytecode-liveness-map.cc",
+   "src/compiler/c-linkage.cc",
+   "src/compiler/checkpoint-elimination.cc",
+diff --git a/src/codegen/assembler.cc b/src/codegen/assembler.cc
+index 68debaf4..fed962aa 100644
+--- a/src/codegen/assembler.cc
++++ b/src/codegen/assembler.cc
+@@ -42,6 +42,7 @@
+ 
+ #include "src/base/unique-array.h"
+ #include "src/codegen/assembler-inl.h"
++#include "src/compiler/turbolight-aot.h"
+ #include "src/deoptimizer/deoptimizer.h"
+ #include "src/diagnostics/disassembler.h"
+ #include "src/execution/isolate.h"
+@@ -58,7 +59,8 @@ AssemblerOptions AssemblerOptions::Default(Isolate* isolate) {
+   const bool serializer = isolate->serializer_enabled();
+   const bool generating_embedded_builtin =
+       isolate->IsGeneratingEmbeddedBuiltins();
+-  options.record_reloc_info_for_serialization = serializer;
++  options.record_reloc_info_for_serialization =
++      serializer || compiler::TurbolightAot::IsEmitting();
+   options.enable_root_relative_access =
+       !serializer && !generating_embedded_builtin;
+   options.generating_embedded_builtin = generating_embedded_builtin;
+diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
+index 2e589c6d..93120eb7 100644
+--- a/src/compiler/bytecode-graph-builder.cc
++++ b/src/compiler/bytecode-graph-builder.cc
+@@ -5,7 +5,10 @@
+ #include "src/compiler/bytecode-graph-builder.h"
+ 
+ #include <algorithm>
++#include <iostream>
+ #include <optional>
++#include <string>
++#include <unordered_map>
+ 
+ #include "src/ast/ast.h"
+ #include "src/codegen/source-position-table.h"
+@@ -28,6 +31,7 @@
+ #include "src/compiler/operator-properties.h"
+ #include "src/compiler/simplified-operator.h"
+ #include "src/compiler/state-values-utils.h"
++#include "src/compiler/turbolight-hints.h"
+ #include "src/interpreter/bytecode-array-iterator.h"
+ #include "src/interpreter/bytecode-flags-and-tokens.h"
+ #include "src/interpreter/bytecode-register.h"
+@@ -542,6 +546,77 @@ class BytecodeGraphBuilder {
+ 
+   ObserveNodeInfo const observe_node_info_;
+ 
++  std::unordered_map<std::string, int> turbolight_op_ordinals_;
++
++  BinaryOperationHint MaybeApplyTurbolightBinaryOpHint(
++      BinaryOperationHint hint, const char* op_name) {
++    if (!TurbolightHints::IsEnabled()) return hint;
++    // Only apply build-side hints on synchronous main-thread compilation so
++    // reading SharedFunctionInfo::DebugNameCStr() is always thread-safe.
++    if (!local_isolate_->is_main_thread()) return hint;
++    std::string key = std::string("BINOP:") + op_name;
++    int ordinal = turbolight_op_ordinals_[key]++;
++    if (hint != BinaryOperationHint::kNone) return hint;
++    std::string func_name = shared_info_.object()->DebugNameCStr().get();
++    if (auto static_hint =
++            TurbolightHints::LookupBinaryOpHint(func_name, op_name, ordinal)) {
++      if (TurbolightHints::TraceEnabled()) {
++        std::cerr << "[turbolight-hints] applied BINOP " << func_name << " "
++                  << op_name << " #" << ordinal << " @"
++                  << bytecode_iterator().current_offset() << " -> "
++                  << *static_hint << std::endl;
++      }
++      return *static_hint;
++    }
++    return hint;
++  }
++
++  CompareOperationHint MaybeApplyTurbolightCompareOpHint(
++      CompareOperationHint hint, const char* op_name) {
++    if (!TurbolightHints::IsEnabled()) return hint;
++    if (!local_isolate_->is_main_thread()) return hint;
++    std::string key = std::string("CMPOP:") + op_name;
++    int ordinal = turbolight_op_ordinals_[key]++;
++    if (hint != CompareOperationHint::kNone) return hint;
++    std::string func_name = shared_info_.object()->DebugNameCStr().get();
++    if (auto static_hint =
++            TurbolightHints::LookupCompareOpHint(func_name, op_name, ordinal)) {
++      if (TurbolightHints::TraceEnabled()) {
++        std::cerr << "[turbolight-hints] applied CMPOP " << func_name << " "
++                  << op_name << " #" << ordinal << " @"
++                  << bytecode_iterator().current_offset() << " -> "
++                  << *static_hint << std::endl;
++      }
++      return *static_hint;
++    }
++    return hint;
++  }
++
++  bool HasTurbolightNamedAccessHint(NameRef name,
++                                    TurbolightHints::AccessKind kind) const {
++    if (!TurbolightHints::IsEnabled()) return false;
++    if (!local_isolate_->is_main_thread()) return false;
++    if (!name.IsString()) return false;
++    std::string func_name = shared_info_.object()->DebugNameCStr().get();
++    std::string prop_name = name.AsString().object()->ToCString().get();
++    if (TurbolightHints::LookupNamedAccessHint(func_name, prop_name, kind)
++            .has_value()) {
++      if (TurbolightHints::TraceEnabled()) {
++        const char* label =
++            (kind == TurbolightHints::AccessKind::kStore)
++                ? "PROP_STORE "
++                : (kind == TurbolightHints::AccessKind::kDefine
++                       ? "PROP_DEFINE "
++                       : "PROP_LOAD ");
++        std::cerr << "[turbolight-hints] deferred early bailout for " << label
++                  << func_name << " ." << prop_name << " @"
++                  << bytecode_iterator().current_offset() << std::endl;
++      }
++      return true;
++    }
++    return false;
++  }
++
+   static constexpr int kBinaryOperationHintIndex = 1;
+   static constexpr int kCompareOperationHintIndex = 1;
+   static constexpr int kCountOperationHintIndex = 0;
+@@ -2109,7 +2184,9 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
+   const Operator* op = javascript()->LoadNamed(name, feedback);
+ 
+   JSTypeHintLowering::LoweringResult lowering =
+-      TryBuildSimplifiedLoadNamed(op, feedback.slot);
++      HasTurbolightNamedAccessHint(name, TurbolightHints::AccessKind::kLoad)
++          ? JSTypeHintLowering::LoweringResult::NoChange()
++          : TryBuildSimplifiedLoadNamed(op, feedback.slot);
+   if (lowering.IsExit()) return;
+ 
+   Node* node = nullptr;
+@@ -2218,7 +2295,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+   }
+ 
+   JSTypeHintLowering::LoweringResult lowering =
+-      TryBuildSimplifiedStoreNamed(op, object, value, feedback.slot);
++      ((store_mode == NamedStoreMode::kSet &&
++        HasTurbolightNamedAccessHint(name,
++                                     TurbolightHints::AccessKind::kStore)) ||
++       (store_mode == NamedStoreMode::kDefineOwnInLiteral &&
++        HasTurbolightNamedAccessHint(name,
++                                     TurbolightHints::AccessKind::kDefine)))
++          ? JSTypeHintLowering::LoweringResult::NoChange()
++          : TryBuildSimplifiedStoreNamed(op, object, value, feedback.slot);
+   if (lowering.IsExit()) return;
+ 
+   Node* node = nullptr;
+@@ -3260,9 +3344,10 @@ void BytecodeGraphBuilder::VisitNegate() {
+ }
+ 
+ void BytecodeGraphBuilder::VisitAdd() {
+-  const BinaryOperationHint hint =
++  const BinaryOperationHint hint = MaybeApplyTurbolightBinaryOpHint(
+       bytecode_iterator()
+-          .GetEmbeddedOperationHint<v8::internal::BinaryOperationFeedback>();
++          .GetEmbeddedOperationHint<v8::internal::BinaryOperationFeedback>(),
++      "Add");
+   BuildBinaryOpWithEmbeddedFeedback(javascript()->Add(hint));
+ }
+ 
+@@ -3289,23 +3374,26 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
+ }
+ 
+ void BytecodeGraphBuilder::VisitSub() {
+-  const BinaryOperationHint hint =
++  const BinaryOperationHint hint = MaybeApplyTurbolightBinaryOpHint(
+       bytecode_iterator()
+-          .GetEmbeddedOperationHint<v8::internal::BinaryOperationFeedback>();
++          .GetEmbeddedOperationHint<v8::internal::BinaryOperationFeedback>(),
++      "Sub");
+   BuildBinaryOpWithEmbeddedFeedback(javascript()->Subtract(hint));
+ }
+ 
+ void BytecodeGraphBuilder::VisitMul() {
+-  const BinaryOperationHint hint =
++  const BinaryOperationHint hint = MaybeApplyTurbolightBinaryOpHint(
+       bytecode_iterator()
+-          .GetEmbeddedOperationHint<v8::internal::BinaryOperationFeedback>();
++          .GetEmbeddedOperationHint<v8::internal::BinaryOperationFeedback>(),
++      "Mul");
+   BuildBinaryOpWithEmbeddedFeedback(javascript()->Multiply(hint));
+ }
+ 
+ void BytecodeGraphBuilder::VisitDiv() {
+-  const BinaryOperationHint hint =
++  const BinaryOperationHint hint = MaybeApplyTurbolightBinaryOpHint(
+       bytecode_iterator()
+-          .GetEmbeddedOperationHint<v8::internal::BinaryOperationFeedback>();
++          .GetEmbeddedOperationHint<v8::internal::BinaryOperationFeedback>(),
++      "Div");
+   BuildBinaryOpWithEmbeddedFeedback(javascript()->Divide(hint));
+ }
+ 
+@@ -3389,30 +3477,34 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
+ }
+ 
+ void BytecodeGraphBuilder::VisitAddSmi() {
+-  const BinaryOperationHint hint =
++  const BinaryOperationHint hint = MaybeApplyTurbolightBinaryOpHint(
+       bytecode_iterator()
+-          .GetEmbeddedOperationHint<v8::internal::BinaryOperationFeedback>();
++          .GetEmbeddedOperationHint<v8::internal::BinaryOperationFeedback>(),
++      "Add");
+   BuildBinarySmiOpWithEmbeddedFeedback(javascript()->Add(hint));
+ }
+ 
+ void BytecodeGraphBuilder::VisitSubSmi() {
+-  const BinaryOperationHint hint =
++  const BinaryOperationHint hint = MaybeApplyTurbolightBinaryOpHint(
+       bytecode_iterator()
+-          .GetEmbeddedOperationHint<v8::internal::BinaryOperationFeedback>();
++          .GetEmbeddedOperationHint<v8::internal::BinaryOperationFeedback>(),
++      "Sub");
+   BuildBinarySmiOpWithEmbeddedFeedback(javascript()->Subtract(hint));
+ }
+ 
+ void BytecodeGraphBuilder::VisitMulSmi() {
+-  const BinaryOperationHint hint =
++  const BinaryOperationHint hint = MaybeApplyTurbolightBinaryOpHint(
+       bytecode_iterator()
+-          .GetEmbeddedOperationHint<v8::internal::BinaryOperationFeedback>();
++          .GetEmbeddedOperationHint<v8::internal::BinaryOperationFeedback>(),
++      "Mul");
+   BuildBinarySmiOpWithEmbeddedFeedback(javascript()->Multiply(hint));
+ }
+ 
+ void BytecodeGraphBuilder::VisitDivSmi() {
+-  const BinaryOperationHint hint =
++  const BinaryOperationHint hint = MaybeApplyTurbolightBinaryOpHint(
+       bytecode_iterator()
+-          .GetEmbeddedOperationHint<v8::internal::BinaryOperationFeedback>();
++          .GetEmbeddedOperationHint<v8::internal::BinaryOperationFeedback>(),
++      "Div");
+   BuildBinarySmiOpWithEmbeddedFeedback(javascript()->Divide(hint));
+ }
+ 
+@@ -3614,30 +3706,34 @@ void BytecodeGraphBuilder::VisitTestEqualStrict() {
+ }
+ 
+ void BytecodeGraphBuilder::VisitTestLessThan() {
+-  const CompareOperationHint type_hint =
++  const CompareOperationHint type_hint = MaybeApplyTurbolightCompareOpHint(
+       bytecode_iterator()
+-          .GetEmbeddedOperationHint<v8::internal::CompareOperationFeedback>();
++          .GetEmbeddedOperationHint<v8::internal::CompareOperationFeedback>(),
++      "LessThan");
+   BuildCompareOpWithEmbeddedFeedback(javascript()->LessThan(type_hint));
+ }
+ 
+ void BytecodeGraphBuilder::VisitTestGreaterThan() {
+-  const CompareOperationHint type_hint =
++  const CompareOperationHint type_hint = MaybeApplyTurbolightCompareOpHint(
+       bytecode_iterator()
+-          .GetEmbeddedOperationHint<v8::internal::CompareOperationFeedback>();
++          .GetEmbeddedOperationHint<v8::internal::CompareOperationFeedback>(),
++      "GreaterThan");
+   BuildCompareOpWithEmbeddedFeedback(javascript()->GreaterThan(type_hint));
+ }
+ 
+ void BytecodeGraphBuilder::VisitTestLessThanOrEqual() {
+-  const CompareOperationHint type_hint =
++  const CompareOperationHint type_hint = MaybeApplyTurbolightCompareOpHint(
+       bytecode_iterator()
+-          .GetEmbeddedOperationHint<v8::internal::CompareOperationFeedback>();
++          .GetEmbeddedOperationHint<v8::internal::CompareOperationFeedback>(),
++      "LessThanOrEqual");
+   BuildCompareOpWithEmbeddedFeedback(javascript()->LessThanOrEqual(type_hint));
+ }
+ 
+ void BytecodeGraphBuilder::VisitTestGreaterThanOrEqual() {
+-  const CompareOperationHint type_hint =
++  const CompareOperationHint type_hint = MaybeApplyTurbolightCompareOpHint(
+       bytecode_iterator()
+-          .GetEmbeddedOperationHint<v8::internal::CompareOperationFeedback>();
++          .GetEmbeddedOperationHint<v8::internal::CompareOperationFeedback>(),
++      "GreaterThanOrEqual");
+   BuildCompareOpWithEmbeddedFeedback(
+       javascript()->GreaterThanOrEqual(type_hint));
+ }
+diff --git a/src/compiler/compilation-dependencies.cc b/src/compiler/compilation-dependencies.cc
+index 514f6b79..acdbc26e 100644
+--- a/src/compiler/compilation-dependencies.cc
++++ b/src/compiler/compilation-dependencies.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "src/compiler/compilation-dependencies.h"
++#include "src/compiler/turbolight-aot.h"
+ 
+ #include <optional>
+ 
+@@ -151,6 +152,10 @@ class PendingDependencies final {
+     AllowGarbageCollection yes_gc;
+     for (auto* entry = deps_.Start(); entry != nullptr;
+          entry = deps_.Next(entry)) {
++      if (V8_UNLIKELY(TurbolightAot::IsEmitting())) {
++        TurbolightAot::RecordEmittedDependency(
++            isolate, code, entry->key, static_cast<uint32_t>(entry->value));
++      }
+       DependentCode::InstallDependency(isolate, code, entry->key, entry->value);
+     }
+     deps_.Invalidate();
+@@ -176,6 +181,10 @@ class PendingDependencies final {
+     // hashing.
+     AllowGarbageCollection yes_gc;
+     for (const auto* entry : entries) {
++      if (V8_UNLIKELY(TurbolightAot::IsEmitting())) {
++        TurbolightAot::RecordEmittedDependency(
++            isolate, code, entry->key, static_cast<uint32_t>(entry->value));
++      }
+       DependentCode::InstallDependency(isolate, code, entry->key, entry->value);
+     }
+     deps_.Invalidate();
+diff --git a/src/compiler/js-create-lowering.cc b/src/compiler/js-create-lowering.cc
+index f59eb176..57cf5f4f 100644
+--- a/src/compiler/js-create-lowering.cc
++++ b/src/compiler/js-create-lowering.cc
+@@ -4,7 +4,9 @@
+ 
+ #include "src/compiler/js-create-lowering.h"
+ 
++#include <iostream>
+ #include <optional>
++#include <string>
+ 
+ #include "src/common/globals.h"
+ #include "src/compiler/access-builder.h"
+@@ -19,6 +21,7 @@
+ #include "src/compiler/node.h"
+ #include "src/compiler/simplified-operator.h"
+ #include "src/compiler/state-values-utils.h"
++#include "src/compiler/turbolight-hints.h"
+ #include "src/execution/protectors.h"
+ #include "src/objects/arguments.h"
+ #include "src/objects/contexts.h"
+@@ -28,6 +31,7 @@
+ #include "src/objects/js-generator.h"
+ #include "src/objects/js-promise.h"
+ #include "src/objects/js-regexp-inl.h"
++#include "src/objects/literal-objects-inl.h"
+ #include "src/objects/objects-inl.h"
+ #include "src/sandbox/check.h"
+ 
+@@ -1143,6 +1147,103 @@ Reduction JSCreateLowering::ReduceJSCreateLiteralArrayOrObject(Node* node) {
+     ReplaceWithValue(node, value, effect, control);
+     return Replace(value);
+   }
++
++  if (node->opcode() == IrOpcode::kJSCreateLiteralObject &&
++      TurbolightHints::IsEnabled() && broker()->IsMainThread() &&
++      p.feedback().IsValid()) {
++    Isolate* isolate = jsgraph()->isolate();
++    Handle<HeapObject> constant_obj = p.constant().object();
++    if (IsObjectBoilerplateDescription(*constant_obj)) {
++      Handle<ObjectBoilerplateDescription> boilerplate =
++          Cast<ObjectBoilerplateDescription>(constant_obj);
++      std::string func_name =
++          p.feedback().vector->shared_function_info()->DebugNameCStr().get();
++      Handle<Map> map_handle;
++      if (TurbolightHints::ResolveStaticObjectLiteralMap(
++              isolate, native_context().object(), boilerplate, p.flags(),
++              func_name)
++              .ToHandle(&map_handle)) {
++        MapRef literal_map = MakeRef(broker(), map_handle);
++        int const inobject_properties = literal_map.GetInObjectProperties();
++        int const nof = literal_map.NumberOfOwnDescriptors();
++        ZoneVector<std::pair<FieldAccess, Node*>> inobject_fields(zone());
++        inobject_fields.reserve(inobject_properties);
++
++        bool ok = true;
++        for (InternalIndex i : InternalIndex::Range(nof)) {
++          PropertyDetails const details =
++              literal_map.GetPropertyDetails(broker(), i);
++          if (details.location() != PropertyLocation::kField ||
++              details.kind() != PropertyKind::kData ||
++              !details.representation().IsDouble()) {
++            ok = false;
++            break;
++          }
++          int const field_num = static_cast<int>(inobject_fields.size());
++          if (field_num >= inobject_properties) {
++            ok = false;
++            break;
++          }
++          int const offset = literal_map.GetInObjectPropertyOffset(field_num);
++          FieldIndex index =
++              FieldIndex::ForInObjectOffset(offset, FieldIndex::kTagged);
++          NameRef property_name = literal_map.GetPropertyKey(broker(), i);
++          FieldAccess access = {kTaggedBase,
++                                index.offset(),
++                                property_name.object(),
++                                OptionalMapRef(),
++                                Type::Any(),
++                                MachineType::AnyTagged(),
++                                kFullWriteBarrier,
++                                "TurbolightAllocateFastLiteral",
++                                ConstFieldInfo::None()};
++          double initial_val = 0.0;
++          Tagged<Object> raw_val = boilerplate->value(field_num);
++          if (IsNumber(raw_val)) {
++            initial_val = Object::NumberValue(raw_val);
++          }
++          AllocationBuilder hb(jsgraph(), broker(), effect, control);
++          hb.Allocate(sizeof(HeapNumber), AllocationType::kYoung);
++          hb.Store(AccessBuilder::ForMap(), broker()->heap_number_map());
++          hb.Store(AccessBuilder::ForHeapNumberValue(),
++                   jsgraph()->ConstantNoHole(initial_val));
++          Node* hn = effect = hb.Finish();
++          inobject_fields.push_back(std::make_pair(access, hn));
++        }
++
++        if (ok) {
++          for (int idx = static_cast<int>(inobject_fields.size());
++               idx < inobject_properties; ++idx) {
++            FieldAccess access =
++                AccessBuilder::ForJSObjectInObjectProperty(literal_map, idx);
++            Node* filler = jsgraph()->HeapConstantNoHole(
++                factory()->one_pointer_filler_map());
++            inobject_fields.push_back(std::make_pair(access, filler));
++          }
++          if (TurbolightHints::TraceEnabled()) {
++            std::cerr << "[turbolight-hints] lowered CreateObjectLiteral in "
++                      << func_name << " (" << nof
++                      << " Double in-object fields, instance_size="
++                      << literal_map.instance_size() << ")" << std::endl;
++          }
++          AllocationBuilder a(jsgraph(), broker(), effect, control);
++          a.Allocate(literal_map.instance_size(), AllocationType::kYoung,
++                     Type::OtherObject());
++          a.Store(AccessBuilder::ForMap(), literal_map);
++          a.Store(AccessBuilder::ForJSObjectPropertiesOrHashKnownPointer(),
++                  jsgraph()->EmptyFixedArrayConstant());
++          a.Store(AccessBuilder::ForJSObjectElements(),
++                  jsgraph()->EmptyFixedArrayConstant());
++          for (auto const& field : inobject_fields) {
++            a.Store(field.first, field.second);
++          }
++          Node* value = effect = a.Finish();
++          ReplaceWithValue(node, value, effect, control);
++          return Replace(value);
++        }
++      }
++    }
++  }
+   return NoChange();
+ }
+ 
+diff --git a/src/compiler/js-native-context-specialization.cc b/src/compiler/js-native-context-specialization.cc
+index 8e22134c..0b542d3f 100644
+--- a/src/compiler/js-native-context-specialization.cc
++++ b/src/compiler/js-native-context-specialization.cc
+@@ -4,7 +4,9 @@
+ 
+ #include "src/compiler/js-native-context-specialization.h"
+ 
++#include <iostream>
+ #include <optional>
++#include <string>
+ 
+ #include "src/api/api.h"
+ #include "src/base/iterator.h"
+@@ -31,6 +33,7 @@
+ #include "src/compiler/node-properties.h"
+ #include "src/compiler/property-access-builder.h"
+ #include "src/compiler/simplified-operator.h"
++#include "src/compiler/turbolight-hints.h"
+ #include "src/compiler/type-cache.h"
+ #include "src/flags/flags.h"
+ #include "src/handles/handles.h"
+@@ -2582,10 +2585,99 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
+   }
+ 
+   switch (feedback->kind()) {
+-    case ProcessedFeedback::kInsufficient:
++    case ProcessedFeedback::kInsufficient: {
++      if (TurbolightHints::IsEnabled() && broker()->IsMainThread() &&
++          (node->opcode() == IrOpcode::kJSLoadNamed ||
++           node->opcode() == IrOpcode::kJSSetNamedProperty ||
++           node->opcode() == IrOpcode::kJSDefineNamedOwnProperty) &&
++          (access_mode == AccessMode::kLoad ||
++           access_mode == AccessMode::kStore ||
++           access_mode == AccessMode::kStoreInLiteral) &&
++          static_name.has_value() && static_name->IsString() &&
++          source.IsValid()) {
++        const TurbolightHints::AccessKind access_kind =
++            (access_mode == AccessMode::kStore)
++                ? TurbolightHints::AccessKind::kStore
++                : (access_mode == AccessMode::kStoreInLiteral
++                       ? TurbolightHints::AccessKind::kDefine
++                       : TurbolightHints::AccessKind::kLoad);
++        std::string func_name =
++            source.vector->shared_function_info()->DebugNameCStr().get();
++        std::string prop_name =
++            static_name->AsString().object()->ToCString().get();
++        if (auto field_hint = TurbolightHints::LookupNamedAccessHint(
++                func_name, prop_name, access_kind)) {
++          Node* receiver = NodeProperties::GetValueInput(node, 0);
++          OptionalMapRef resolved_map;
++          HeapObjectMatcher m(receiver);
++          if (m.HasResolvedValue()) {
++            ObjectRef obj = m.Ref(broker());
++            if (obj.IsJSObject()) {
++              resolved_map = obj.AsJSObject().map(broker());
++            }
++          } else if (receiver->opcode() == IrOpcode::kJSCreateLiteralObject) {
++            JSCreateLiteralOpNode lit_node(receiver);
++            CreateLiteralParameters const& lp = lit_node.Parameters();
++            Handle<HeapObject> constant_obj = lp.constant().object();
++            if (IsObjectBoilerplateDescription(*constant_obj)) {
++              Handle<ObjectBoilerplateDescription> boilerplate =
++                  Cast<ObjectBoilerplateDescription>(constant_obj);
++              Handle<Map> map_handle;
++              if (TurbolightHints::ResolveStaticObjectLiteralMap(
++                      isolate(), native_context().object(), boilerplate,
++                      lp.flags(), func_name)
++                      .ToHandle(&map_handle)) {
++                resolved_map = MakeRef(broker(), map_handle);
++              }
++            }
++          }
++          if (resolved_map.has_value()) {
++            MapRef receiver_map = resolved_map.value();
++            if (!receiver_map.is_deprecated() &&
++                !receiver_map.is_dictionary_map()) {
++              PropertyAccessInfo access_info = broker()->GetPropertyAccessInfo(
++                  receiver_map, *static_name, access_mode, {});
++              bool rep_matches =
++                  (*field_hint == TurbolightHints::FieldHint::kDouble &&
++                   access_info.field_representation().IsDouble());
++              if ((access_info.IsDataField() ||
++                   access_info.IsFastDataConstant()) &&
++                  !access_info.holder().has_value() && rep_matches) {
++                if (TurbolightHints::TraceEnabled()) {
++                  const char* label =
++                      (access_kind == TurbolightHints::AccessKind::kStore)
++                          ? "PROP_STORE "
++                          : (access_kind ==
++                                     TurbolightHints::AccessKind::kDefine
++                                 ? "PROP_DEFINE "
++                                 : "PROP_LOAD ");
++                  std::cerr << "[turbolight-hints] specialized " << label
++                            << func_name << " ." << prop_name
++                            << " -> Double field (CheckMaps + "
++                            << (access_kind ==
++                                        TurbolightHints::AccessKind::kLoad
++                                    ? "LoadField"
++                                    : "StoreField")
++                            << ")" << std::endl;
++                }
++                ZoneVector<MapRef> maps(zone());
++                maps.push_back(receiver_map);
++                ZoneVector<OptionalObjectRef> handlers(zone());
++                handlers.push_back(OptionalObjectRef{});
++                NamedAccessFeedback static_feedback(
++                    broker(), *static_name, maps, handlers,
++                    broker()->GetFeedbackSlotKind(source));
++                return ReduceNamedAccess(node, value, static_feedback,
++                                         access_mode, source, key);
++              }
++            }
++          }
++        }
++      }
+       return ReduceEagerDeoptimize(
+           node,
+           DeoptimizeReason::kInsufficientTypeFeedbackForGenericNamedAccess);
++    }
+     case ProcessedFeedback::kProxy:
+       return NoChange();
+     case ProcessedFeedback::kNamedAccess:
+diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
+new file mode 100644
+index 00000000..753f8865
+--- /dev/null
++++ b/src/compiler/turbolight-aot.cc
+@@ -0,0 +1,1301 @@
++// Copyright 2026 Turbolight. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "src/compiler/turbolight-aot.h"
++
++#include <cstdint>
++#include <cstring>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "include/v8-version.h"
++#include "src/builtins/builtins-inl.h"
++#include "src/codegen/assembler-inl.h"
++#include "src/codegen/compiler.h"
++#include "src/codegen/external-reference-table.h"
++#include "src/codegen/reloc-info-inl.h"
++#include "src/common/globals.h"
++#include "src/execution/isolate-inl.h"
++#include "src/heap/factory-inl.h"
++#include "src/heap/heap-inl.h"
++#include "src/heap/heap-write-barrier-inl.h"
++#include "src/objects/bytecode-array-inl.h"
++#include "src/objects/code-inl.h"
++#include "src/objects/contexts-inl.h"
++#include "src/objects/deoptimization-data-inl.h"
++#include "src/objects/dependent-code-inl.h"
++#include "src/objects/descriptor-array-inl.h"
++#include "src/objects/field-index-inl.h"
++#include "src/objects/instruction-stream-inl.h"
++#include "src/objects/js-function-inl.h"
++#include "src/objects/js-objects-inl.h"
++#include "src/objects/map-inl.h"
++#include "src/objects/map-updater.h"
++#include "src/objects/property-details.h"
++#include "src/objects/script-inl.h"
++#include "src/objects/shared-function-info-inl.h"
++#include "src/roots/roots-inl.h"
++#include "src/snapshot/embedded/embedded-data.h"
++
++namespace v8 {
++namespace internal {
++namespace compiler {
++
++namespace {
++
++constexpr char kMagic[8] = {'T', 'L', 'A', 'O', 'T', '0', '0', '1'};
++constexpr uint32_t kFormatVersion = 1;
++constexpr uint32_t kArchX64 = 0x78363400u;
++
++struct RecordedDependency {
++  Address code_ptr;
++  Handle<HeapObject> object;
++  uint32_t groups_bits;
++};
++
++thread_local bool g_is_emitting = false;
++thread_local std::vector<RecordedDependency>* g_recorded_deps = nullptr;
++
++uint64_t Fnv1a64(const uint8_t* data, size_t len) {
++  uint64_t h = 14695981039346656037ULL;
++  for (size_t i = 0; i < len; ++i) {
++    h ^= static_cast<uint64_t>(data[i]);
++    h *= 1099511628211ULL;
++  }
++  return h;
++}
++
++uint32_t BuildFeatureFlags() {
++  uint32_t flags = 0;
++#ifdef V8_COMPRESS_POINTERS
++  flags |= 1u << 0;
++#endif
++#ifdef V8_ENABLE_SANDBOX
++  flags |= 1u << 1;
++#endif
++#ifdef V8_EXTERNAL_CODE_SPACE
++  flags |= 1u << 2;
++#endif
++  return flags;
++}
++
++class BinaryWriter {
++ public:
++  void WriteBytes(const void* data, size_t len) {
++    const uint8_t* p = static_cast<const uint8_t*>(data);
++    buf_.insert(buf_.end(), p, p + len);
++  }
++  void WriteU8(uint8_t v) { buf_.push_back(v); }
++  void WriteU16(uint16_t v) { WriteBytes(&v, sizeof(v)); }
++  void WriteU32(uint32_t v) { WriteBytes(&v, sizeof(v)); }
++  void WriteI32(int32_t v) { WriteBytes(&v, sizeof(v)); }
++  void WriteU64(uint64_t v) { WriteBytes(&v, sizeof(v)); }
++  void WriteString(const std::string& s) {
++    WriteU32(static_cast<uint32_t>(s.size()));
++    WriteBytes(s.data(), s.size());
++  }
++  void WriteBlob(const uint8_t* data, uint32_t len) {
++    WriteU32(len);
++    if (len > 0) WriteBytes(data, len);
++  }
++  const std::vector<uint8_t>& data() const { return buf_; }
++
++ private:
++  std::vector<uint8_t> buf_;
++};
++
++class BinaryReader {
++ public:
++  BinaryReader(const uint8_t* data, size_t size)
++      : data_(data), size_(size), pos_(0) {}
++
++  bool ReadBytes(void* out, size_t len) {
++    if (len > size_ - pos_) return false;
++    if (len > 0) std::memcpy(out, data_ + pos_, len);
++    pos_ += len;
++    return true;
++  }
++  bool ReadU8(uint8_t* v) { return ReadBytes(v, sizeof(*v)); }
++  bool ReadU16(uint16_t* v) { return ReadBytes(v, sizeof(*v)); }
++  bool ReadU32(uint32_t* v) { return ReadBytes(v, sizeof(*v)); }
++  bool ReadI32(int32_t* v) { return ReadBytes(v, sizeof(*v)); }
++  bool ReadU64(uint64_t* v) { return ReadBytes(v, sizeof(*v)); }
++  bool ReadString(std::string* out) {
++    uint32_t len = 0;
++    if (!ReadU32(&len) || len > size_ - pos_) return false;
++    out->assign(reinterpret_cast<const char*>(data_ + pos_), len);
++    pos_ += len;
++    return true;
++  }
++  bool ReadBlob(std::vector<uint8_t>* out) {
++    uint32_t len = 0;
++    if (!ReadU32(&len) || len > size_ - pos_) return false;
++    out->assign(data_ + pos_, data_ + pos_ + len);
++    pos_ += len;
++    return true;
++  }
++  bool eof() const { return pos_ == size_; }
++
++ private:
++  const uint8_t* data_;
++  size_t size_;
++  size_t pos_;
++};
++
++enum class ObjectRefKind : uint8_t {
++  kNativeContext = 0,
++  kContextSlot = 1,
++  kContextSlotMap = 2,
++  kObjectMapByShape = 3,
++  kHeapNumber = 4,
++  kSmi = 5,
++  kReadOnlyRoot = 6,
++  kString = 7,
++  kTargetSharedFunctionInfo = 8,
++};
++
++enum class ProtectedRefKind : uint8_t {
++  kSharedFunctionInfo = 0,
++  kBytecodeArray = 1,
++};
++
++struct PropShapeDesc {
++  std::string name;
++  uint8_t representation_kind;
++  uint8_t attributes;
++  uint8_t constness;
++  int32_t field_index;
++};
++
++struct MapShapeDesc {
++  int32_t instance_size;
++  uint8_t elements_kind;
++  uint8_t is_stable;
++  std::vector<PropShapeDesc> props;
++};
++
++bool ExtractMapShape(Isolate* isolate, Tagged<Map> map, MapShapeDesc* out,
++                     std::string* error_out) {
++  if (map->is_dictionary_map() || map->is_deprecated()) {
++    *error_out = "Map is dictionary-mode or deprecated";
++    return false;
++  }
++  out->instance_size = map->instance_size();
++  out->elements_kind = static_cast<uint8_t>(map->elements_kind());
++  out->is_stable = map->is_stable() ? 1 : 0;
++  out->props.clear();
++
++  Tagged<DescriptorArray> descs = map->instance_descriptors();
++  int nof = map->NumberOfOwnDescriptors();
++  for (InternalIndex i : InternalIndex::Range(nof)) {
++    Tagged<Name> key = descs->GetKey(i);
++    if (!IsString(key)) {
++      *error_out = "Non-string property key in MapShape";
++      return false;
++    }
++    PropertyDetails details = descs->GetDetails(i);
++    if (details.location() != PropertyLocation::kField) {
++      *error_out = "Non-field property in MapShape";
++      return false;
++    }
++    PropShapeDesc p;
++    p.name = Cast<String>(key)->ToCString().get();
++    p.representation_kind = static_cast<uint8_t>(details.representation().kind());
++    p.attributes = static_cast<uint8_t>(details.attributes());
++    p.constness = static_cast<uint8_t>(details.constness());
++    p.field_index = FieldIndex::ForDescriptor(map, i).offset();
++    out->props.push_back(std::move(p));
++  }
++  return true;
++}
++
++void WriteMapShape(BinaryWriter* w, const MapShapeDesc& s) {
++  w->WriteI32(s.instance_size);
++  w->WriteU8(s.elements_kind);
++  w->WriteU8(s.is_stable);
++  w->WriteU32(static_cast<uint32_t>(s.props.size()));
++  for (const auto& p : s.props) {
++    w->WriteString(p.name);
++    w->WriteU8(p.representation_kind);
++    w->WriteU8(p.attributes);
++    w->WriteU8(p.constness);
++    w->WriteI32(p.field_index);
++  }
++}
++
++bool ReadMapShape(BinaryReader* r, MapShapeDesc* s) {
++  uint32_t count = 0;
++  if (!r->ReadI32(&s->instance_size) || !r->ReadU8(&s->elements_kind) ||
++      !r->ReadU8(&s->is_stable) || !r->ReadU32(&count)) {
++    return false;
++  }
++  s->props.resize(count);
++  for (uint32_t i = 0; i < count; ++i) {
++    if (!r->ReadString(&s->props[i].name) ||
++        !r->ReadU8(&s->props[i].representation_kind) ||
++        !r->ReadU8(&s->props[i].attributes) ||
++        !r->ReadU8(&s->props[i].constness) ||
++        !r->ReadI32(&s->props[i].field_index)) {
++      return false;
++    }
++  }
++  return true;
++}
++
++bool ValidateMapMatchesShape(Isolate* isolate, Tagged<Map> map,
++                             const MapShapeDesc& expected,
++                             bool require_stable, std::string* error_out) {
++  if (map->is_dictionary_map() || map->is_deprecated()) {
++    *error_out = "Runtime map is dictionary-mode or deprecated";
++    return false;
++  }
++  if (require_stable && !map->is_stable()) {
++    *error_out = "Runtime map is not stable";
++    return false;
++  }
++  if (map->instance_size() != expected.instance_size) {
++    *error_out = "Runtime map instance_size mismatch";
++    return false;
++  }
++  if (static_cast<uint8_t>(map->elements_kind()) != expected.elements_kind) {
++    *error_out = "Runtime map elements_kind mismatch";
++    return false;
++  }
++  if (map->NumberOfOwnDescriptors() != static_cast<int>(expected.props.size())) {
++    *error_out = "Runtime map descriptor count mismatch";
++    return false;
++  }
++  Tagged<DescriptorArray> descs = map->instance_descriptors();
++  for (size_t idx = 0; idx < expected.props.size(); ++idx) {
++    InternalIndex i(idx);
++    Tagged<Name> key = descs->GetKey(i);
++    if (!IsString(key)) {
++      *error_out = "Runtime map has non-string key";
++      return false;
++    }
++    std::string kname = Cast<String>(key)->ToCString().get();
++    const auto& exp = expected.props[idx];
++    if (kname != exp.name) {
++      *error_out = "Runtime map property name mismatch: expected " + exp.name +
++                   " got " + kname;
++      return false;
++    }
++    PropertyDetails details = descs->GetDetails(i);
++    if (details.location() != PropertyLocation::kField) {
++      *error_out = "Runtime map property is not a data field: " + exp.name;
++      return false;
++    }
++    if (static_cast<uint8_t>(details.representation().kind()) !=
++        exp.representation_kind) {
++      *error_out = "Runtime map property representation mismatch: " + exp.name;
++      return false;
++    }
++    if (static_cast<uint8_t>(details.attributes()) != exp.attributes) {
++      *error_out = "Runtime map property attributes mismatch: " + exp.name;
++      return false;
++    }
++    if (FieldIndex::ForDescriptor(map, i).offset() != exp.field_index) {
++      *error_out = "Runtime map property field_offset mismatch: " + exp.name;
++      return false;
++    }
++  }
++  return true;
++}
++
++MaybeHandle<Map> MaterializeObjectMapFromShape(Isolate* isolate,
++                                               const MapShapeDesc& shape,
++                                               std::string* error_out) {
++  // Match the literal allocation and Double transitions used by the emitter.
++  // Intermediate maps retain the final literal's capacity even when only
++  // a prefix of its properties has been added.
++  if (shape.instance_size < JSObject::kHeaderSize ||
++      shape.instance_size > JSObject::kMaxInstanceSize) {
++    *error_out = "Invalid literal instance size";
++    return {};
++  }
++  int capacity = (shape.instance_size - JSObject::kHeaderSize) / kTaggedSize;
++  Handle<Map> map = isolate->factory()->ObjectLiteralMapFromCache(
++      isolate->native_context(), capacity);
++  DirectHandle<HeapNumber> double_value = isolate->factory()->NewHeapNumber(0.5);
++  for (const auto& prop : shape.props) {
++    Handle<String> name =
++        isolate->factory()->InternalizeUtf8String(std::string_view(prop.name));
++    PropertyAttributes attrs = static_cast<PropertyAttributes>(prop.attributes);
++    PropertyConstness constness =
++        static_cast<PropertyConstness>(prop.constness);
++    if (prop.representation_kind != Representation::Double().kind()) {
++      *error_out = "Unsupported literal field representation: " + prop.name;
++      return {};
++    }
++    Handle<Map> next_map = indirect_handle(
++        Map::TransitionToDataProperty(
++            isolate, map, name, double_value, attrs,
++            constness, StoreOrigin::kNamed),
++        isolate);
++    if (next_map->is_dictionary_map()) {
++      *error_out = "TransitionToDataProperty produced dictionary map";
++      return {};
++    }
++    map = next_map;
++  }
++  if (!ValidateMapMatchesShape(isolate, *map, shape, false, error_out)) {
++    return {};
++  }
++  return map;
++}
++
++bool TryFindReadOnlyRootIndex(Isolate* isolate, Tagged<Object> obj,
++                              uint32_t* out_index) {
++  for (RootIndex idx = RootIndex::kFirstReadOnlyRoot;
++       idx <= RootIndex::kLastReadOnlyRoot; ++idx) {
++    if (isolate->root(idx) == obj) {
++      *out_index = static_cast<uint32_t>(idx);
++      return true;
++    }
++  }
++  return false;
++}
++
++bool SerializeObjectRef(Isolate* isolate, Handle<JSFunction> function,
++                        Tagged<Object> obj, BinaryWriter* w,
++                        std::string* error_out) {
++  if (IsSmi(obj)) {
++    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kSmi));
++    w->WriteI32(Smi::ToInt(obj));
++    return true;
++  }
++  // Interpreted frame translations reference the target in the literal array.
++  if (obj == function->shared()) {
++    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kTargetSharedFunctionInfo));
++    return true;
++  }
++  if (obj == *isolate->native_context()) {
++    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kNativeContext));
++    return true;
++  }
++  // Check function's closure context slots (captures `outer` and `outer`'s map).
++  Tagged<Context> ctx = function->context();
++  int ctx_len = ctx->length();
++  for (int i = Context::MIN_CONTEXT_SLOTS; i < ctx_len; ++i) {
++    Tagged<Object> slot_val = ctx->GetNoCell(i);
++    if (slot_val == obj) {
++      w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kContextSlot));
++      w->WriteU32(static_cast<uint32_t>(i));
++      if (IsJSObject(slot_val)) {
++        w->WriteU8(1);
++        MapShapeDesc shape;
++        if (!ExtractMapShape(isolate, Cast<JSObject>(slot_val)->map(), &shape,
++                             error_out)) {
++          return false;
++        }
++        WriteMapShape(w, shape);
++      } else {
++        w->WriteU8(0);
++      }
++      return true;
++    }
++    if (IsHeapObject(slot_val) && Cast<HeapObject>(slot_val)->map() == obj) {
++      w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kContextSlotMap));
++      w->WriteU32(static_cast<uint32_t>(i));
++      MapShapeDesc shape;
++      if (!ExtractMapShape(isolate, Cast<Map>(obj), &shape, error_out)) {
++        return false;
++      }
++      WriteMapShape(w, shape);
++      return true;
++    }
++  }
++  uint32_t ro_idx = 0;
++  if (TryFindReadOnlyRootIndex(isolate, obj, &ro_idx)) {
++    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kReadOnlyRoot));
++    w->WriteU32(ro_idx);
++    return true;
++  }
++  if (IsMap(obj)) {
++    Tagged<Map> map = Cast<Map>(obj);
++    MapShapeDesc shape;
++    if (!ExtractMapShape(isolate, map, &shape, error_out)) {
++      return false;
++    }
++    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kObjectMapByShape));
++    WriteMapShape(w, shape);
++    return true;
++  }
++  if (IsHeapNumber(obj)) {
++    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kHeapNumber));
++    w->WriteU64(Cast<HeapNumber>(obj)->value_as_bits());
++    return true;
++  }
++  if (IsString(obj)) {
++    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kString));
++    w->WriteString(Cast<String>(obj)->ToCString().get());
++    return true;
++  }
++  *error_out = "Unsupported HeapObject in AOT artifact";
++  return false;
++}
++
++MaybeHandle<Object> DeserializeObjectRef(Isolate* isolate,
++                                         Handle<JSFunction> function,
++                                         BinaryReader* r,
++                                         bool require_stable_for_map,
++                                         std::string* error_out) {
++  uint8_t kind_raw = 0;
++  if (!r->ReadU8(&kind_raw)) {
++    *error_out = "Truncated ObjectRef kind";
++    return {};
++  }
++  ObjectRefKind kind = static_cast<ObjectRefKind>(kind_raw);
++  switch (kind) {
++    case ObjectRefKind::kTargetSharedFunctionInfo:
++      return handle(function->shared(), isolate);
++    case ObjectRefKind::kNativeContext:
++      return isolate->native_context();
++    case ObjectRefKind::kContextSlot: {
++      uint32_t slot = 0;
++      uint8_t has_shape = 0;
++      if (!r->ReadU32(&slot) || !r->ReadU8(&has_shape)) {
++        *error_out = "Truncated kContextSlot";
++        return {};
++      }
++      Tagged<Context> ctx = function->context();
++      if (static_cast<int>(slot) >= ctx->length()) {
++        *error_out = "Context slot out of bounds";
++        return {};
++      }
++      Handle<Object> val(ctx->GetNoCell(static_cast<int>(slot)), isolate);
++      if (has_shape) {
++        MapShapeDesc shape;
++        if (!ReadMapShape(r, &shape)) {
++          *error_out = "Truncated kContextSlot MapShape";
++          return {};
++        }
++        if (!IsJSObject(*val)) {
++          *error_out = "Context slot value is not a JSObject";
++          return {};
++        }
++        if (!ValidateMapMatchesShape(isolate, Cast<JSObject>(*val)->map(),
++                                     shape, shape.is_stable != 0, error_out)) {
++          return {};
++        }
++      }
++      return val;
++    }
++    case ObjectRefKind::kContextSlotMap: {
++      uint32_t slot = 0;
++      MapShapeDesc shape;
++      if (!r->ReadU32(&slot) || !ReadMapShape(r, &shape)) {
++        *error_out = "Truncated kContextSlotMap";
++        return {};
++      }
++      Tagged<Context> ctx = function->context();
++      if (static_cast<int>(slot) >= ctx->length()) {
++        *error_out = "Context slot out of bounds for map";
++        return {};
++      }
++      Tagged<Object> val = ctx->GetNoCell(static_cast<int>(slot));
++      if (!IsHeapObject(val)) {
++        *error_out = "Context slot is not HeapObject";
++        return {};
++      }
++      Handle<Map> map(Cast<HeapObject>(val)->map(), isolate);
++      if (!ValidateMapMatchesShape(isolate, *map, shape,
++                                   require_stable_for_map || shape.is_stable,
++                                   error_out)) {
++        return {};
++      }
++      return map;
++    }
++    case ObjectRefKind::kObjectMapByShape: {
++      MapShapeDesc shape;
++      if (!ReadMapShape(r, &shape)) {
++        *error_out = "Truncated kObjectMapByShape";
++        return {};
++      }
++      return MaterializeObjectMapFromShape(isolate, shape, error_out);
++    }
++    case ObjectRefKind::kHeapNumber: {
++      uint64_t bits = 0;
++      if (!r->ReadU64(&bits)) {
++        *error_out = "Truncated kHeapNumber";
++        return {};
++      }
++      return isolate->factory()->NewHeapNumberFromBits(bits);
++    }
++    case ObjectRefKind::kSmi: {
++      int32_t v = 0;
++      if (!r->ReadI32(&v)) {
++        *error_out = "Truncated kSmi";
++        return {};
++      }
++      return handle(Smi::FromInt(v), isolate);
++    }
++    case ObjectRefKind::kReadOnlyRoot: {
++      uint32_t idx = 0;
++      if (!r->ReadU32(&idx) ||
++          idx > static_cast<uint32_t>(RootIndex::kLastReadOnlyRoot)) {
++        *error_out = "Invalid kReadOnlyRoot index";
++        return {};
++      }
++      return isolate->root_handle(static_cast<RootIndex>(idx));
++    }
++    case ObjectRefKind::kString: {
++      std::string s;
++      if (!r->ReadString(&s)) {
++        *error_out = "Truncated kString";
++        return {};
++      }
++      return isolate->factory()->InternalizeUtf8String(std::string_view(s));
++    }
++  }
++  *error_out = "Unknown ObjectRefKind";
++  return {};
++}
++
++uint64_t ComputeSourceHash(Isolate* isolate, Tagged<SharedFunctionInfo> sfi) {
++  if (!IsScript(sfi->script())) return 0;
++  Tagged<Script> script = Cast<Script>(sfi->script());
++  if (!IsString(script->source())) return 0;
++  std::unique_ptr<char[]> src = Cast<String>(script->source())->ToCString();
++  int start = sfi->StartPosition();
++  int end = sfi->EndPosition();
++  size_t total_len = std::strlen(src.get());
++  if (start < 0 || end < start || static_cast<size_t>(end) > total_len) {
++    return Fnv1a64(reinterpret_cast<const uint8_t*>(src.get()), total_len);
++  }
++  return Fnv1a64(reinterpret_cast<const uint8_t*>(src.get() + start),
++                 static_cast<size_t>(end - start));
++}
++
++bool FindExternalReferenceIndex(Isolate* isolate, Address addr,
++                                uint32_t* out_index) {
++  ExternalReferenceTable* table = isolate->external_reference_table();
++  for (uint32_t i = 0; i < ExternalReferenceTable::kSize; ++i) {
++    if (table->address(i) == addr) {
++      *out_index = i;
++      return true;
++    }
++  }
++  return false;
++}
++
++}  // namespace
++
++bool TurbolightAot::IsEmitting() { return g_is_emitting; }
++
++void TurbolightAot::RecordEmittedDependency(Isolate* isolate, Handle<Code> code,
++                                            Handle<HeapObject> object,
++                                            uint32_t groups_bits) {
++  if (!g_is_emitting || g_recorded_deps == nullptr) return;
++  g_recorded_deps->push_back(
++      {code->ptr(), handle(*object, isolate), groups_bits});
++}
++
++bool TurbolightAot::EmitAotArtifact(Isolate* isolate,
++                                    Handle<JSFunction> function,
++                                    const std::string& path,
++                                    std::string* error_out) {
++  HandleScope scope(isolate);
++
++  // Ensure bytecode is compiled (Ignition only) without running the function.
++  IsCompiledScope is_compiled_scope(
++      function->shared()->is_compiled_scope(isolate));
++  if (!is_compiled_scope.is_compiled()) {
++    if (!Compiler::Compile(isolate, function, Compiler::CLEAR_EXCEPTION,
++                           &is_compiled_scope)) {
++      *error_out = "Failed to compile target bytecode";
++      return false;
++    }
++  }
++  if (!function->shared()->HasBytecodeArray()) {
++    *error_out = "Target function has no BytecodeArray";
++    return false;
++  }
++
++  // Ensure feedback vector exists for cold TurboFan compilation.
++  JSFunction::EnsureFeedbackVector(isolate, function, &is_compiled_scope);
++
++  // Compile cold with TurboFan while recording reloc info for serialization
++  // and capturing installed compilation dependencies.
++  std::vector<RecordedDependency> recorded_deps;
++  {
++    // The build process sets --minimum-invocations-before-optimization=0.
++    g_is_emitting = true;
++    g_recorded_deps = &recorded_deps;
++    Compiler::CompileOptimized(isolate, function, ConcurrencyMode::kSynchronous,
++                               CodeKind::TURBOFAN_JS);
++    g_is_emitting = false;
++    g_recorded_deps = nullptr;
++  }
++
++  if (!function->HasAttachedOptimizedCode(isolate)) {
++    *error_out = "Cold compilation failed. Start d8 with "
++                 "--minimum-invocations-before-optimization=0";
++    return false;
++  }
++
++  Handle<Code> code(function->code(isolate), isolate);
++  if (code->kind() != CodeKind::TURBOFAN_JS) {
++    *error_out = "Attached code is not TURBOFAN_JS";
++    return false;
++  }
++
++  Handle<SharedFunctionInfo> sfi(function->shared(), isolate);
++  Handle<BytecodeArray> bytecode(sfi->GetBytecodeArray(isolate), isolate);
++  Handle<InstructionStream> istream(code->instruction_stream(), isolate);
++
++  BinaryWriter w;
++  // 1. Header & ABI identity
++  w.WriteBytes(kMagic, sizeof(kMagic));
++  w.WriteU32(kFormatVersion);
++  w.WriteU32(kArchX64);
++  w.WriteString(v8::V8::GetVersion());
++  w.WriteU32(BuildFeatureFlags());
++  w.WriteU32(static_cast<uint32_t>(sizeof(Code)));
++  w.WriteU32(static_cast<uint32_t>(sizeof(InstructionStream)));
++  w.WriteU32(static_cast<uint32_t>(ExternalReferenceTable::kSize));
++  w.WriteU32(static_cast<uint32_t>(Builtins::kBuiltinCount));
++
++  // 2. Function & bytecode identity
++  w.WriteString(sfi->Name()->ToCString().get());
++  w.WriteU32(static_cast<uint32_t>(bytecode->length()));
++  w.WriteU16(bytecode->parameter_count());
++  w.WriteI32(bytecode->frame_size());
++  w.WriteI32(bytecode->incoming_new_target_or_generator_register().index());
++  uint64_t bc_hash = Fnv1a64(
++      reinterpret_cast<const uint8_t*>(bytecode->GetFirstBytecodeAddress()),
++      static_cast<size_t>(bytecode->length()));
++  w.WriteU64(bc_hash);
++  w.WriteU64(ComputeSourceHash(isolate, *sfi));
++
++  // 3. Code metadata
++  w.WriteU8(code->is_context_specialized() ? 1 : 0);
++  w.WriteU8(code->is_turbofanned() ? 1 : 0);
++  w.WriteU16(code->parameter_count());
++  w.WriteU32(code->stack_slots());
++  w.WriteU32(code->inlined_bytecode_size());
++  w.WriteI32(code->instruction_size());
++  w.WriteI32(code->metadata_size());
++  w.WriteI32(code->handler_table_offset());
++  w.WriteI32(code->constant_pool_offset());
++  w.WriteI32(code->code_comments_offset());
++  w.WriteI32(code->jump_table_info_offset());
++  w.WriteI32(code->unwinding_info_offset());
++
++  // 4. Raw InstructionStream body & reloc_info
++  uint32_t body_size = static_cast<uint32_t>(code->body_size());
++  w.WriteBlob(reinterpret_cast<const uint8_t*>(istream->instruction_start()),
++              body_size);
++  Tagged<TrustedByteArray> reloc_info = istream->relocation_info();
++  uint32_t reloc_size = static_cast<uint32_t>(reloc_info->length().value());
++  w.WriteBlob(reloc_info->begin(), reloc_size);
++
++  // 5. Symbolic relocation entries
++  std::vector<uint8_t> reloc_entries_buf;
++  BinaryWriter rw;
++  uint32_t reloc_count = 0;
++  for (RelocIterator it(*code, RelocInfo::AllRealModesMask()); !it.done();
++       it.next()) {
++    RelocInfo* rinfo = it.rinfo();
++    RelocInfo::Mode mode = rinfo->rmode();
++    uint32_t pc_off =
++        static_cast<uint32_t>(rinfo->pc() - istream->instruction_start());
++    rw.WriteU32(pc_off);
++    rw.WriteU8(static_cast<uint8_t>(mode));
++    if (RelocInfo::IsEmbeddedObjectMode(mode)) {
++      Tagged<HeapObject> target = rinfo->target_object();
++      if (!SerializeObjectRef(isolate, function, target, &rw, error_out)) {
++        return false;
++      }
++    } else if (RelocInfo::IsNearBuiltinEntry(mode) ||
++               RelocInfo::IsOffHeapTarget(mode)) {
++      Address target_addr = rinfo->target_address();
++      Builtin builtin =
++          OffHeapInstructionStream::TryLookupCode(isolate, target_addr);
++      if (!Builtins::IsBuiltinId(builtin)) {
++        *error_out = "Failed to resolve Builtin ID for relocation";
++        return false;
++      }
++      rw.WriteI32(static_cast<int32_t>(builtin));
++    } else if (RelocInfo::IsExternalReference(mode)) {
++      Address ext_addr = rinfo->target_external_reference();
++      uint32_t ext_idx = 0;
++      if (!FindExternalReferenceIndex(isolate, ext_addr, &ext_idx)) {
++        *error_out = "Failed to resolve ExternalReferenceTable index";
++        return false;
++      }
++      rw.WriteU32(ext_idx);
++    } else {
++      *error_out = "Unsupported RelocInfo::Mode in AOT artifact: " +
++                   std::to_string(static_cast<int>(mode));
++      return false;
++    }
++    ++reloc_count;
++  }
++  w.WriteU32(reloc_count);
++  w.WriteBytes(rw.data().data(), rw.data().size());
++
++  // 6. DeoptimizationData
++  Handle<DeoptimizationData> deopt_data(code->deoptimization_data(), isolate);
++  if (deopt_data->InlinedFunctionCount().value() != 0) {
++    *error_out = "Inlined functions in DeoptimizationData not supported yet";
++    return false;
++  }
++  Tagged<DeoptimizationFrameTranslation> ft = deopt_data->FrameTranslation();
++  w.WriteBlob(ft->begin(), static_cast<uint32_t>(ft->length().value()));
++
++  // ProtectedLiteralArray
++  Tagged<ProtectedDeoptimizationLiteralArray> prot_lits =
++      deopt_data->ProtectedLiteralArray();
++  uint32_t prot_len = static_cast<uint32_t>(prot_lits->length().value());
++  w.WriteU32(prot_len);
++  for (uint32_t i = 0; i < prot_len; ++i) {
++    auto obj = prot_lits->get(i);
++    if (obj == *bytecode) {
++      w.WriteU8(static_cast<uint8_t>(ProtectedRefKind::kBytecodeArray));
++    } else if (IsSharedFunctionInfoWrapper(obj) &&
++               TrustedCast<SharedFunctionInfoWrapper>(obj)->shared_info() ==
++                   *sfi) {
++      w.WriteU8(static_cast<uint8_t>(ProtectedRefKind::kSharedFunctionInfo));
++    } else {
++      *error_out = "Unsupported ProtectedDeoptimizationLiteralArray entry";
++      return false;
++    }
++  }
++
++  // LiteralArray
++  Tagged<DeoptimizationLiteralArray> lits = deopt_data->LiteralArray();
++  uint32_t lits_len = static_cast<uint32_t>(lits->length().value());
++  w.WriteU32(lits_len);
++  for (uint32_t i = 0; i < lits_len; ++i) {
++    Tagged<MaybeObject> maybe_obj = lits->get_raw(i);
++    Tagged<Object> obj;
++    if (maybe_obj.IsWeak()) {
++      obj = maybe_obj.GetHeapObjectAssumeWeak();
++    } else {
++      obj = maybe_obj.GetHeapObjectOrSmi();
++    }
++    if (!SerializeObjectRef(isolate, function, obj, &w, error_out)) {
++      return false;
++    }
++  }
++
++  w.WriteI32(deopt_data->OptimizationId().value());
++  w.WriteI32(deopt_data->DeoptExitStart().value());
++  w.WriteI32(deopt_data->EagerDeoptCount().value());
++  w.WriteI32(deopt_data->LazyDeoptCount().value());
++  int deopt_count = deopt_data->DeoptCount();
++  w.WriteI32(deopt_count);
++  for (int i = 0; i < deopt_count; ++i) {
++    w.WriteI32(deopt_data->BytecodeOffsetRaw(i).value());
++    w.WriteI32(deopt_data->TranslationIndex(i).value());
++    w.WriteI32(deopt_data->Pc(i).value());
++  }
++
++  // 7. Compilation dependencies captured for this Code
++  std::vector<RecordedDependency> code_deps;
++  for (const auto& d : recorded_deps) {
++    if (d.code_ptr == code->ptr()) {
++      code_deps.push_back(d);
++    }
++  }
++  w.WriteU32(static_cast<uint32_t>(code_deps.size()));
++  for (const auto& d : code_deps) {
++    if (!IsMap(*d.object)) {
++      *error_out = "Unsupported non-Map dependency in AOT artifact";
++      return false;
++    }
++    if (!SerializeObjectRef(isolate, function, *d.object, &w, error_out)) {
++      return false;
++    }
++    w.WriteU32(d.groups_bits);
++  }
++
++  // Write binary artifact to disk.
++  std::ofstream out(path, std::ios::binary | std::ios::trunc);
++  if (!out) {
++    *error_out = "Failed to open output artifact path: " + path;
++    return false;
++  }
++  out.write(reinterpret_cast<const char*>(w.data().data()),
++            static_cast<std::streamsize>(w.data().size()));
++  if (!out) {
++    *error_out = "Failed to write output artifact: " + path;
++    return false;
++  }
++  return true;
++}
++
++bool TurbolightAot::LoadAotArtifact(Isolate* isolate,
++                                    Handle<JSFunction> function,
++                                    const std::string& path,
++                                    std::string* error_out) {
++  HandleScope scope(isolate);
++
++  std::ifstream in(path, std::ios::binary | std::ios::ate);
++  if (!in) {
++    *error_out = "Failed to open artifact: " + path;
++    return false;
++  }
++  std::streamsize file_size = in.tellg();
++  if (file_size <= 0) {
++    *error_out = "Empty artifact file";
++    return false;
++  }
++  in.seekg(0, std::ios::beg);
++  std::vector<uint8_t> bytes(static_cast<size_t>(file_size));
++  if (!in.read(reinterpret_cast<char*>(bytes.data()), file_size)) {
++    *error_out = "Failed to read artifact file";
++    return false;
++  }
++
++  BinaryReader r(bytes.data(), bytes.size());
++
++  // 1. Validate Header & ABI identity
++  char magic[8];
++  uint32_t version = 0, arch = 0, feat_flags = 0;
++  uint32_t sz_code = 0, sz_istream = 0, sz_ext = 0, sz_builtins = 0;
++  std::string v8_ver;
++  if (!r.ReadBytes(magic, sizeof(magic)) ||
++      std::memcmp(magic, kMagic, sizeof(kMagic)) != 0) {
++    *error_out = "Invalid artifact magic";
++    return false;
++  }
++  if (!r.ReadU32(&version) || version != kFormatVersion) {
++    *error_out = "Unsupported artifact version";
++    return false;
++  }
++  if (!r.ReadU32(&arch) || arch != kArchX64) {
++    *error_out = "Architecture mismatch";
++    return false;
++  }
++  if (!r.ReadString(&v8_ver) || v8_ver != v8::V8::GetVersion()) {
++    *error_out = "V8 version mismatch";
++    return false;
++  }
++  if (!r.ReadU32(&feat_flags) || feat_flags != BuildFeatureFlags() ||
++      !r.ReadU32(&sz_code) || sz_code != sizeof(Code) ||
++      !r.ReadU32(&sz_istream) || sz_istream != sizeof(InstructionStream) ||
++      !r.ReadU32(&sz_ext) || sz_ext != ExternalReferenceTable::kSize ||
++      !r.ReadU32(&sz_builtins) || sz_builtins != Builtins::kBuiltinCount) {
++    *error_out = "V8 build/ABI configuration mismatch";
++    return false;
++  }
++
++  // Ensure target function has Ignition bytecode (no JIT compiler invoked).
++  IsCompiledScope is_compiled_scope(
++      function->shared()->is_compiled_scope(isolate));
++  if (!is_compiled_scope.is_compiled()) {
++    if (!Compiler::Compile(isolate, function, Compiler::CLEAR_EXCEPTION,
++                           &is_compiled_scope)) {
++      *error_out = "Failed to parse/compile Ignition bytecode for target";
++      return false;
++    }
++  }
++  if (!function->shared()->HasBytecodeArray()) {
++    *error_out = "Target function has no BytecodeArray";
++    return false;
++  }
++
++  Handle<SharedFunctionInfo> sfi(function->shared(), isolate);
++  Handle<BytecodeArray> bytecode(sfi->GetBytecodeArray(isolate), isolate);
++
++  // 2. Validate Function & Bytecode identity
++  std::string fn_name;
++  uint32_t bc_len = 0;
++  uint16_t bc_params = 0;
++  int32_t bc_frame_size = 0, bc_new_target = 0;
++  uint64_t bc_hash = 0, src_hash = 0;
++  if (!r.ReadString(&fn_name) || !r.ReadU32(&bc_len) ||
++      !r.ReadU16(&bc_params) || !r.ReadI32(&bc_frame_size) ||
++      !r.ReadI32(&bc_new_target) || !r.ReadU64(&bc_hash) ||
++      !r.ReadU64(&src_hash)) {
++    *error_out = "Truncated function identity";
++    return false;
++  }
++  if (fn_name != sfi->Name()->ToCString().get()) {
++    *error_out = "Function name mismatch";
++    return false;
++  }
++  uint64_t actual_bc_hash = Fnv1a64(
++      reinterpret_cast<const uint8_t*>(bytecode->GetFirstBytecodeAddress()),
++      static_cast<size_t>(bytecode->length()));
++  if (bc_len != static_cast<uint32_t>(bytecode->length()) ||
++      bc_params != bytecode->parameter_count() ||
++      bc_frame_size != bytecode->frame_size() ||
++      bc_new_target !=
++          bytecode->incoming_new_target_or_generator_register().index() ||
++      bc_hash != actual_bc_hash) {
++    *error_out = "BytecodeArray identity/checksum mismatch";
++    return false;
++  }
++  if (src_hash != ComputeSourceHash(isolate, *sfi)) {
++    *error_out = "Source checksum mismatch";
++    return false;
++  }
++
++  // 3. Read Code metadata
++  uint8_t is_ctx_spec = 0, is_tf = 0;
++  uint16_t param_count = 0;
++  uint32_t stack_slots = 0, inlined_bc_size = 0;
++  int32_t instr_size = 0, meta_size = 0, handler_off = 0, const_pool_off = 0,
++          comments_off = 0, jump_table_off = 0, unwind_off = 0;
++  if (!r.ReadU8(&is_ctx_spec) || !r.ReadU8(&is_tf) ||
++      !r.ReadU16(&param_count) || !r.ReadU32(&stack_slots) ||
++      !r.ReadU32(&inlined_bc_size) || !r.ReadI32(&instr_size) ||
++      !r.ReadI32(&meta_size) || !r.ReadI32(&handler_off) ||
++      !r.ReadI32(&const_pool_off) || !r.ReadI32(&comments_off) ||
++      !r.ReadI32(&jump_table_off) || !r.ReadI32(&unwind_off)) {
++    *error_out = "Truncated Code metadata";
++    return false;
++  }
++  if (is_ctx_spec && function->raw_feedback_cell()->map() !=
++                         ReadOnlyRoots(isolate).one_closure_cell_map()) {
++    *error_out =
++        "Context-specialized AOT code requires single-closure feedback cell";
++    return false;
++  }
++
++  // 4. Read body & reloc_info
++  std::vector<uint8_t> body_bytes, reloc_bytes;
++  if (!r.ReadBlob(&body_bytes) || !r.ReadBlob(&reloc_bytes)) {
++    *error_out = "Truncated body or reloc_info";
++    return false;
++  }
++  if (static_cast<int32_t>(body_bytes.size()) != instr_size + meta_size) {
++    *error_out = "Body size mismatch";
++    return false;
++  }
++
++  // 5. Read & resolve symbolic relocations (before allocating InstructionStream)
++  struct ResolvedReloc {
++    uint32_t pc_off;
++    RelocInfo::Mode mode;
++    Handle<HeapObject> obj;
++    Builtin builtin = Builtin::kNoBuiltinId;
++    Address ext_addr = kNullAddress;
++  };
++  uint32_t reloc_count = 0;
++  if (!r.ReadU32(&reloc_count)) {
++    *error_out = "Truncated reloc_count";
++    return false;
++  }
++  std::vector<ResolvedReloc> relocs;
++  relocs.reserve(reloc_count);
++  for (uint32_t i = 0; i < reloc_count; ++i) {
++    ResolvedReloc entry;
++    uint8_t mode_raw = 0;
++    if (!r.ReadU32(&entry.pc_off) || !r.ReadU8(&mode_raw)) {
++      *error_out = "Truncated reloc entry";
++      return false;
++    }
++    entry.mode = static_cast<RelocInfo::Mode>(mode_raw);
++    if (RelocInfo::IsEmbeddedObjectMode(entry.mode)) {
++      Handle<Object> resolved;
++      if (!DeserializeObjectRef(isolate, function, &r, false, error_out)
++               .ToHandle(&resolved) ||
++          !IsHeapObject(*resolved)) {
++        return false;
++      }
++      entry.obj = Cast<HeapObject>(resolved);
++    } else if (RelocInfo::IsNearBuiltinEntry(entry.mode) ||
++               RelocInfo::IsOffHeapTarget(entry.mode)) {
++      int32_t b_id = 0;
++      if (!r.ReadI32(&b_id) ||
++          !Builtins::IsBuiltinId(static_cast<Builtin>(b_id))) {
++        *error_out = "Invalid Builtin ID in relocation";
++        return false;
++      }
++      entry.builtin = static_cast<Builtin>(b_id);
++    } else if (RelocInfo::IsExternalReference(entry.mode)) {
++      uint32_t ext_idx = 0;
++      if (!r.ReadU32(&ext_idx) || ext_idx >= ExternalReferenceTable::kSize) {
++        *error_out = "Invalid ExternalReferenceTable index";
++        return false;
++      }
++      entry.ext_addr = isolate->external_reference_table()->address(ext_idx);
++    } else {
++      *error_out = "Unsupported RelocInfo::Mode in artifact";
++      return false;
++    }
++    relocs.push_back(std::move(entry));
++  }
++
++  // 6. Read & reconstruct DeoptimizationData
++  std::vector<uint8_t> ft_bytes;
++  if (!r.ReadBlob(&ft_bytes)) {
++    *error_out = "Truncated FrameTranslation";
++    return false;
++  }
++  Handle<DeoptimizationFrameTranslation> frame_translation =
++      TrustedCast<DeoptimizationFrameTranslation>(
++          isolate->factory()->NewTrustedByteArray(
++              static_cast<int>(ft_bytes.size())));
++  if (!ft_bytes.empty()) {
++    std::memcpy(frame_translation->begin(), ft_bytes.data(), ft_bytes.size());
++  }
++
++  DirectHandle<SharedFunctionInfoWrapper> sfi_wrapper =
++      isolate->factory()->NewSharedFunctionInfoWrapper(sfi);
++
++  uint32_t prot_len = 0;
++  if (!r.ReadU32(&prot_len)) {
++    *error_out = "Truncated ProtectedLiteralArray length";
++    return false;
++  }
++  Handle<ProtectedDeoptimizationLiteralArray> prot_lits =
++      isolate->factory()->NewProtectedFixedArray(static_cast<int>(prot_len));
++  for (uint32_t i = 0; i < prot_len; ++i) {
++    uint8_t pk = 0;
++    if (!r.ReadU8(&pk)) {
++      *error_out = "Truncated ProtectedLiteralArray entry";
++      return false;
++    }
++    if (pk == static_cast<uint8_t>(ProtectedRefKind::kBytecodeArray)) {
++      prot_lits->set(static_cast<int>(i), *bytecode);
++    } else if (pk == static_cast<uint8_t>(
++                         ProtectedRefKind::kSharedFunctionInfo)) {
++      prot_lits->set(static_cast<int>(i), *sfi_wrapper);
++    } else {
++      *error_out = "Unknown ProtectedRefKind";
++      return false;
++    }
++  }
++
++  uint32_t lits_len = 0;
++  if (!r.ReadU32(&lits_len)) {
++    *error_out = "Truncated LiteralArray length";
++    return false;
++  }
++  Handle<DeoptimizationLiteralArray> lits =
++      TrustedCast<DeoptimizationLiteralArray>(
++          isolate->factory()->NewTrustedWeakFixedArray(
++              static_cast<int>(lits_len)));
++  for (uint32_t i = 0; i < lits_len; ++i) {
++    Handle<Object> val;
++    if (!DeserializeObjectRef(isolate, function, &r, false, error_out)
++             .ToHandle(&val)) {
++      return false;
++    }
++    lits->set(static_cast<int>(i), *val);
++  }
++
++  int32_t opt_id = 0, deopt_exit_start = 0, eager_cnt = 0, lazy_cnt = 0,
++          deopt_cnt = 0;
++  if (!r.ReadI32(&opt_id) || !r.ReadI32(&deopt_exit_start) ||
++      !r.ReadI32(&eager_cnt) || !r.ReadI32(&lazy_cnt) ||
++      !r.ReadI32(&deopt_cnt) || deopt_cnt < 0) {
++    *error_out = "Truncated DeoptimizationData counters";
++    return false;
++  }
++  Handle<DeoptimizationData> deopt_data =
++      DeoptimizationData::New(isolate, deopt_cnt);
++  deopt_data->SetFrameTranslation(*frame_translation);
++  deopt_data->SetInlinedFunctionCount(Smi::zero());
++  deopt_data->SetProtectedLiteralArray(*prot_lits);
++  deopt_data->SetLiteralArray(*lits);
++  deopt_data->SetOsrBytecodeArray(Smi::zero());
++  deopt_data->SetOsrPcOffset(Smi::FromInt(BytecodeOffset::None().ToInt()));
++  deopt_data->SetOptimizationId(Smi::FromInt(opt_id));
++  deopt_data->SetWrappedSharedFunctionInfo(*sfi_wrapper);
++  deopt_data->SetInliningPositions(
++      *TrustedPodArray<InliningPosition>::New(isolate, 0));
++  deopt_data->SetDeoptExitStart(Smi::FromInt(deopt_exit_start));
++  deopt_data->SetEagerDeoptCount(Smi::FromInt(eager_cnt));
++  deopt_data->SetLazyDeoptCount(Smi::FromInt(lazy_cnt));
++  for (int i = 0; i < deopt_cnt; ++i) {
++    int32_t bc_off = 0, trans_idx = 0, pc = 0;
++    if (!r.ReadI32(&bc_off) || !r.ReadI32(&trans_idx) || !r.ReadI32(&pc)) {
++      *error_out = "Truncated DeoptimizationData entry";
++      return false;
++    }
++    deopt_data->SetBytecodeOffsetRaw(i, Smi::FromInt(bc_off));
++    deopt_data->SetTranslationIndex(i, Smi::FromInt(trans_idx));
++    deopt_data->SetPc(i, Smi::FromInt(pc));
++  }
++
++  // 7. Read & validate dependencies BEFORE allocating/installing Code
++  struct ResolvedDep {
++    Handle<Map> map;
++    DependentCode::DependencyGroups groups;
++  };
++  uint32_t dep_count = 0;
++  if (!r.ReadU32(&dep_count)) {
++    *error_out = "Truncated dependency count";
++    return false;
++  }
++  std::vector<ResolvedDep> deps;
++  deps.reserve(dep_count);
++  for (uint32_t i = 0; i < dep_count; ++i) {
++    Handle<Object> map_obj;
++    // Note: if kPrototypeCheckGroup is set, we validate is_stable below too.
++    if (!DeserializeObjectRef(isolate, function, &r, false, error_out)
++             .ToHandle(&map_obj) ||
++        !IsMap(*map_obj)) {
++      return false;
++    }
++    uint32_t groups_bits = 0;
++    if (!r.ReadU32(&groups_bits)) {
++      *error_out = "Truncated dependency groups";
++      return false;
++    }
++    auto groups = static_cast<DependentCode::DependencyGroups>(groups_bits);
++    Handle<Map> map = Cast<Map>(map_obj);
++    if ((groups & DependentCode::kPrototypeCheckGroup) && !map->is_stable()) {
++      *error_out = "Dependency map is no longer stable";
++      return false;
++    }
++    deps.push_back({map, groups});
++  }
++
++  if (!r.eof()) {
++    *error_out = "Trailing unconsumed bytes in artifact";
++    return false;
++  }
++
++  // 8. Allocate TrustedByteArray for reloc_info, InstructionStream, and Code
++  Handle<TrustedByteArray> reloc_info =
++      isolate->factory()->NewTrustedByteArray(
++          static_cast<int>(reloc_bytes.size()));
++  if (!reloc_bytes.empty()) {
++    std::memcpy(reloc_info->begin(), reloc_bytes.data(), reloc_bytes.size());
++  }
++
++  const int body_size = static_cast<int>(body_bytes.size());
++  const int istream_obj_size = InstructionStream::SizeFor(body_size);
++  Tagged<HeapObject> istream_alloc =
++      isolate->heap()->allocator()->AllocateRawWith<HeapAllocator::kRetryOrFail>(
++          istream_obj_size, AllocationType::kCode, AllocationOrigin::kRuntime);
++
++  Handle<InstructionStream> istream;
++  {
++    DisallowGarbageCollection no_gc;
++    Tagged<InstructionStream> raw_istream = InstructionStream::Initialize(
++        istream_alloc, ReadOnlyRoots(isolate).instruction_stream_map(),
++        body_size, const_pool_off, *reloc_info);
++    istream = handle(raw_istream, isolate);
++  }
++
++  NewCodeOptions new_code_options = {
++      CodeKind::TURBOFAN_JS,
++      Builtin::kNoBuiltinId,
++      is_ctx_spec != 0,
++      is_tf != 0,
++      param_count,
++      instr_size,
++      meta_size,
++      inlined_bc_size,
++      BytecodeOffset::None(),
++      handler_off,
++      const_pool_off,
++      comments_off,
++      jump_table_off,
++      unwind_off,
++      MaybeHandle<UnionOf<BytecodeArray, InterpreterData>>(),
++      deopt_data,
++      MaybeHandle<TrustedByteArray>(),
++      isolate->factory()->empty_trusted_byte_array(),
++      istream,
++      kNullAddress,
++  };
++  Handle<Code> code = isolate->factory()->NewCode(new_code_options);
++
++  // Copy machine code and apply relocations inside WritableJitAllocation.
++  {
++    DisallowGarbageCollection no_gc;
++    Tagged<InstructionStream> raw_istream = *istream;
++    {
++      WritableJitAllocation writable_allocation =
++          ThreadIsolation::LookupJitAllocation(
++              raw_istream->address(), InstructionStream::SizeFor(body_size),
++              ThreadIsolation::JitAllocationType::kInstructionStream, true);
++
++      writable_allocation.CopyCode(InstructionStream::kHeaderSize,
++                                   body_bytes.data(), body_bytes.size());
++
++      size_t reloc_idx = 0;
++      for (WritableRelocIterator it(writable_allocation, raw_istream,
++                                    raw_istream->constant_pool(),
++                                    RelocInfo::AllRealModesMask());
++           !it.done(); it.next(), ++reloc_idx) {
++        if (reloc_idx >= relocs.size()) {
++          *error_out = "RelocIterator count exceeded artifact reloc_count";
++          return false;
++        }
++        const auto& entry = relocs[reloc_idx];
++        uint32_t actual_off = static_cast<uint32_t>(
++            it.rinfo()->pc() - raw_istream->instruction_start());
++        if (actual_off != entry.pc_off || it.rinfo()->rmode() != entry.mode) {
++          *error_out = "Relocation offset or mode mismatch during patching";
++          return false;
++        }
++        if (RelocInfo::IsEmbeddedObjectMode(entry.mode)) {
++          it.rinfo()->set_target_object(isolate, raw_istream, *entry.obj,
++                                        SKIP_WRITE_BARRIER_SCOPE,
++                                        SKIP_ICACHE_FLUSH);
++        } else if (RelocInfo::IsNearBuiltinEntry(entry.mode) ||
++                   RelocInfo::IsOffHeapTarget(entry.mode)) {
++          Address p = Builtins::EntryOf(entry.builtin, isolate);
++          it.rinfo()->set_target_address(isolate, raw_istream, p,
++                                         UPDATE_WRITE_BARRIER,
++                                         SKIP_ICACHE_FLUSH);
++        } else if (RelocInfo::IsExternalReference(entry.mode)) {
++          it.rinfo()->set_target_external_reference(entry.ext_addr,
++                                                    SKIP_ICACHE_FLUSH);
++        }
++      }
++      if (reloc_idx != relocs.size()) {
++        *error_out = "RelocIterator count mismatch";
++        return false;
++      }
++
++      writable_allocation
++          .WriteProtectedPointerHeaderSlot<Code, InstructionStream::kCodeOffset>(
++              *code, kReleaseStore);
++    }
++
++    // Run GC write barriers after dropping JIT write permissions.
++    for (RelocIterator it(*code, RelocInfo::AllRealModesMask()); !it.done();
++         it.next()) {
++      if (RelocInfo::IsEmbeddedObjectMode(it.rinfo()->rmode())) {
++        Tagged<HeapObject> p = it.rinfo()->target_object();
++        WriteBarrier::ForRelocInfo(isolate, raw_istream, it.rinfo(), p,
++                                   UPDATE_WRITE_BARRIER);
++      }
++    }
++    WriteBarrier::ForProtectedPointer(
++        raw_istream,
++        raw_istream->RawProtectedPointerField(InstructionStream::kCodeOffset),
++        *code, UPDATE_WRITE_BARRIER);
++
++    code->SetInstructionStreamAndInstructionStart(isolate, raw_istream);
++    code->Publish(isolate);
++    code->wrapper()->set_code(*code);
++    code->FlushICache();
++  }
++
++  // 9. Install DependentCode dependencies for runtime invalidation.
++  for (const auto& d : deps) {
++    DependentCode::InstallDependency(isolate, code, d.map, d.groups);
++  }
++
++  // 10. Install optimized Code onto target JSFunction!
++  {
++    DisallowGarbageCollection no_gc;
++    if (code->marked_for_deoptimization()) {
++      *error_out = "Code was invalidated before installation";
++      return false;
++    }
++    function->UpdateOptimizedCode(isolate, *code);
++  }
++
++  return true;
++}
++
++}  // namespace compiler
++}  // namespace internal
++}  // namespace v8
+diff --git a/src/compiler/turbolight-aot.h b/src/compiler/turbolight-aot.h
+new file mode 100644
+index 00000000..58622921
+--- /dev/null
++++ b/src/compiler/turbolight-aot.h
+@@ -0,0 +1,67 @@
++// Copyright 2026 Turbolight. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_COMPILER_TURBOLIGHT_AOT_H_
++#define V8_COMPILER_TURBOLIGHT_AOT_H_
++
++#include <string>
++
++#include "src/handles/handles.h"
++
++namespace v8 {
++namespace internal {
++
++class Code;
++class Isolate;
++class JSFunction;
++
++namespace compiler {
++
++// Two-process AOT native code artifact serializer / loader for Turbolight.
++//
++// Process A (build-side):
++//   EmitAotArtifact(isolate, function, path, error_out)
++//   Compiles `function` cold with TurboFan (with serialization reloc info
++//   enabled) before any invocation, then serializes the resulting machine
++//   code, relocations, deoptimization metadata, and dependency descriptors
++//   into a self-validating binary artifact with zero raw cross-isolate
++//   pointers.
++//
++// Process B (runtime):
++//   LoadAotArtifact(isolate, function, path, error_out)
++//   Reads and validates the artifact (magic, version, V8 build/ABI identity,
++//   bytecode & source checksums, relocation kinds, object shapes/layouts),
++//   reconstructs the V8 Code + InstructionStream + DeoptimizationData via
++//   standard V8 allocation and write barriers, installs DependentCode
++//   dependencies, and attaches the native code to `function` via
++//   JSFunction::UpdateOptimizedCode before first call.
++class TurbolightAot {
++ public:
++  // Returns true while Process A is compiling a function for AOT emission.
++  // Used by AssemblerOptions::Default to enable
++  // record_reloc_info_for_serialization so external references are relocatable
++  // across processes under ASLR.
++  static bool IsEmitting();
++
++  // Called from CompilationDependencies::Commit during Process A emission to
++  // record every DependentCode dependency installed onto the emitted Code.
++  static void RecordEmittedDependency(Isolate* isolate, Handle<Code> code,
++                                      Handle<HeapObject> object,
++                                      uint32_t groups_bits);
++
++  // Process A: cold-compile `function` with TurboFan and emit binary artifact.
++  static bool EmitAotArtifact(Isolate* isolate, Handle<JSFunction> function,
++                              const std::string& path, std::string* error_out);
++
++  // Process B: load, validate, relocate, and install binary artifact onto
++  // `function` without invoking any JIT compiler.
++  static bool LoadAotArtifact(Isolate* isolate, Handle<JSFunction> function,
++                              const std::string& path, std::string* error_out);
++};
++
++}  // namespace compiler
++}  // namespace internal
++}  // namespace v8
++
++#endif  // V8_COMPILER_TURBOLIGHT_AOT_H_
+diff --git a/src/compiler/turbolight-hints.cc b/src/compiler/turbolight-hints.cc
+new file mode 100644
+index 00000000..5911335a
+--- /dev/null
++++ b/src/compiler/turbolight-hints.cc
+@@ -0,0 +1,333 @@
++// Copyright 2026 Turbolight. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "src/compiler/turbolight-hints.h"
++
++#include <cstdlib>
++#include <fstream>
++#include <iostream>
++#include <mutex>
++#include <sstream>
++#include <unordered_map>
++
++#include "src/ast/ast.h"
++#include "src/execution/isolate.h"
++#include "src/heap/factory.h"
++#include "src/objects/js-objects-inl.h"
++#include "src/objects/literal-objects-inl.h"
++#include "src/objects/map-inl.h"
++#include "src/objects/string-inl.h"
++
++namespace v8 {
++namespace internal {
++namespace compiler {
++
++namespace {
++
++struct HintTable {
++  std::string loaded_path;
++  std::unordered_map<std::string, BinaryOperationHint> binop_hints;
++  std::unordered_map<std::string, CompareOperationHint> cmpop_hints;
++  std::unordered_map<std::string, TurbolightHints::FieldHint> prop_load_hints;
++  std::unordered_map<std::string, TurbolightHints::FieldHint> prop_store_hints;
++  std::unordered_map<std::string, TurbolightHints::FieldHint> prop_define_hints;
++  std::unordered_map<std::string, std::vector<TurbolightHints::FieldHint>>
++      object_literal_hints;
++};
++
++const char* GetHintsFilePath() {
++  const char* path = std::getenv("TURBOLIGHT_HINTS_FILE");
++  return (path != nullptr && path[0] != '\0') ? path : nullptr;
++}
++
++std::string MakeKey(const std::string& function_name, const char* op_name,
++                    int ordinal) {
++  return function_name + ":" + op_name + ":" + std::to_string(ordinal);
++}
++
++std::optional<BinaryOperationHint> ParseBinaryHint(const std::string& s) {
++  if (s == "Number") return BinaryOperationHint::kNumber;
++  if (s == "SignedSmall") return BinaryOperationHint::kSignedSmall;
++  if (s == "NumberOrOddball") return BinaryOperationHint::kNumberOrOddball;
++  if (s == "String") return BinaryOperationHint::kString;
++  return std::nullopt;
++}
++
++std::optional<CompareOperationHint> ParseCompareHint(const std::string& s) {
++  if (s == "Number") return CompareOperationHint::kNumber;
++  if (s == "SignedSmall") return CompareOperationHint::kSignedSmall;
++  if (s == "NumberOrOddball") return CompareOperationHint::kNumberOrOddball;
++  if (s == "String") return CompareOperationHint::kString;
++  return std::nullopt;
++}
++
++std::string MakePropKey(const std::string& function_name,
++                        const std::string& prop_name) {
++  return function_name + ":" + prop_name;
++}
++
++std::string MakeLiteralKey(const std::string& function_name,
++                           const std::vector<std::string>& prop_names) {
++  std::string key = function_name + ":";
++  for (size_t i = 0; i < prop_names.size(); ++i) {
++    if (i > 0) key += ",";
++    key += prop_names[i];
++  }
++  return key;
++}
++
++std::optional<TurbolightHints::FieldHint> ParseFieldHint(const std::string& s) {
++  if (s == "Double") return TurbolightHints::FieldHint::kDouble;
++  return std::nullopt;
++}
++
++std::mutex& GetMutex() {
++  static std::mutex* mu = new std::mutex();
++  return *mu;
++}
++
++HintTable& GetTableLocked(const char* path) {
++  static HintTable* table_ptr = new HintTable();
++  HintTable& table = *table_ptr;
++  if (table.loaded_path == path) {
++    return table;
++  }
++
++  table.loaded_path = path;
++  table.binop_hints.clear();
++  table.cmpop_hints.clear();
++  table.prop_load_hints.clear();
++  table.prop_store_hints.clear();
++  table.prop_define_hints.clear();
++  table.object_literal_hints.clear();
++
++  std::ifstream in(path);
++  if (!in.is_open()) {
++    if (TurbolightHints::TraceEnabled()) {
++      std::cerr << "[turbolight-hints] failed to open hints file: " << path
++                << std::endl;
++    }
++    return table;
++  }
++
++  std::string line;
++  while (std::getline(in, line)) {
++    if (line.empty() || line[0] == '#') continue;
++    std::istringstream iss(line);
++    std::string kind;
++    if (!(iss >> kind)) continue;
++    if (kind == "BINOP") {
++      std::string func, op, hint_str;
++      int ordinal = -1;
++      if (iss >> func >> op >> ordinal >> hint_str) {
++        if (auto hint = ParseBinaryHint(hint_str)) {
++          table.binop_hints[MakeKey(func, op.c_str(), ordinal)] = *hint;
++        }
++      }
++    } else if (kind == "CMPOP") {
++      std::string func, op, hint_str;
++      int ordinal = -1;
++      if (iss >> func >> op >> ordinal >> hint_str) {
++        if (auto hint = ParseCompareHint(hint_str)) {
++          table.cmpop_hints[MakeKey(func, op.c_str(), ordinal)] = *hint;
++        }
++      }
++    } else if (kind == "PROP_LOAD") {
++      std::string func, prop, hint_str;
++      if (iss >> func >> prop >> hint_str) {
++        if (auto hint = ParseFieldHint(hint_str)) {
++          table.prop_load_hints[MakePropKey(func, prop)] = *hint;
++        }
++      }
++    } else if (kind == "PROP_STORE") {
++      std::string func, prop, hint_str;
++      if (iss >> func >> prop >> hint_str) {
++        if (auto hint = ParseFieldHint(hint_str)) {
++          table.prop_store_hints[MakePropKey(func, prop)] = *hint;
++        }
++      }
++    } else if (kind == "PROP_DEFINE") {
++      std::string func, prop, hint_str;
++      if (iss >> func >> prop >> hint_str) {
++        if (auto hint = ParseFieldHint(hint_str)) {
++          table.prop_define_hints[MakePropKey(func, prop)] = *hint;
++        }
++      }
++    } else if (kind == "OBJECT_LITERAL") {
++      std::string func, spec;
++      if (iss >> func >> spec) {
++        std::vector<std::string> names;
++        std::vector<TurbolightHints::FieldHint> hints;
++        std::istringstream ss(spec);
++        std::string item;
++        bool ok = true;
++        while (std::getline(ss, item, ',')) {
++          auto colon = item.find(':');
++          if (colon == std::string::npos || colon == 0) {
++            ok = false;
++            break;
++          }
++          std::string prop = item.substr(0, colon);
++          std::string hint_str = item.substr(colon + 1);
++          auto hint = ParseFieldHint(hint_str);
++          if (!hint) {
++            ok = false;
++            break;
++          }
++          names.push_back(prop);
++          hints.push_back(*hint);
++        }
++        if (ok && !names.empty()) {
++          table.object_literal_hints[MakeLiteralKey(func, names)] =
++              std::move(hints);
++        }
++      }
++    }
++  }
++
++  if (TurbolightHints::TraceEnabled()) {
++    std::cerr << "[turbolight-hints] loaded " << table.binop_hints.size()
++              << " BINOP, " << table.cmpop_hints.size() << " CMPOP, "
++              << table.prop_load_hints.size() << " PROP_LOAD, "
++              << table.prop_store_hints.size() << " PROP_STORE, "
++              << table.prop_define_hints.size() << " PROP_DEFINE, and "
++              << table.object_literal_hints.size()
++              << " OBJECT_LITERAL hints from " << path << std::endl;
++  }
++  return table;
++}
++
++}  // namespace
++
++bool TurbolightHints::IsEnabled() { return GetHintsFilePath() != nullptr; }
++
++bool TurbolightHints::TraceEnabled() {
++  const char* trace = std::getenv("TURBOLIGHT_TRACE_HINTS");
++  return trace != nullptr && trace[0] != '\0' && trace[0] != '0';
++}
++
++std::optional<BinaryOperationHint> TurbolightHints::LookupBinaryOpHint(
++    const std::string& function_name, const char* op_name, int ordinal) {
++  const char* path = GetHintsFilePath();
++  if (path == nullptr) return std::nullopt;
++
++  std::lock_guard<std::mutex> lock(GetMutex());
++  const HintTable& table = GetTableLocked(path);
++  auto it = table.binop_hints.find(MakeKey(function_name, op_name, ordinal));
++  if (it == table.binop_hints.end()) return std::nullopt;
++  return it->second;
++}
++
++std::optional<CompareOperationHint> TurbolightHints::LookupCompareOpHint(
++    const std::string& function_name, const char* op_name, int ordinal) {
++  const char* path = GetHintsFilePath();
++  if (path == nullptr) return std::nullopt;
++
++  std::lock_guard<std::mutex> lock(GetMutex());
++  const HintTable& table = GetTableLocked(path);
++  auto it = table.cmpop_hints.find(MakeKey(function_name, op_name, ordinal));
++  if (it == table.cmpop_hints.end()) return std::nullopt;
++  return it->second;
++}
++
++std::optional<TurbolightHints::FieldHint>
++TurbolightHints::LookupNamedAccessHint(const std::string& function_name,
++                                       const std::string& prop_name,
++                                       AccessKind kind) {
++  const char* path = GetHintsFilePath();
++  if (path == nullptr) return std::nullopt;
++
++  std::lock_guard<std::mutex> lock(GetMutex());
++  const HintTable& table = GetTableLocked(path);
++  const auto& map = (kind == AccessKind::kStore)
++                        ? table.prop_store_hints
++                        : (kind == AccessKind::kDefine ? table.prop_define_hints
++                                                       : table.prop_load_hints);
++  auto it = map.find(MakePropKey(function_name, prop_name));
++  if (it == map.end()) return std::nullopt;
++  return it->second;
++}
++
++std::optional<std::vector<TurbolightHints::FieldHint>>
++TurbolightHints::LookupObjectLiteralHint(
++    const std::string& function_name,
++    const std::vector<std::string>& prop_names) {
++  const char* path = GetHintsFilePath();
++  if (path == nullptr) return std::nullopt;
++
++  std::lock_guard<std::mutex> lock(GetMutex());
++  const HintTable& table = GetTableLocked(path);
++  auto it =
++      table.object_literal_hints.find(MakeLiteralKey(function_name, prop_names));
++  if (it == table.object_literal_hints.end()) return std::nullopt;
++  return it->second;
++}
++
++MaybeHandle<Map> TurbolightHints::ResolveStaticObjectLiteralMap(
++    Isolate* isolate, Handle<NativeContext> native_context,
++    Handle<ObjectBoilerplateDescription> boilerplate, int literal_flags,
++    const std::string& function_name) {
++  if (!IsEnabled()) return MaybeHandle<Map>();
++  if ((literal_flags & ObjectLiteral::kHasNullPrototype) != 0) {
++    return MaybeHandle<Map>();
++  }
++  if ((literal_flags & ObjectLiteral::kFastElements) == 0) {
++    return MaybeHandle<Map>();
++  }
++
++  int count = boilerplate->boilerplate_properties_count();
++  int backing_store_size = boilerplate->backing_store_size();
++  if (count <= 0 || count != backing_store_size ||
++      backing_store_size >= JSObject::kMapCacheSize) {
++    return MaybeHandle<Map>();
++  }
++
++  std::vector<std::string> prop_names;
++  prop_names.reserve(count);
++  for (int i = 0; i < count; ++i) {
++    Tagged<Object> raw_name = boilerplate->name(i);
++    if (!IsString(raw_name)) return MaybeHandle<Map>();
++    uint32_t element_index = 0;
++    if (Object::ToArrayIndex(raw_name, &element_index)) {
++      return MaybeHandle<Map>();
++    }
++    Tagged<Object> raw_val = boilerplate->value(i);
++    if (!IsUninitializedHole(raw_val) && !IsNumber(raw_val)) {
++      return MaybeHandle<Map>();
++    }
++    prop_names.emplace_back(Cast<String>(raw_name)->ToCString().get());
++  }
++
++  auto field_hints = LookupObjectLiteralHint(function_name, prop_names);
++  if (!field_hints.has_value() ||
++      static_cast<int>(field_hints->size()) != count) {
++    return MaybeHandle<Map>();
++  }
++
++  // Build or look up the canonical V8 transition-tree Map for this literal's
++  // in-object Double properties without touching any FeedbackVector.
++  Handle<Map> map =
++      isolate->factory()->ObjectLiteralMapFromCache(native_context, count);
++  DirectHandle<HeapNumber> dummy_double =
++      isolate->factory()->NewHeapNumber(0.5);
++
++  for (int i = 0; i < count; ++i) {
++    if ((*field_hints)[i] != FieldHint::kDouble) return MaybeHandle<Map>();
++    DirectHandle<Name> name(Cast<Name>(boilerplate->name(i)), isolate);
++    DirectHandle<Map> next_map = Map::TransitionToDataProperty(
++        isolate, map, name, dummy_double, NONE, PropertyConstness::kMutable,
++        StoreOrigin::kNamed);
++    if (next_map->is_dictionary_map() || next_map->is_deprecated()) {
++      return MaybeHandle<Map>();
++    }
++    map = indirect_handle(next_map, isolate);
++  }
++
++  if (map->GetInObjectProperties() < count) return MaybeHandle<Map>();
++  return map;
++}
++
++}  // namespace compiler
++}  // namespace internal
++}  // namespace v8
+diff --git a/src/compiler/turbolight-hints.h b/src/compiler/turbolight-hints.h
+new file mode 100644
+index 00000000..52fb5acd
+--- /dev/null
++++ b/src/compiler/turbolight-hints.h
+@@ -0,0 +1,71 @@
++// Copyright 2026 Turbolight. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_COMPILER_TURBOLIGHT_HINTS_H_
++#define V8_COMPILER_TURBOLIGHT_HINTS_H_
++
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "src/handles/handles.h"
++#include "src/objects/type-hints.h"
++
++namespace v8 {
++namespace internal {
++
++class Isolate;
++class Map;
++class NativeContext;
++class ObjectBoilerplateDescription;
++
++namespace compiler {
++
++// Build-side TypeScript-derived static hints for AOT compilation mode.
++// Configured via TURBOLIGHT_HINTS_FILE (and optional TURBOLIGHT_TRACE_HINTS=1).
++// Hints are purely speculative (identical to runtime type feedback) and
++// never mutate FeedbackVectors or BytecodeArrays.
++class TurbolightHints {
++ public:
++  enum class FieldHint {
++    kDouble,
++  };
++
++  enum class AccessKind {
++    kLoad,
++    kStore,
++    kDefine,
++  };
++
++  static bool IsEnabled();
++  static bool TraceEnabled();
++
++  static std::optional<BinaryOperationHint> LookupBinaryOpHint(
++      const std::string& function_name, const char* op_name, int ordinal);
++
++  static std::optional<CompareOperationHint> LookupCompareOpHint(
++      const std::string& function_name, const char* op_name, int ordinal);
++
++  static std::optional<FieldHint> LookupNamedAccessHint(
++      const std::string& function_name, const std::string& prop_name,
++      AccessKind kind);
++
++  static std::optional<std::vector<FieldHint>> LookupObjectLiteralHint(
++      const std::string& function_name,
++      const std::vector<std::string>& prop_names);
++
++  // Resolves a canonical V8 Map for a cold ObjectBoilerplateDescription using
++  // TypeScript OBJECT_LITERAL hints without mutating any FeedbackVector.
++  // Must only be called on the main thread.
++  static MaybeHandle<Map> ResolveStaticObjectLiteralMap(
++      Isolate* isolate, Handle<NativeContext> native_context,
++      Handle<ObjectBoilerplateDescription> boilerplate, int literal_flags,
++      const std::string& function_name);
++};
++
++}  // namespace compiler
++}  // namespace internal
++}  // namespace v8
++
++#endif  // V8_COMPILER_TURBOLIGHT_HINTS_H_
+diff --git a/src/d8/d8.cc b/src/d8/d8.cc
+index 330a6381..12425469 100644
+--- a/src/d8/d8.cc
++++ b/src/d8/d8.cc
+@@ -59,6 +59,7 @@
+ #include "src/base/utils/random-number-generator.h"
+ #include "src/codegen/compilation-cache.h"
+ #include "src/codegen/compiler.h"
++#include "src/compiler/turbolight-aot.h"
+ #include "src/compiler-dispatcher/optimizing-compile-dispatcher.h"
+ #include "src/d8/d8-console.h"
+ #include "src/d8/d8-platforms.h"
+@@ -5168,6 +5169,98 @@ Local<FunctionTemplate> Shell::CreateNodeTemplates(
+   return div_element;
+ }
+ 
++namespace {
++
++void TurbolightEmitAot(const v8::FunctionCallbackInfo<v8::Value>& info) {
++  v8::Isolate* isolate = info.GetIsolate();
++  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(isolate);
++  if (info.Length() < 2 || !info[0]->IsFunction() || !info[1]->IsString()) {
++    isolate->ThrowError("Turbolight.emitAot(fn, path) requires (Function, String)");
++    return;
++  }
++  i::Handle<i::JSReceiver> recv =
++      v8::Utils::OpenHandle(*info[0].As<v8::Function>());
++  if (!i::IsJSFunction(*recv)) {
++    isolate->ThrowError("Turbolight.emitAot: first arg is not a JSFunction");
++    return;
++  }
++  v8::String::Utf8Value path_utf8(isolate, info[1]);
++  std::string err;
++  bool ok = i::compiler::TurbolightAot::EmitAotArtifact(
++      i_isolate, i::Cast<i::JSFunction>(recv), *path_utf8, &err);
++  if (!ok) {
++    isolate->ThrowError(
++        v8::String::NewFromUtf8(isolate, err.c_str()).ToLocalChecked());
++    return;
++  }
++  info.GetReturnValue().Set(true);
++}
++
++void TurbolightLoadAot(const v8::FunctionCallbackInfo<v8::Value>& info) {
++  v8::Isolate* isolate = info.GetIsolate();
++  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(isolate);
++  if (info.Length() < 2 || !info[0]->IsFunction() || !info[1]->IsString()) {
++    isolate->ThrowError("Turbolight.loadAot(fn, path) requires (Function, String)");
++    return;
++  }
++  i::Handle<i::JSReceiver> recv =
++      v8::Utils::OpenHandle(*info[0].As<v8::Function>());
++  if (!i::IsJSFunction(*recv)) {
++    isolate->ThrowError("Turbolight.loadAot: first arg is not a JSFunction");
++    return;
++  }
++  v8::String::Utf8Value path_utf8(isolate, info[1]);
++  std::string err;
++  bool ok = i::compiler::TurbolightAot::LoadAotArtifact(
++      i_isolate, i::Cast<i::JSFunction>(recv), *path_utf8, &err);
++  if (!ok) {
++    isolate->ThrowError(
++        v8::String::NewFromUtf8(isolate, err.c_str()).ToLocalChecked());
++    return;
++  }
++  info.GetReturnValue().Set(true);
++}
++
++void TurbolightIsOptimized(const v8::FunctionCallbackInfo<v8::Value>& info) {
++  v8::Isolate* isolate = info.GetIsolate();
++  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(isolate);
++  if (info.Length() < 1 || !info[0]->IsFunction()) {
++    info.GetReturnValue().Set(false);
++    return;
++  }
++  i::Handle<i::JSReceiver> recv =
++      v8::Utils::OpenHandle(*info[0].As<v8::Function>());
++  if (!i::IsJSFunction(*recv)) {
++    info.GetReturnValue().Set(false);
++    return;
++  }
++  info.GetReturnValue().Set(
++      i::Cast<i::JSFunction>(recv)->HasAttachedOptimizedCode(i_isolate));
++}
++
++void TurbolightCodeKind(const v8::FunctionCallbackInfo<v8::Value>& info) {
++  v8::Isolate* isolate = info.GetIsolate();
++  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(isolate);
++  if (info.Length() < 1 || !info[0]->IsFunction()) {
++    info.GetReturnValue().Set(
++        v8::String::NewFromUtf8Literal(isolate, "NOT_A_FUNCTION"));
++    return;
++  }
++  i::Handle<i::JSReceiver> recv =
++      v8::Utils::OpenHandle(*info[0].As<v8::Function>());
++  if (!i::IsJSFunction(*recv)) {
++    info.GetReturnValue().Set(
++        v8::String::NewFromUtf8Literal(isolate, "NOT_JS_FUNCTION"));
++    return;
++  }
++  i::Tagged<i::Code> code = i::Cast<i::JSFunction>(recv)->code(i_isolate);
++  const char* name = i::CodeKindToString(code->kind());
++  info.GetReturnValue().Set(
++      v8::String::NewFromUtf8(isolate, name).ToLocalChecked());
++}
++
++}  // namespace
++
+ // Note: the result is cached per isolate (see GetOrCreateGlobalTemplate), so
+ // it must not depend on the context or on state that changes after startup.
+ Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
+@@ -5238,6 +5331,19 @@ Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
+   }
+   global_template->Set(isolate, "d8", Shell::CreateD8Template(isolate));
+ 
++  if (!i::v8_flags.fuzzing) {
++    Local<ObjectTemplate> tl_template = ObjectTemplate::New(isolate);
++    tl_template->Set(isolate, "emitAot",
++                     FunctionTemplate::New(isolate, TurbolightEmitAot));
++    tl_template->Set(isolate, "loadAot",
++                     FunctionTemplate::New(isolate, TurbolightLoadAot));
++    tl_template->Set(isolate, "isOptimized",
++                     FunctionTemplate::New(isolate, TurbolightIsOptimized));
++    tl_template->Set(isolate, "codeKind",
++                     FunctionTemplate::New(isolate, TurbolightCodeKind));
++    global_template->Set(isolate, "Turbolight", tl_template);
++  }
++
+   if (i::v8_flags.expose_async_hooks) {
+     global_template->Set(isolate, "async_hooks",
+                          Shell::CreateAsyncHookTemplate(isolate));
+diff --git a/src/deoptimizer/deoptimizer.cc b/src/deoptimizer/deoptimizer.cc
+index 7f1e5b6d..fd7a1043 100644
+--- a/src/deoptimizer/deoptimizer.cc
++++ b/src/deoptimizer/deoptimizer.cc
+@@ -2021,9 +2021,12 @@ void Deoptimizer::DoComputeOutputFrames() {
+         function_->SetTieringInProgress(isolate_, false);
+         function_->SetInterruptBudget(isolate_, BudgetModification::kReset,
+                                       CodeKind::INTERPRETED_FUNCTION);
+-        function_->feedback_vector()->set_invocation_count_before_stable(
+-            FeedbackVector::kInvocationCountBeforeStableDeoptSentinel,
+-            kRelaxedStore);
++        // A precompiled function can deopt before collecting any feedback.
++        if (function_->has_feedback_vector()) {
++          function_->feedback_vector()->set_invocation_count_before_stable(
++              FeedbackVector::kInvocationCountBeforeStableDeoptSentinel,
++              kRelaxedStore);
++        }
+ 
+         isolate()->counters()->deopts()->Increment();
+       } else {
+@@ -2324,8 +2327,13 @@ void Deoptimizer::DoComputeUnoptimizedFrame(TranslatedFrame* translated_frame,
+   Tagged<Smi> smi_bytecode_offset = Smi::FromInt(raw_bytecode_offset);
+   frame_writer.PushRawObject(smi_bytecode_offset, "bytecode offset\n");
+ 
+-  // We need to materialize the closure before getting the feedback vector.
+-  frame_writer.PushFeedbackVectorForMaterialization(function_iterator);
++  if (is_bottommost && !function_->has_feedback_vector()) {
++    // Match Ignition's entry trampoline for a closure without feedback.
++    frame_writer.PushRawObject(ReadOnlyRoots(isolate()).undefined_value(),
++                               "feedback vector");
++  } else {
++    frame_writer.PushFeedbackVectorForMaterialization(function_iterator);
++  }
+ 
+   if (verbose_tracing_enabled()) {
+     PrintF(trace_scope()->file(), "    -------------------------\n");
+diff --git a/src/runtime/runtime-compiler.cc b/src/runtime/runtime-compiler.cc
+index 708d966f..0fc0a574 100644
+--- a/src/runtime/runtime-compiler.cc
++++ b/src/runtime/runtime-compiler.cc
+@@ -468,7 +468,7 @@ bool DeoptAllOsrLoopsContainingDeoptExit(Isolate* isolate,
+   DisallowGarbageCollection no_gc;
+   DCHECK(!deopt_exit_offset.IsNone());
+ 
+-  if (!v8_flags.use_ic ||
++  if (!v8_flags.use_ic || !function->has_feedback_vector() ||
+       !function->feedback_vector()->maybe_has_optimized_osr_code()) {
+     return false;
+   }

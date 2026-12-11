@@ -1,0 +1,7 @@
+{
+  "repo": "https://github.com/v8/v8.git",
+  "branch": "main",
+  "commit": "085d36ab1dac861a8212575aa8d5bc9b5598d4f8",
+  "pinned_at": "2026-12-11T16:04:00Z",
+  "checkout_path": "/home/user/turbolight/v8"
+}

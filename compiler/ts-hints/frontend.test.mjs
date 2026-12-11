@@ -1,0 +1,68 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { compileUnit } from "./frontend.mjs";
+import { legacyHints } from "./extract_hints.mjs";
+
+function source(t, text) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-frontend-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "test.ts");
+  fs.writeFileSync(file, text);
+  return file;
+}
+
+test("source spans, captured bindings, allocation order and legacy ordinals", t => {
+  const text = `// 🐈
+    export function factory() {
+      const state = { value: 0.5 };
+      function run(n: number) {
+        const label = "count " + n;
+        const obj = { y: n, x: state.value + n };
+        state.value = obj.x;
+        return label;
+      }
+      return { run };
+    }`;
+  const input = source(t, text);
+  const { ir, javascript, sourceMap } = compileUnit(input);
+  assert.match(javascript, /export function factory/);
+  assert.match(javascript, /sourceMappingURL=module.mjs.map/);
+  assert.deepEqual(sourceMap.sourcesContent, [text]);
+  assert.ok(sourceMap.mappings.length);
+  const [factory, run] = ir.functions;
+  assert.equal(factory.sites.length, 1);
+  const [concat, load, add, allocation, local, store] = run.sites;
+  assert.equal(concat.prediction, null);
+  assert.equal(text.slice(...add.span), "state.value + n");
+  assert.deepEqual(add.operands, ["number", "number"]);
+  assert.equal(load.binding.captured, true);
+  assert.equal(local.binding.captured, false);
+  assert.deepEqual(load.binding, store.binding);
+  assert.deepEqual(allocation.fields.map(f => f.name), ["y", "x"]);
+  const hints = legacyHints(ir, input);
+  assert.match(hints, /BINOP run Add 1 Number/);
+  assert.doesNotMatch(hints, /BINOP run Add 0/);
+  assert.match(hints, /PROP_STORE run value Double/);
+});
+
+test("same-named declarations retain distinct identities and do not share hints", t => {
+  const input = source(t, `
+    function a() { function run(x: number) { return x + x } return run }
+    function b() { function run(x: string) { return x + x } return run }
+    function mix(a: {v:number}, b: {v:string}) { return [a.v, b.v] }
+  `);
+  const { ir } = compileUnit(input);
+  const runs = ir.functions.filter(f => f.name === "run");
+  assert.equal(runs.length, 2);
+  assert.notEqual(runs[0].id, runs[1].id);
+  assert.deepEqual(runs.map(f => f.sites[0].prediction), ["Number", null]);
+  assert.doesNotMatch(legacyHints(ir, input), /BINOP run|PROP_LOAD mix/);
+});
+
+test("invalid types fail before emission", t => {
+  const input = source(t, 'const n: number = "oops";');
+  assert.throws(() => compileUnit(input), /TS2322/);
+});
