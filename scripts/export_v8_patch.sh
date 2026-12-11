@@ -8,5 +8,6 @@ export GIT_INDEX_FILE="$scratch/index"
 git -C v8 read-tree "$pin"
 git -C v8 add -u -- BUILD.gn src
 git -C v8 add -- src/compiler/turbolight-*.{cc,h}
+git -C v8 diff --cached --check "$pin"
 git -C v8 diff --cached --binary "$pin" > "$scratch/v8.patch"
 mv "$scratch/v8.patch" patches/v8.patch

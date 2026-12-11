@@ -9,14 +9,15 @@ d8="$root/v8/out/x64.release/d8"
 scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
 unset TURBOLIGHT_HINTS_FILE TURBOLIGHT_TRACE_HINTS
+start_ns=$(date +%s%N)
 "$node" "$root/compiler/ts-hints/compile.mjs" "$here/fixture.ts" makeMilestoneFixture run '[1.25]' "$scratch/build"
+echo "AOT build $(( ($(date +%s%N) - start_ns) / 1000000 )) ms"
 cd "$scratch/build"
-cat > measure.mjs <<'JS'
-import { makeMilestoneFixture } from "./module.mjs";
-
+cat > measure.js <<'JS'
 const native = globalThis.arguments?.[0];
-const f = makeMilestoneFixture(1.25);
-if (native) Turbolight.loadAot(f.run, native);
+const beforeLoad = performance.now();
+const f = native ? Turbolight.loadImage(native) : globalThis.app.makeMilestoneFixture(1.25);
+const imageLoad = native ? (performance.now() - beforeLoad).toFixed(3) : "-";
 function checkTier() {
   if (native && !Turbolight.isOptimized(f.run)) throw new Error("Lost native entry");
 }
@@ -34,11 +35,16 @@ for (let sample = 0; sample < 7; sample++) {
   checkTier();
 }
 times.sort((a, b) => a - b);
-console.log(cold.toFixed(3), times[3].toFixed(3), first, result, f.outer.value);
+console.log(imageLoad, cold.toFixed(3), times[3].toFixed(3), first, result, f.outer.value);
+JS
+
+cat > measure.mjs <<'JS'
+import "./load.mjs";
+import "./measure.js";
 JS
 
 echo "Node $("$node" -v), Bun $("$bun" -v), $("$d8" --version)"
-echo "engine first_ms_1M median_ms_10M first_sum last_sum final_value"
+echo "engine image_load_ms first_ms_1M median_ms_10M first_sum last_sum final_value"
 measure() {
   local label="$1" row
   shift
@@ -46,11 +52,12 @@ measure() {
   echo "$label $row"
   local values="${row#* }"
   values="${values#* }"
+  values="${values#* }"
   if [[ -z "${reference:-}" ]]; then reference="$values"; fi
   [[ "$values" == "$reference" ]] || { echo "Result mismatch" >&2; exit 1; }
 }
 for round in 1 2 3; do
-  measure AOT "$d8" --no-sparkplug --no-maglev --no-turbofan --module measure.mjs -- entry.aot
+  measure AOT "$d8" --no-sparkplug --no-maglev --no-turbofan measure.js -- app.tli
   measure d8 "$d8" --module measure.mjs
   measure Node "$node" measure.mjs
   measure Bun "$bun" measure.mjs

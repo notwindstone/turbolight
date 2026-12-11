@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { compileUnit } from "./frontend.mjs";
+import { encodeImage } from "./image.mjs";
 import { generatedSites, encodeSites } from "./sites.mjs";
 
 const [input, factory, member, json, output, ...extra] = process.argv.slice(2);
@@ -11,7 +12,10 @@ if (!output || extra.length) {
   console.error("Usage: compile.mjs <input.ts> <exported factory> <method> <JSON argument array> <new directory>");
   process.exit(1);
 }
-if (!Array.isArray(JSON.parse(json))) throw new Error("Factory arguments must be a JSON array");
+const args = JSON.parse(json);
+if (!Array.isArray(args) || args.length > 65535) {
+  throw new Error("Expected an array of up to 65535 factory arguments");
+}
 
 const d8 = fileURLToPath(new URL("../../v8/out/x64.release/d8", import.meta.url));
 const unit = compileUnit(input);
@@ -32,6 +36,14 @@ try {
   fs.writeFileSync(bindings, encodeSites(javascript, sites));
   const env = { ...process.env, TURBOLIGHT_SITES_FILE: bindings };
   delete env.TURBOLIGHT_HINTS_FILE;
+  // V8 validates the runtime flag hash when deserializing. Build the eager
+  // cache with the deployment flags, without running module initialization.
+  const cache = path.join(dir, "module.cache");
+  execFileSync(d8, [
+    "--no-sparkplug", "--no-maglev", "--no-turbofan", "-e",
+    "writeFile(arguments[1], Turbolight.cacheModule(read(arguments[0])));",
+    "--", script, cache,
+  ], { stdio: "inherit", env });
   execFileSync(d8, [
     "--no-enable-lazy-source-positions", "--minimum-invocations-before-optimization=0", "--no-concurrent-recompilation",
     "--module", path.join(dir, "load.mjs"), "-e", `
@@ -44,7 +56,12 @@ try {
       Turbolight.emitAot(closure, output);
     `, "--", factory, member, json, native,
   ], { stdio: "inherit", env });
-  if (!fs.statSync(native).size) throw new Error("Empty native artifact");
+  fs.writeFileSync(path.join(dir, "app.tli"), encodeImage({
+    javascript, factory, member, json,
+    bytecode: fs.readFileSync(cache),
+    native: fs.readFileSync(native),
+  }));
+  fs.unlinkSync(cache);
   fs.unlinkSync(bindings);
 } catch (error) {
   fs.rmSync(dir, { recursive: true, force: true });
