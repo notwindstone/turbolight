@@ -43,7 +43,7 @@ index 68debaf4..fed962aa 100644
        !serializer && !generating_embedded_builtin;
    options.generating_embedded_builtin = generating_embedded_builtin;
 diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
-index 2e589c6d..93120eb7 100644
+index 2e589c6d..94038d93 100644
 --- a/src/compiler/bytecode-graph-builder.cc
 +++ b/src/compiler/bytecode-graph-builder.cc
 @@ -5,7 +5,10 @@
@@ -65,7 +65,7 @@ index 2e589c6d..93120eb7 100644
  #include "src/interpreter/bytecode-array-iterator.h"
  #include "src/interpreter/bytecode-flags-and-tokens.h"
  #include "src/interpreter/bytecode-register.h"
-@@ -542,6 +546,77 @@ class BytecodeGraphBuilder {
+@@ -542,6 +546,100 @@ class BytecodeGraphBuilder {
  
    ObserveNodeInfo const observe_node_info_;
  
@@ -77,6 +77,14 @@ index 2e589c6d..93120eb7 100644
 +    // Only apply build-side hints on synchronous main-thread compilation so
 +    // reading SharedFunctionInfo::DebugNameCStr() is always thread-safe.
 +    if (!local_isolate_->is_main_thread()) return hint;
++    if (auto* sites = TurbolightSites::current) {
++      if (hint == BinaryOperationHint::kNone &&
++          sites->Matches(*shared_info_.object(),
++                         bytecode_iterator().current_offset(), op_name)) {
++        return BinaryOperationHint::kNumber;
++      }
++      return hint;
++    }
 +    std::string key = std::string("BINOP:") + op_name;
 +    int ordinal = turbolight_op_ordinals_[key]++;
 +    if (hint != BinaryOperationHint::kNone) return hint;
@@ -98,6 +106,14 @@ index 2e589c6d..93120eb7 100644
 +      CompareOperationHint hint, const char* op_name) {
 +    if (!TurbolightHints::IsEnabled()) return hint;
 +    if (!local_isolate_->is_main_thread()) return hint;
++    if (auto* sites = TurbolightSites::current) {
++      if (hint == CompareOperationHint::kNone &&
++          sites->Matches(*shared_info_.object(),
++                         bytecode_iterator().current_offset(), op_name)) {
++        return CompareOperationHint::kNumber;
++      }
++      return hint;
++    }
 +    std::string key = std::string("CMPOP:") + op_name;
 +    int ordinal = turbolight_op_ordinals_[key]++;
 +    if (hint != CompareOperationHint::kNone) return hint;
@@ -122,6 +138,13 @@ index 2e589c6d..93120eb7 100644
 +    if (!name.IsString()) return false;
 +    std::string func_name = shared_info_.object()->DebugNameCStr().get();
 +    std::string prop_name = name.AsString().object()->ToCString().get();
++    if (auto* sites = TurbolightSites::current) {
++      const char* prefix = kind == TurbolightHints::AccessKind::kLoad ? "load:"
++          : kind == TurbolightHints::AccessKind::kStore ? "store:" : "define:";
++      return sites->Matches(*shared_info_.object(),
++                            bytecode_iterator().current_offset(),
++                            prefix + prop_name);
++    }
 +    if (TurbolightHints::LookupNamedAccessHint(func_name, prop_name, kind)
 +            .has_value()) {
 +      if (TurbolightHints::TraceEnabled()) {
@@ -143,7 +166,7 @@ index 2e589c6d..93120eb7 100644
    static constexpr int kBinaryOperationHintIndex = 1;
    static constexpr int kCompareOperationHintIndex = 1;
    static constexpr int kCountOperationHintIndex = 0;
-@@ -2109,7 +2184,9 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
+@@ -2109,7 +2207,9 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
    const Operator* op = javascript()->LoadNamed(name, feedback);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -154,7 +177,7 @@ index 2e589c6d..93120eb7 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2218,7 +2295,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+@@ -2218,7 +2318,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
    }
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -170,7 +193,7 @@ index 2e589c6d..93120eb7 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -3260,9 +3344,10 @@ void BytecodeGraphBuilder::VisitNegate() {
+@@ -3260,9 +3367,10 @@ void BytecodeGraphBuilder::VisitNegate() {
  }
  
  void BytecodeGraphBuilder::VisitAdd() {
@@ -183,7 +206,7 @@ index 2e589c6d..93120eb7 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Add(hint));
  }
  
-@@ -3289,23 +3374,26 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
+@@ -3289,23 +3397,26 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
  }
  
  void BytecodeGraphBuilder::VisitSub() {
@@ -216,7 +239,7 @@ index 2e589c6d..93120eb7 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Divide(hint));
  }
  
-@@ -3389,30 +3477,34 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
+@@ -3389,30 +3500,34 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitAddSmi() {
@@ -259,7 +282,7 @@ index 2e589c6d..93120eb7 100644
    BuildBinarySmiOpWithEmbeddedFeedback(javascript()->Divide(hint));
  }
  
-@@ -3614,30 +3706,34 @@ void BytecodeGraphBuilder::VisitTestEqualStrict() {
+@@ -3614,30 +3729,34 @@ void BytecodeGraphBuilder::VisitTestEqualStrict() {
  }
  
  void BytecodeGraphBuilder::VisitTestLessThan() {
@@ -337,7 +360,7 @@ index 514f6b79..acdbc26e 100644
      }
      deps_.Invalidate();
 diff --git a/src/compiler/js-create-lowering.cc b/src/compiler/js-create-lowering.cc
-index f59eb176..57cf5f4f 100644
+index f59eb176..8dae1b85 100644
 --- a/src/compiler/js-create-lowering.cc
 +++ b/src/compiler/js-create-lowering.cc
 @@ -4,7 +4,9 @@
@@ -366,7 +389,7 @@ index f59eb176..57cf5f4f 100644
  #include "src/objects/objects-inl.h"
  #include "src/sandbox/check.h"
  
-@@ -1143,6 +1147,103 @@ Reduction JSCreateLowering::ReduceJSCreateLiteralArrayOrObject(Node* node) {
+@@ -1143,6 +1147,104 @@ Reduction JSCreateLowering::ReduceJSCreateLiteralArrayOrObject(Node* node) {
      ReplaceWithValue(node, value, effect, control);
      return Replace(value);
    }
@@ -384,7 +407,8 @@ index f59eb176..57cf5f4f 100644
 +      Handle<Map> map_handle;
 +      if (TurbolightHints::ResolveStaticObjectLiteralMap(
 +              isolate, native_context().object(), boilerplate, p.flags(),
-+              func_name)
++              func_name, p.feedback().vector->shared_function_info(),
++              p.feedback().slot.ToInt())
 +              .ToHandle(&map_handle)) {
 +        MapRef literal_map = MakeRef(broker(), map_handle);
 +        int const inobject_properties = literal_map.GetInObjectProperties();
@@ -471,7 +495,7 @@ index f59eb176..57cf5f4f 100644
  }
  
 diff --git a/src/compiler/js-native-context-specialization.cc b/src/compiler/js-native-context-specialization.cc
-index 8e22134c..0b542d3f 100644
+index 8e22134c..377ba9e6 100644
 --- a/src/compiler/js-native-context-specialization.cc
 +++ b/src/compiler/js-native-context-specialization.cc
 @@ -4,7 +4,9 @@
@@ -492,7 +516,7 @@ index 8e22134c..0b542d3f 100644
  #include "src/compiler/type-cache.h"
  #include "src/flags/flags.h"
  #include "src/handles/handles.h"
-@@ -2582,10 +2585,99 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
+@@ -2582,10 +2585,112 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
    }
  
    switch (feedback->kind()) {
@@ -517,8 +541,19 @@ index 8e22134c..0b542d3f 100644
 +            source.vector->shared_function_info()->DebugNameCStr().get();
 +        std::string prop_name =
 +            static_name->AsString().object()->ToCString().get();
-+        if (auto field_hint = TurbolightHints::LookupNamedAccessHint(
-+                func_name, prop_name, access_kind)) {
++        std::optional<TurbolightHints::FieldHint> field_hint;
++        if (auto* sites = TurbolightSites::current) {
++          const char* prefix = access_mode == AccessMode::kLoad ? "load:"
++              : access_mode == AccessMode::kStore ? "store:" : "define:";
++          if (sites->MatchesSlot(source.vector->shared_function_info(),
++                                 source.slot.ToInt(), prefix + prop_name)) {
++            field_hint = TurbolightHints::FieldHint::kDouble;
++          }
++        } else {
++          field_hint = TurbolightHints::LookupNamedAccessHint(
++              func_name, prop_name, access_kind);
++        }
++        if (field_hint) {
 +          Node* receiver = NodeProperties::GetValueInput(node, 0);
 +          OptionalMapRef resolved_map;
 +          HeapObjectMatcher m(receiver);
@@ -537,7 +572,9 @@ index 8e22134c..0b542d3f 100644
 +              Handle<Map> map_handle;
 +              if (TurbolightHints::ResolveStaticObjectLiteralMap(
 +                      isolate(), native_context().object(), boilerplate,
-+                      lp.flags(), func_name)
++                      lp.flags(), func_name,
++                      lp.feedback().vector->shared_function_info(),
++                      lp.feedback().slot.ToInt())
 +                      .ToHandle(&map_handle)) {
 +                resolved_map = MakeRef(broker(), map_handle);
 +              }
@@ -595,21 +632,26 @@ index 8e22134c..0b542d3f 100644
      case ProcessedFeedback::kNamedAccess:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..753f8865
+index 00000000..240d230e
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,1301 @@
+@@ -0,0 +1,1481 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
 +
 +#include "src/compiler/turbolight-aot.h"
 +
++#include <algorithm>
 +#include <cstdint>
++#include <cstdlib>
 +#include <cstring>
 +#include <fstream>
++#include <iostream>
++#include <iterator>
 +#include <sstream>
 +#include <string>
++#include <unordered_map>
 +#include <utility>
 +#include <vector>
 +
@@ -617,6 +659,10 @@ index 00000000..753f8865
 +#include "src/builtins/builtins-inl.h"
 +#include "src/codegen/assembler-inl.h"
 +#include "src/codegen/compiler.h"
++#include "src/codegen/source-position-table.h"
++#include "src/compiler/turbolight-hints.h"
++#include "src/interpreter/bytecode-array-iterator.h"
++#include "src/objects/literal-objects-inl.h"
 +#include "src/codegen/external-reference-table.h"
 +#include "src/codegen/reloc-info-inl.h"
 +#include "src/common/globals.h"
@@ -746,6 +792,167 @@ index 00000000..753f8865
 +  size_t size_;
 +  size_t pos_;
 +};
++
++// Bind only against the exact script and live function being compiled.
++// A missing source position is a missed optimization, never an ordinal match.
++bool BindSites(Isolate* isolate, Handle<SharedFunctionInfo> shared,
++               const char* path, TurbolightSites* sites) {
++  using interpreter::Bytecode;
++  using interpreter::Bytecodes;
++  std::ifstream input(path, std::ios::binary);
++  if (!input || !IsScript(shared->script())) return false;
++  std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
++  BinaryReader reader(bytes.data(), bytes.size());
++  char magic[4];
++  std::string source;
++  uint32_t count;
++  Tagged<Object> script_source = Cast<Script>(shared->script())->source();
++  if (!reader.ReadBytes(magic, 4) || std::memcmp(magic, "TLS1", 4) != 0 ||
++      !reader.ReadString(&source) || !IsString(script_source) ||
++      Cast<String>(script_source)->ToStdString() != source ||
++      !reader.ReadU32(&count)) {
++    return false;
++  }
++  std::unordered_map<int, std::string> predictions;
++  for (uint32_t i = 0; i < count; ++i) {
++    int32_t end, pos;
++    std::string op;
++    if (!reader.ReadI32(&end) || !reader.ReadI32(&pos) ||
++        !reader.ReadString(&op) || pos < 0 || pos >= end || op.empty()) {
++      return false;
++    }
++    if (end != shared->EndPosition() || pos < shared->StartPosition()) continue;
++    auto [entry, unique] = predictions.emplace(pos, op);
++    if (!unique) entry->second.clear();
++  }
++  if (input.bad() || !reader.eof()) return false;
++  sites->owner = shared;
++  Handle<BytecodeArray> code(shared->GetBytecodeArray(isolate), isolate);
++  if (!code->HasSourcePositionTable()) return false;
++  SourcePositionTableIterator positions(
++      handle(code->source_position_table(kAcquireLoad), isolate));
++  std::unordered_map<int, int> position_offsets;
++
++  // Literal definitions may lack their own position. Follow the immediate
++  // Star and check receiver and field keys. The reducer independently checks
++  // the actual producer and boilerplate before specializing.
++  int literal_register = -1;
++  bool expect_star = false;
++  std::vector<std::string> pending;
++  for (interpreter::BytecodeArrayIterator it(code); !it.done(); it.Advance()) {
++    const int offset = it.current_offset();
++    const Bytecode bc = it.current_bytecode();
++    if (expect_star) {
++      expect_star = false;
++      if (Bytecodes::IsAnyStar(bc)) {
++        literal_register = it.GetStarTargetRegister().index();
++      } else {
++        pending.clear();
++      }
++    }
++    const bool literal = bc == Bytecode::kCreateObjectLiteral;
++    const bool define = bc == Bytecode::kDefineNamedOwnPropertyInLiteral;
++    const bool named = define || bc == Bytecode::kGetNamedProperty ||
++                       bc == Bytecode::kSetNamedProperty;
++    // Later reducers only have the slot. Suppress every ambiguous slot,
++    // including the case where only one of its instructions was predicted.
++    if (named || literal) {
++      int slot = it.GetFeedbackSlotOperand(literal ? 1 : 2);
++      auto [entry, unique] = sites->slots.emplace(slot, offset);
++      if (!unique) {
++        sites->offsets.erase(entry->second);
++        entry->second = -1;
++        pending.clear();
++        continue;
++      }
++    }
++    if (literal) pending.clear();
++    while (!positions.done() && positions.code_offset() < offset) {
++      positions.Advance();
++    }
++    int pos = -1;
++    std::string expected;
++    if (!positions.done() && positions.code_offset() == offset) {
++      pos = positions.source_position().ScriptOffset();
++      auto prediction = predictions.find(pos);
++      if (prediction != predictions.end()) expected = prediction->second;
++    }
++    if (expected.empty() && !define) continue;
++    std::string op;
++    if (named) {
++      auto key = it.GetConstantForOperand(1, isolate);
++      if (!IsString(*key)) continue;
++      std::string name = Cast<String>(*key)->ToStdString();
++      if (define) {
++        if (pending.empty() || pending.back() != name ||
++            it.GetRegisterOperand(0).index() != literal_register) {
++          pending.clear();
++          continue;
++        }
++        pending.pop_back();
++        op = expected = "define:" + name;
++      } else {
++        op = (bc == Bytecode::kGetNamedProperty ? "load:" : "store:") + name;
++      }
++    } else if (literal) {
++      auto constant = it.GetConstantForOperand(0, isolate);
++      if (!IsObjectBoilerplateDescription(*constant)) continue;
++      auto boiler = Cast<ObjectBoilerplateDescription>(constant);
++      op = "literal:";
++      for (int i = 0; i < boiler->boilerplate_properties_count(); ++i) {
++        if (!IsString(boiler->name(i))) {
++          op.clear();
++          break;
++        }
++        std::string name = Cast<String>(boiler->name(i))->ToStdString();
++        if (i) op += ",";
++        op += name;
++        if (IsUninitializedHole(boiler->value(i))) pending.push_back(name);
++      }
++      if (op != expected) {
++        pending.clear();
++        continue;
++      }
++      std::reverse(pending.begin(), pending.end());
++      expect_star = true;
++    } else {
++      op = Bytecodes::ToString(bc);
++      if (op.starts_with("Test")) op.erase(0, 4);
++      if (op.ends_with("Smi")) op.resize(op.size() - 3);
++    }
++    if (op != expected) continue;
++    // A statement and an expression may share a source position. Only
++    // matching opcodes compete for the same prediction.
++    if (!define) {
++      auto [entry, unique] = position_offsets.emplace(pos, offset);
++      if (!unique) {
++        sites->offsets.erase(entry->second);
++        pending.clear();
++        continue;
++      }
++    }
++    sites->offsets.emplace(offset, op);
++  }
++  if (TurbolightHints::TraceEnabled()) {
++    for (const auto& [pos, prediction] : predictions) {
++      auto bound = position_offsets.find(pos);
++      if (bound == position_offsets.end() ||
++          !sites->offsets.contains(bound->second)) {
++        std::cerr << "[turbolight-sites] skipped " << prediction
++                  << " at JS position " << pos << std::endl;
++      }
++    }
++    for (interpreter::BytecodeArrayIterator it(code); !it.done(); it.Advance()) {
++      auto match = sites->offsets.find(it.current_offset());
++      if (match != sites->offsets.end()) {
++        std::cerr << "[turbolight-sites] bound " << match->second << " @"
++                  << match->first << std::endl;
++      }
++    }
++  }
++  return true;
++}
++
 +
 +enum class ObjectRefKind : uint8_t {
 +  kNativeContext = 0,
@@ -1217,6 +1424,14 @@ index 00000000..753f8865
 +    return false;
 +  }
 +
++  TurbolightSites sites;
++  const char* site_path = std::getenv("TURBOLIGHT_SITES_FILE");
++  if (site_path && !BindSites(isolate, handle(function->shared(), isolate),
++                              site_path, &sites)) {
++    *error_out = "Invalid Turbolight sites, mismatched source or missing positions";
++    return false;
++  }
++
 +  // Ensure feedback vector exists for cold TurboFan compilation.
 +  JSFunction::EnsureFeedbackVector(isolate, function, &is_compiled_scope);
 +
@@ -1225,10 +1440,12 @@ index 00000000..753f8865
 +  std::vector<RecordedDependency> recorded_deps;
 +  {
 +    // The build process sets --minimum-invocations-before-optimization=0.
++    TurbolightSites::current = site_path ? &sites : nullptr;
 +    g_is_emitting = true;
 +    g_recorded_deps = &recorded_deps;
 +    Compiler::CompileOptimized(isolate, function, ConcurrencyMode::kSynchronous,
 +                               CodeKind::TURBOFAN_JS);
++    TurbolightSites::current = nullptr;
 +    g_is_emitting = false;
 +    g_recorded_deps = nullptr;
 +  }
@@ -1975,10 +2192,10 @@ index 00000000..58622921
 +#endif  // V8_COMPILER_TURBOLIGHT_AOT_H_
 diff --git a/src/compiler/turbolight-hints.cc b/src/compiler/turbolight-hints.cc
 new file mode 100644
-index 00000000..5911335a
+index 00000000..6a856ad8
 --- /dev/null
 +++ b/src/compiler/turbolight-hints.cc
-@@ -0,0 +1,333 @@
+@@ -0,0 +1,359 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1999,6 +2216,7 @@ index 00000000..5911335a
 +#include "src/objects/literal-objects-inl.h"
 +#include "src/objects/map-inl.h"
 +#include "src/objects/string-inl.h"
++#include "src/objects/shared-function-info-inl.h"
 +
 +namespace v8 {
 +namespace internal {
@@ -2181,7 +2399,23 @@ index 00000000..5911335a
 +
 +}  // namespace
 +
-+bool TurbolightHints::IsEnabled() { return GetHintsFilePath() != nullptr; }
++thread_local const TurbolightSites* TurbolightSites::current = nullptr;
++
++bool TurbolightSites::Matches(Tagged<SharedFunctionInfo> shared, int offset,
++                              const std::string& operation) const {
++  auto it = offsets.find(offset);
++  return shared == *owner && it != offsets.end() && it->second == operation;
++}
++
++bool TurbolightSites::MatchesSlot(Tagged<SharedFunctionInfo> shared, int slot,
++                                  const std::string& operation) const {
++  auto it = slots.find(slot);
++  return it != slots.end() && Matches(shared, it->second, operation);
++}
++
++bool TurbolightHints::IsEnabled() {
++  return TurbolightSites::current || GetHintsFilePath() != nullptr;
++}
 +
 +bool TurbolightHints::TraceEnabled() {
 +  const char* trace = std::getenv("TURBOLIGHT_TRACE_HINTS");
@@ -2248,7 +2482,8 @@ index 00000000..5911335a
 +MaybeHandle<Map> TurbolightHints::ResolveStaticObjectLiteralMap(
 +    Isolate* isolate, Handle<NativeContext> native_context,
 +    Handle<ObjectBoilerplateDescription> boilerplate, int literal_flags,
-+    const std::string& function_name) {
++    const std::string& function_name, Tagged<SharedFunctionInfo> shared,
++    int slot) {
 +  if (!IsEnabled()) return MaybeHandle<Map>();
 +  if ((literal_flags & ObjectLiteral::kHasNullPrototype) != 0) {
 +    return MaybeHandle<Map>();
@@ -2280,7 +2515,15 @@ index 00000000..5911335a
 +    prop_names.emplace_back(Cast<String>(raw_name)->ToCString().get());
 +  }
 +
-+  auto field_hints = LookupObjectLiteralHint(function_name, prop_names);
++  std::optional<std::vector<FieldHint>> field_hints;
++  if (auto* sites = TurbolightSites::current) {
++    if (!sites->MatchesSlot(shared, slot, MakeLiteralKey("literal", prop_names))) {
++      return MaybeHandle<Map>();
++    }
++    field_hints.emplace(count, FieldHint::kDouble);
++  } else {
++    field_hints = LookupObjectLiteralHint(function_name, prop_names);
++  }
 +  if (!field_hints.has_value() ||
 +      static_cast<int>(field_hints->size()) != count) {
 +    return MaybeHandle<Map>();
@@ -2314,10 +2557,10 @@ index 00000000..5911335a
 +}  // namespace v8
 diff --git a/src/compiler/turbolight-hints.h b/src/compiler/turbolight-hints.h
 new file mode 100644
-index 00000000..52fb5acd
+index 00000000..4fc2a0ec
 --- /dev/null
 +++ b/src/compiler/turbolight-hints.h
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,89 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2327,6 +2570,7 @@ index 00000000..52fb5acd
 +
 +#include <optional>
 +#include <string>
++#include <unordered_map>
 +#include <vector>
 +
 +#include "src/handles/handles.h"
@@ -2336,11 +2580,27 @@ index 00000000..52fb5acd
 +namespace internal {
 +
 +class Isolate;
++class SharedFunctionInfo;
 +class Map;
 +class NativeContext;
 +class ObjectBoilerplateDescription;
 +
 +namespace compiler {
++
++// Only active during one synchronous emission. The owner handle survives GC.
++// Later graph reducers see feedback slots rather than bytecode offsets.
++class TurbolightSites {
++ public:
++  static thread_local const TurbolightSites* current;
++  Handle<SharedFunctionInfo> owner;
++  std::unordered_map<int, std::string> offsets;
++  std::unordered_map<int, int> slots;
++
++  bool Matches(Tagged<SharedFunctionInfo> shared, int offset,
++               const std::string& operation) const;
++  bool MatchesSlot(Tagged<SharedFunctionInfo> shared, int slot,
++                   const std::string& operation) const;
++};
 +
 +// Build-side TypeScript-derived static hints for AOT compilation mode.
 +// Configured via TURBOLIGHT_HINTS_FILE (and optional TURBOLIGHT_TRACE_HINTS=1).
@@ -2381,7 +2641,8 @@ index 00000000..52fb5acd
 +  static MaybeHandle<Map> ResolveStaticObjectLiteralMap(
 +      Isolate* isolate, Handle<NativeContext> native_context,
 +      Handle<ObjectBoilerplateDescription> boilerplate, int literal_flags,
-+      const std::string& function_name);
++      const std::string& function_name, Tagged<SharedFunctionInfo> shared,
++      int slot);
 +};
 +
 +}  // namespace compiler

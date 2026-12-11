@@ -73,7 +73,7 @@ export function compileUnit(input) {
         binding = { span: span(decl), captured: owner !== fn };
       }
       sites.push({
-        kind, span: span(node), key: node.name.text, binding,
+        kind, anchor: value ? node.end : node.name.getStart(source), span: span(node), key: node.name.text, binding,
         prediction: numeric(node) && (!value || numeric(value)) ? "Double" : null,
       });
     }
@@ -94,7 +94,7 @@ export function compileUnit(input) {
         if (node.properties.length && node.properties.every(p =>
           ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) &&
           p.name.text !== "__proto__" && numeric(p.initializer))) {
-          sites.push({ kind: "allocation", span: span(node), fields: node.properties.map(p =>
+          sites.push({ kind: "allocation", anchor: node.getStart(source), span: span(node), fields: node.properties.map(p =>
             ({ name: p.name.text, span: span(p), prediction: "Double" })) });
         }
         return;
@@ -117,7 +117,7 @@ export function compileUnit(input) {
         const op = operations.get(node.operatorToken.kind);
         if (op) {
           sites.push({
-            kind: op[0], op: op[1], span: span(node),
+            kind: op[0], anchor: node.left.end, op: op[1], span: span(node),
             operands: [node.left, node.right].map(n => checker.typeToString(type(n))),
             prediction: numeric(node.left) && numeric(node.right) ? "Number" : null,
           });

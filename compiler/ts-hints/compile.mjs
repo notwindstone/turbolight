@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { compileUnit } from "./frontend.mjs";
-import { legacyHints } from "./extract_hints.mjs";
+import { generatedSites, encodeSites } from "./sites.mjs";
 
 const [input, factory, member, json, output, ...extra] = process.argv.slice(2);
 if (!output || extra.length) {
@@ -14,11 +14,13 @@ if (!output || extra.length) {
 if (!Array.isArray(JSON.parse(json))) throw new Error("Factory arguments must be a JSON array");
 
 const d8 = fileURLToPath(new URL("../../v8/out/x64.release/d8", import.meta.url));
-const { javascript, sourceMap, ir } = compileUnit(input);
+const unit = compileUnit(input);
+const { javascript, sourceMap, ir } = unit;
+const sites = generatedSites(unit);
 const dir = path.resolve(output);
 fs.mkdirSync(dir);
 const script = path.join(dir, "module.mjs");
-const hints = path.join(dir, "module.hints");
+const bindings = path.join(dir, "module.sites");
 const native = path.join(dir, "entry.aot");
 try {
   fs.writeFileSync(script, javascript);
@@ -26,10 +28,12 @@ try {
   // Keep the harness separate so all engines execute the exact emitted module.
   fs.writeFileSync(path.join(dir, "load.mjs"),
     'import * as app from "./module.mjs";\nglobalThis.app = app;\n');
-  fs.writeFileSync(path.join(dir, "module.ir.json"), JSON.stringify(ir, null, 2) + "\n");
-  fs.writeFileSync(hints, legacyHints(ir, input));
+  fs.writeFileSync(path.join(dir, "module.ir.json"), JSON.stringify({ ...ir, generatedSites: sites }, null, 2) + "\n");
+  fs.writeFileSync(bindings, encodeSites(javascript, sites));
+  const env = { ...process.env, TURBOLIGHT_SITES_FILE: bindings };
+  delete env.TURBOLIGHT_HINTS_FILE;
   execFileSync(d8, [
-    "--minimum-invocations-before-optimization=0", "--no-concurrent-recompilation",
+    "--no-enable-lazy-source-positions", "--minimum-invocations-before-optimization=0", "--no-concurrent-recompilation",
     "--module", path.join(dir, "load.mjs"), "-e", `
       const [factory, member, args, output] = globalThis.arguments;
       if (!Object.hasOwn(app, factory)) throw new Error("Missing factory export");
@@ -39,9 +43,9 @@ try {
         throw new Error("Missing closure");
       Turbolight.emitAot(closure, output);
     `, "--", factory, member, json, native,
-  ], { stdio: "inherit", env: { ...process.env, TURBOLIGHT_HINTS_FILE: hints } });
+  ], { stdio: "inherit", env });
   if (!fs.statSync(native).size) throw new Error("Empty native artifact");
-  fs.unlinkSync(hints);
+  fs.unlinkSync(bindings);
 } catch (error) {
   fs.rmSync(dir, { recursive: true, force: true });
   throw error;

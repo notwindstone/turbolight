@@ -133,15 +133,31 @@ compiled module. Preserve scope, module initialization and exception semantics.
 1. **Current prototype.** [The frontend](compiler/ts-hints/frontend.mjs)
    generates JS and a versioned source-level prediction table from one
    checked TS program. [The driver](compiler/ts-hints/compile.mjs) instantiates
-   a trusted factory in d8 and emits one cold closure. The temporary
-   [legacy adapter](compiler/ts-hints/extract_hints.mjs) still targets
-   [name-based V8 hints](v8/src/compiler/turbolight-hints.cc). The
+   a trusted factory in d8 and emits one cold closure. The
    [x64 serializer](v8/src/compiler/turbolight-aot.cc) needs matching JS and
    closure setup in a fresh process. The runtime still contains JIT and
    feedback machinery.
-2. **Bind sites.** Replace the text bridge with verified bytecode bindings.
-   Test duplicate names, folded operators and different receivers sharing
-   a key. Measure missed sites as well as native code quality.
+2. **Bytecode binding in the prototype.** [The site mapper](compiler/ts-hints/sites.mjs)
+   matches exact TypeScript source-map segments to the emitted JS syntax tree.
+   The end of a binary expression's left operand identifies its operator even
+   when the operator has no map segment. The build driver passes a temporary
+   little-endian binary table through `TURBOLIGHT_SITES_FILE`. Its TLS1 format
+   contains the exact UTF-8 module text, record count, and records of function
+   end, JS position and operation with optional property names. Integers and
+   string byte lengths are unsigned 32-bit values. The table is build input
+   only. The driver deletes it after emission.
+
+   V8 compiles Ignition bytecode with source positions before any call to the
+   target. It checks the module, function extent, opcode and keys, then binds
+   predictions to the live SharedFunctionInfo and instruction offsets for one
+   synchronous compilation. An immediate Star instruction links a literal to
+   its receiver register for positionless field definitions. The reducer
+   verifies the actual literal producer and ordered boilerplate. Reducers that
+   only see feedback slots use a unique slot-to-offset mapping. Ambiguous
+   slots or missing matches lose specialization. No sample values are read
+   from the slots. Set `TURBOLIGHT_TRACE_HINTS=1` during compilation to inspect
+   bindings and missed JS positions. The [text adapter](compiler/ts-hints/extract_hints.mjs)
+   remains available for the older in-process comparison tests.
 3. **Own the image.** Package bytecode and module instantiation, extend
    relocations and frame translations, and test multiple functions, changed
    shapes, GC and deopt after visible writes across processes.
@@ -190,16 +206,28 @@ currently tested for the milestone pattern and is limited by the serializer.
 * `module.ir.json` and `module.mjs.map` are build diagnostics. The map embeds
   the original source. IR v1 covers named function declarations, simple numeric
   object literals, selected arithmetic and comparisons, property reads and
-  simple property assignments. The adapter omits duplicate declaration names.
-  V8 still receives temporary text predictions. It does not read the JSON
-  or source map at runtime.
+  simple property assignments. The generatedSites array relates source spans
+  to emitted positions. V8 does not read the JSON or source map at runtime.
 * `entry.aot` is the native artifact for the selected closure. The example
   needs both JS files and this artifact.
 
-Run `"$node_bin" --test compiler/ts-hints/frontend.test.mjs` to test prediction
-collection and lowering. Run `bash benchmarks/milestone1/compare_native.sh`
+Run `"$node_bin" --test compiler/ts-hints/*.test.mjs` to test prediction
+collection, lowering and bytecode binding. Run `bash benchmarks/milestone1/compare_native.sh`
 to compare the same emitted module in three fresh processes per engine.
 First-call timing covers one million loop iterations after loading. Each
 process then reports the median of seven ten-million-iteration calls. The
 script checks results and final state across engines and verifies the native
 tier after each AOT call. These measurements exclude startup, build and load.
+
+
+## Engine checkout and patches
+
+The root repository tracks [the engine patch](patches/v8.patch) against the
+revision in [v8-pin.json](v8-pin.json). The local V8 checkout, dependencies,
+toolchains and build outputs are excluded. On a clean checkout of that V8
+revision, apply the patch once with `git -C v8 apply ../patches/v8.patch`.
+After syncing dependencies, use [the GN settings](scripts/args.gn) for
+`v8/out/x64.release`, generate the build with GN and build d8 with Ninja.
+After engine edits, run `bash scripts/export_v8_patch.sh` and review the patch
+before committing. The export uses a temporary index and includes tracked
+changes to BUILD.gn and src plus new turbolight compiler sources.
