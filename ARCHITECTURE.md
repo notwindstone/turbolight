@@ -250,7 +250,7 @@ unknown callbacks and asynchronous suspension.
 
 ### Built-in effects and collection
 
-The [frontend summaries](compiler/ts-hints/builtins.mjs) record conditional
+The [frontend summaries](compiler/ts-hints/builtins.ts) record conditional
 effects and source spans in `module.ir.json`. These are inputs for future
 escape analysis. A TypeScript library signature identifies a candidate.
 The optimizer must independently prove or guard every precondition.
@@ -421,12 +421,12 @@ compiled module. Preserve scope, module initialization and exception semantics.
 
 ## Implementation checkpoints
 
-1. **Current prototype.** [The frontend](compiler/ts-hints/frontend.mjs)
+1. **Current prototype.** [The frontend](compiler/ts-hints/frontend.ts)
    generates JS and a versioned source-level prediction table from one
-   checked TS program. [The driver](compiler/ts-hints/compile.mjs) can link
+   checked TS program. [The driver](compiler/ts-hints/compile.ts) can link
    a standalone module without evaluating its statements or instantiate a
    trusted factory to discover its closures. It emits each target cold.
-2. **Bytecode binding in the prototype.** [The site mapper](compiler/ts-hints/sites.mjs)
+2. **Bytecode binding in the prototype.** [The site mapper](compiler/ts-hints/sites.ts)
    matches exact TypeScript source-map segments to the emitted JS syntax tree.
    The end of a binary expression's left operand identifies its operator even
    when the operator has no map segment. The build driver passes a temporary
@@ -464,7 +464,7 @@ compiled module. Preserve scope, module initialization and exception semantics.
    only see feedback slots use a unique slot-to-offset mapping. Ambiguous
    slots or missing matches lose specialization. No sample values are read
    from the slots. Set `TURBOLIGHT_TRACE_HINTS=1` during compilation to inspect
-   bindings and missed JS positions. The [text adapter](compiler/ts-hints/extract_hints.mjs)
+   bindings and missed JS positions. The [text adapter](compiler/ts-hints/extract_hints.ts)
    remains available for the older in-process comparison tests.
 3. **Standalone image.** One synchronous module can share state across
    native functions. Each has independent deoptimization metadata. Direct
@@ -492,7 +492,7 @@ multiple independent runs before drawing performance conclusions.
 
 ## Application images
 
-The deployable file is `app.tli`. The [writer](compiler/ts-hints/image.mjs)
+The deployable file is `app.tli`. The [writer](compiler/ts-hints/image.ts)
 and [reader](v8/src/compiler/turbolight-aot.cc) use the eight ASCII bytes
 `TLIMG001`, `TLIMG002` or `TLIMG003` followed by six common sections.
 Each section starts with a
@@ -787,6 +787,26 @@ Linux x64 with the same system library and CPU requirements as the build.
 The runner drains V8 microtasks for Promise results before printing the
 fulfilled value or reporting rejection. A still-pending Promise is an error.
 There is no host event loop, timer service or module resolver.
+
+## Checking the compiler frontend
+
+The [frontend](compiler/ts-hints/frontend.ts) and its [IR types](compiler/ts-hints/ir.ts)
+use strict TypeScript. The pinned Node.js runtime strips types when it
+loads the compiler. This step does not check types. Run the separate type
+check from the repository root with the local toolchain.
+
+```sh
+(
+  cd compiler/ts-hints
+  ../../tools/bun-linux-x64/bun install --frozen-lockfile
+  ../../tools/bun-linux-x64/bun run typecheck
+)
+```
+
+The [compiler configuration](compiler/ts-hints/tsconfig.json) applies to the
+frontend. The compiler checks application sources with the options in
+`compileUnit`. The two `.mjs` launchers preserve existing command lines.
+The compiler still emits JavaScript modules for V8.
 
 ## Running the current compiler
 

@@ -3,8 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { compileUnit } from "./frontend.mjs";
-import { legacyHints } from "./extract_hints.mjs";
+import { compileUnit } from "./frontend.ts";
+import { legacyHints } from "./extract_hints.ts";
 
 function source(t, text) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-frontend-"));

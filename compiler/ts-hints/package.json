@@ -1,5 +1,14 @@
 {
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test *.test.mjs"
+  },
   "dependencies": {
     "typescript": "5"
+  },
+  "devDependencies": {
+    "@types/node": "26"
   }
 }

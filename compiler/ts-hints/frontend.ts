@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import ts from "typescript";
-import { createVirtualObjects } from "./virtual-objects.mjs";
-import { analyzeEscapes } from "./escape.mjs";
-import { builtinSummary } from "./builtins.mjs";
+import { createVirtualObjects } from "./virtual-objects.ts";
+import { analyzeEscapes } from "./escape.ts";
+import { builtinSummary } from "./builtins.ts";
+import { hasBody, type FunctionBody } from "./ast.ts";
+import { at, type ModuleIR, type Site, type Span, type Unit } from "./ir.ts";
 
-const operations = new Map([
+const operations = new Map<ts.SyntaxKind, ["binary" | "compare", string]>([
   [ts.SyntaxKind.PlusToken, ["binary", "Add"]],
   [ts.SyntaxKind.MinusToken, ["binary", "Sub"]],
   [ts.SyntaxKind.AsteriskToken, ["binary", "Mul"]],
@@ -16,7 +18,7 @@ const operations = new Map([
   [ts.SyntaxKind.GreaterThanEqualsToken, ["compare", "GreaterThanOrEqual"]],
 ]);
 
-function isNumber(type) {
+function isNumber(type: ts.Type): boolean {
   return !!(type.flags & ts.TypeFlags.NumberLike) ||
     (type.isUnion() && type.types.every(isNumber));
 }
@@ -30,7 +32,7 @@ const options = {
   newLine: ts.NewLineKind.LineFeed,
 };
 
-export function compileUnit(input) {
+export function compileUnit(input: string): Unit {
   const file = path.resolve(input);
   const program = ts.createProgram([file], options);
   const diagnostics = ts.getPreEmitDiagnostics(program);
@@ -39,31 +41,39 @@ export function compileUnit(input) {
   }
   const checker = program.getTypeChecker();
   const source = program.getSourceFile(file);
-  let javascript, sourceMap;
+  if (!source) throw new Error("Missing TypeScript source: " + file);
+  let javascript: string | undefined;
+  let mapText: string | undefined;
   const result = program.emit(source, (name, data) => {
     if (name.endsWith(".js")) javascript = data;
-    if (name.endsWith(".js.map")) sourceMap = JSON.parse(data);
+    if (name.endsWith(".js.map")) mapText = data;
   });
-  if (result.emitSkipped || !javascript || !sourceMap) throw new Error("Expected an emittable .ts file");
+  if (result.emitSkipped || !javascript || !mapText) throw new Error("Expected an emittable .ts file");
 
   const moduleId = createHash("sha256")
     .update(JSON.stringify([ts.version, options, source.text])).digest("hex");
-  const ir = { version: 1, moduleId, typescript: ts.version, shapes: [], functions: [], builtinCalls: [] };
-  const span = node => [node.getStart(source), node.end];
-  const type = node => checker.getTypeAtLocation(node);
-  const numeric = node => isNumber(type(node));
+  const ir: ModuleIR = {
+    version: 1, moduleId, typescript: ts.version, shapes: [], functions: [], builtinCalls: [],
+    virtualObjects: { version: 1, shapes: [], objects: [], values: [] },
+    exports: [], moduleSites: [], moduleCalls: [], allocations: [],
+  };
+  const span = (node: ts.Node): Span => [node.getStart(source), node.end];
+  const type = (node: ts.Node) => checker.getTypeAtLocation(node);
+  const numeric = (node: ts.Node) => isNumber(type(node));
 
   for (const stmt of source.statements) {
     if (!ts.isInterfaceDeclaration(stmt)) continue;
-    const fields = stmt.members.filter(m => ts.isPropertySignature(m) && ts.isIdentifier(m.name))
-      .map(m => ({ name: m.name.text, type: checker.typeToString(type(m)) }));
+    const fields = [];
+    for (const m of stmt.members) {
+      if (ts.isPropertySignature(m) && ts.isIdentifier(m.name))
+        fields.push({ name: m.name.text, type: checker.typeToString(type(m)) });
+    }
     ir.shapes.push({ name: stmt.name.text, span: span(stmt), fields });
   }
 
-  const id = fn => moduleId + "@" + fn.getStart(source);
+  const id = (fn: ts.FunctionDeclaration) => moduleId + "@" + fn.getStart(source);
   const objects = createVirtualObjects(source, checker, ir, id, numeric);
   const moduleSymbol = checker.getSymbolAtLocation(source);
-  ir.exports = [];
   if (moduleSymbol) {
     for (const symbol of checker.getExportsOfModule(moduleSymbol)) {
       const target = symbol.flags & ts.SymbolFlags.Alias
@@ -77,18 +87,17 @@ export function compileUnit(input) {
     }
   }
 
-  function analyze(fn) {
-    const sites = [];
-    const calls = [];
-    if (fn === source) {
+  function analyze(fn: FunctionBody | ts.SourceFile) {
+    const sites: Site[] = [];
+    const calls: ModuleIR["moduleCalls"] = [];
+    if (ts.isSourceFile(fn)) {
       ir.moduleSites = sites;
       ir.moduleCalls = calls;
     } else ir.functions.push({
-      id: id(fn), calls,
-      name: fn.name.text, span: span(fn), sites,
+      id: id(fn), calls, name: fn.name.text, span: span(fn), sites, parameters: [],
     });
 
-    function access(node, kind, value) {
+    function access(node: ts.PropertyAccessExpression, kind: "load" | "store", value?: ts.Expression) {
       const receiver = node.expression;
       const decl = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver)?.valueDeclaration;
       let binding;
@@ -97,14 +106,15 @@ export function compileUnit(input) {
         binding = { span: span(decl), captured: owner !== fn };
       }
       sites.push({
-        kind, anchor: value ? node.end : node.name.getStart(source), span: span(node), key: node.name.text, binding,
+        kind, anchor: value ? node.end : node.name.getStart(source), span: span(node), key: node.name.text,
+        ...(binding && { binding }),
         prediction: numeric(node) && (!value || numeric(value)) ? "Double" : null,
       });
     }
 
     // Keep evaluation order for the temporary legacy adapter. The spans,
     // including those of unpredicted operations, are the frontend identities.
-    function walk(node) {
+    function walk(node: ts.Node | undefined) {
       if (!node || ts.isFunctionLike(node) || ts.isTypeNode(node)) return;
       if (ts.isCallExpression(node)) {
         const summary = builtinSummary(node, program, checker);
@@ -124,12 +134,12 @@ export function compileUnit(input) {
       }
       if (ts.isObjectLiteralExpression(node)) {
         ts.forEachChild(node, walk);
-        const object = objects.declare(node, fn === source ? undefined : fn);
-        const layout = object && objects.fields(object);
-        if (layout?.length) {
+        const object = objects.declare(node, ts.isSourceFile(fn) ? undefined : fn);
+        if (object?.fields.length) {
+          const layout = objects.fields(object);
           sites.push({ kind: "allocation", object: object.id, anchor: node.getStart(source),
             span: object.span, fields: layout.map(({ name, value }, i) =>
-              ({ name, span: span(node.properties[i]),
+              ({ name, span: span(at(node.properties, i)),
                  prediction: value.type === "number" ? "Double" : "Tagged" })) });
         }
         return;
@@ -161,11 +171,11 @@ export function compileUnit(input) {
       }
       ts.forEachChild(node, walk);
     }
-    walk(fn === source ? source : fn.body);
+    walk(ts.isSourceFile(fn) ? fn : fn.body);
   }
 
-  function findFunctions(node) {
-    if (ts.isFunctionDeclaration(node) && node.name && node.body) analyze(node);
+  function findFunctions(node: ts.Node) {
+    if (hasBody(node)) analyze(node);
     ts.forEachChild(node, findFunctions);
   }
   analyze(source);
@@ -173,7 +183,7 @@ export function compileUnit(input) {
   analyzeEscapes(source, checker, ir, id, numeric, objects);
   // A local layout is only a candidate. At the access V8 still verifies
   // the actual producer and descriptor before lowering the load or store.
-  const taggedKeys = new Set();
+  const taggedKeys = new Set<string>();
   for (const object of ir.virtualObjects.objects) {
     for (const { name, value } of objects.fields(object)) {
       if (value.type !== "number") taggedKeys.add(name);
@@ -181,31 +191,39 @@ export function compileUnit(input) {
   }
   for (const sites of [ir.moduleSites, ...ir.functions.map(f => f.sites)]) {
     for (const site of sites) {
-      if (site.key && !site.prediction && taggedKeys.has(site.key)) site.prediction = "Tagged";
+      if ("key" in site && site.key && !site.prediction && taggedKeys.has(site.key)) site.prediction = "Tagged";
     }
   }
   // Preserve generated positions when publishing under the driver's fixed name.
   javascript = javascript.replace(/\/\/# sourceMappingURL=.*$/, "//# sourceMappingURL=module.mjs.map");
-  sourceMap.file = "module.mjs";
-  sourceMap.sources = [path.basename(file)];
-  sourceMap.sourcesContent = [source.text];
-  return { ir, javascript, sourceMap };
+  const map: unknown = JSON.parse(mapText);
+  if (!map || typeof map !== "object" || !("version" in map) || map.version !== 3 ||
+      !("mappings" in map) || typeof map.mappings !== "string" ||
+      !("names" in map) || !Array.isArray(map.names) || !map.names.every(n => typeof n === "string")) {
+    throw new Error("Invalid TypeScript source map");
+  }
+  const sourceMap: Unit["sourceMap"] = {
+    version: map.version, file: "module.mjs", sourceRoot: "", sources: [path.basename(file)],
+    names: map.names, mappings: map.mappings, sourcesContent: [source.text],
+  };
+  return { ir, javascript, sourceMap, lineStarts: source.getLineStarts() };
 }
 
 // Follow direct lexical call edges only. Runtime dispatch still observes
 // binding changes. Each declaration gets one native body, even in a cycle.
-export function reachableExports(ir, requested) {
+export function reachableExports(ir: ModuleIR, requested: string[]) {
   const functions = new Map(ir.functions.map(f => [f.id, f]));
   const bindings = new Map(ir.exports.map(e => [e.name, e.id]));
   const exported = new Map(ir.exports.map(e => [e.id, e.name]));
-  const selected = new Set(requested.map(name => bindings.get(name)));
+  const selected = new Set(requested.map(name => bindings.get(name)).filter(id => id !== undefined));
   const result = [...requested];
   const pending = [...ir.moduleCalls.map(c => c.target), ...selected];
-  const visited = new Set();
+  const visited = new Set<string>();
   for (const id of pending) {
     if (visited.has(id)) continue;
     visited.add(id);
-    if (!selected.has(id) && exported.has(id)) result.push(exported.get(id));
+    const name = exported.get(id);
+    if (!selected.has(id) && name !== undefined) result.push(name);
     for (const call of functions.get(id)?.calls ?? []) pending.push(call.target);
   }
   return result;

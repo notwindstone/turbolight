@@ -5,8 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { compileUnit } from "./frontend.mjs";
-import { encodeSites, generatedSites } from "./sites.mjs";
+import { compileUnit } from "./frontend.ts";
+import { encodeSites, generatedSites } from "./sites.ts";
 
 const d8 = fileURLToPath(new URL("../../v8/out/x64.release/d8", import.meta.url));
 

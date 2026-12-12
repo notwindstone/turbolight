@@ -5,8 +5,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { encodeImage } from "./image.mjs";
-import { encodeSites } from "./sites.mjs";
+import { encodeImage } from "./image.ts";
+import { encodeSites } from "./sites.ts";
 import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));

@@ -15,7 +15,7 @@ The runtime has no just-in-time (JIT) compiler.
 ## Try the example
 
 Follow the [build instructions](ARCHITECTURE.md#engine-checkout-and-patches).
-Check the [compiler prerequisites](ARCHITECTURE.md#running-the-current-compiler).
+Install the [frontend dependencies](ARCHITECTURE.md#checking-the-compiler-frontend).
 Run these commands from the repository root. Use a new directory for `demo`.
 
 ```sh
