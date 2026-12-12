@@ -126,10 +126,11 @@ export function compileUnit(input) {
         ts.forEachChild(node, walk);
         const object = objects.declare(node, fn === source ? undefined : fn);
         const layout = object && objects.fields(object);
-        if (layout?.length && layout.every(f => f.value.type === "number")) {
+        if (layout?.length) {
           sites.push({ kind: "allocation", object: object.id, anchor: node.getStart(source),
-            span: object.span, fields: layout.map(({ name }, i) =>
-              ({ name, span: span(node.properties[i]), prediction: "Double" })) });
+            span: object.span, fields: layout.map(({ name, value }, i) =>
+              ({ name, span: span(node.properties[i]),
+                 prediction: value.type === "number" ? "Double" : "Tagged" })) });
         }
         return;
       }
@@ -170,6 +171,19 @@ export function compileUnit(input) {
   analyze(source);
   findFunctions(source);
   analyzeEscapes(source, checker, ir, id, numeric, objects);
+  // A local layout is only a candidate. At the access V8 still verifies
+  // the actual producer and descriptor before lowering the load or store.
+  const taggedKeys = new Set();
+  for (const object of ir.virtualObjects.objects) {
+    for (const { name, value } of objects.fields(object)) {
+      if (value.type !== "number") taggedKeys.add(name);
+    }
+  }
+  for (const sites of [ir.moduleSites, ...ir.functions.map(f => f.sites)]) {
+    for (const site of sites) {
+      if (site.key && !site.prediction && taggedKeys.has(site.key)) site.prediction = "Tagged";
+    }
+  }
   // Preserve generated positions when publishing under the driver's fixed name.
   javascript = javascript.replace(/\/\/# sourceMappingURL=.*$/, "//# sourceMappingURL=module.mjs.map");
   sourceMap.file = "module.mjs";

@@ -658,3 +658,62 @@ test("shorthand pair returns preserve signed zero and nonfinite numbers", t => {
   assert.equal(result.stdout, "-Infinity,Infinity\nInfinity,NaN\n0.25,-Infinity\n");
   assert.equal(result.stderr.match(/call_ns=\d+ native=1 feedback=0 unchanged=1/g)?.length, 3);
 });
+
+test("mixed literals survive GC and preserve reference identity, constants and key order", t => {
+  const { run, image, ir } = compileFixture(t, `
+    let saved: object | undefined;
+    export function run(x: number, tag: string, active: boolean, owner: object) {
+      const row = { x, tag, active, owner, text: "a\\u0000b", ok: true, end: null };
+      saved = row;
+      return row;
+    }
+  `, "--module", "run");
+  assert.ok(ir.generatedSites.some(s => s.operation === "literal:x,tag,active,owner,text,ok,end|DTTTTTT"));
+  const result = run('[2.5,"t",true,{}]');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /native=1 feedback=0 unchanged=1/);
+  enableGcForImage(image);
+  const check = execFileSync(host, [...flags, "--expose-gc", "-e", `
+    const app = Turbolight.loadImage(arguments[0]);
+    const ref = {};
+    const row = app.run(-0, "red", true, ref);
+    gc();
+    const next = app.run(2, "blue", false, ref);
+    gc();
+    print(Object.keys(row).join(), Object.is(row.x, -0), row.owner === ref,
+          row.tag, row.active, row.text.length, row.text.charCodeAt(1), row.ok, row.end);
+    print(next !== row, next.owner === ref, next.active, Turbolight.isOptimized(app.run));
+  `, "--", image], { env: frozenEnv, encoding: "utf8" });
+  assert.equal(check, "x,tag,active,owner,text,ok,end true true red true 3 0 true null\ntrue true false true\n");
+});
+
+test("same key order supports independently typed layouts and a numeric guard failure", t => {
+  const { run } = compileFixture(t, `
+    export function run(x: number, y: string) {
+      const a = {x, y};
+      const b = {x: y, y: x};
+      const c = {x, y: x};
+      return a.x + b.y + c.x + a.y + b.x;
+    }
+  `, "--module", "run");
+  const result = run('[1.5,"q"]', '["t","q"]');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "4.5qq\ntttqq\n");
+  assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
+});
+
+test("wide fixed layouts and literals beyond in-object capacity preserve every field", t => {
+  for (const width of [24, 320]) {
+    const fields = Array.from({length: width}, (_, i) => "k" + i + ": " + (i % 2 ? "tag" : "x"));
+    const { run } = compileFixture(t, `
+      export function run(x: number, tag: string) {
+        const row = { ${fields.join(",")} };
+        return Object.keys(row).length + ":" + row.k0 + row.k${width - 1};
+      }
+    `, "--module", "run");
+    const result = run('[4,"z"]');
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, width + ":4z\n");
+    assert.match(result.stderr, /native=1 feedback=0 unchanged=1/);
+  }
+});

@@ -12,6 +12,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 unset TURBOLIGHT_HINTS_FILE TURBOLIGHT_TRACE_HINTS
 case "${1:-}" in
   "") compile=("$here/fixture.ts" makeMilestoneFixture run '[1.25]') ;;
+  --mixed) compile=("$here/../mixed/fixture.ts" --module run '[]') ;;
   --module) compile=("$here/../module/fixture.ts" --module run '[]') ;;
   --module-unboxed) compile=(--explain --no-inline "$here/../module/fixture.ts" --module run '[]') ;;
   --returns|--returns-control|--returns-inline)
@@ -24,7 +25,7 @@ case "${1:-}" in
     if [[ "$1" == "--escape-tagged" ]]; then compile=(--no-unboxed-calls "${compile[@]}"); fi
     if [[ "$1" == "--escape-control" ]]; then compile=(--no-scalar-calls "${compile[@]}"); fi ;;
   --intrinsics) compile=("$here/../intrinsics/fixture.ts" --module run '[]') ;;
-  *) echo "Usage: $0 [--module|--module-unboxed|--intrinsics|--escape|--escape-tagged|--escape-inline|--escape-control|--returns|--returns-control|--returns-inline] [--compat]" >&2; exit 1 ;;
+  *) echo "Usage: $0 [--mixed|--module|--module-unboxed|--intrinsics|--escape|--escape-tagged|--escape-inline|--escape-control|--returns|--returns-control|--returns-inline] [--compat]" >&2; exit 1 ;;
 esac
 if [[ $# -gt 2 || ( $# -eq 2 && "$2" != "--compat" ) ]]; then
   echo "Expected --compat after benchmark selection" >&2

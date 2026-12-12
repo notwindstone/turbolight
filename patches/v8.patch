@@ -1026,7 +1026,7 @@ index 514f6b79..586876ee 100644
    if (cell.value(broker_).AsSmi() != Protectors::kProtectorValid) return false;
    RecordDependency(zone_->New<ProtectorDependency>(cell));
 diff --git a/src/compiler/js-create-lowering.cc b/src/compiler/js-create-lowering.cc
-index f59eb176..2257e904 100644
+index f59eb176..b9c0512a 100644
 --- a/src/compiler/js-create-lowering.cc
 +++ b/src/compiler/js-create-lowering.cc
 @@ -4,7 +4,9 @@
@@ -1055,7 +1055,7 @@ index f59eb176..2257e904 100644
  #include "src/objects/objects-inl.h"
  #include "src/sandbox/check.h"
  
-@@ -1143,6 +1147,106 @@ Reduction JSCreateLowering::ReduceJSCreateLiteralArrayOrObject(Node* node) {
+@@ -1143,6 +1147,117 @@ Reduction JSCreateLowering::ReduceJSCreateLiteralArrayOrObject(Node* node) {
      ReplaceWithValue(node, value, effect, control);
      return Replace(value);
    }
@@ -1085,12 +1085,14 @@ index f59eb176..2257e904 100644
 +        inobject_fields.reserve(inobject_properties);
 +
 +        bool ok = true;
++        bool all_double = true;
 +        for (InternalIndex i : InternalIndex::Range(nof)) {
 +          PropertyDetails const details =
 +              literal_map.GetPropertyDetails(broker(), i);
 +          if (details.location() != PropertyLocation::kField ||
 +              details.kind() != PropertyKind::kData ||
-+              !details.representation().IsDouble()) {
++              !(details.representation().IsDouble() ||
++                details.representation().IsTagged())) {
 +            ok = false;
 +            break;
 +          }
@@ -1114,6 +1116,14 @@ index f59eb176..2257e904 100644
 +                                ConstFieldInfo::None()};
 +          double initial_val = 0.0;
 +          Tagged<Object> raw_val = boilerplate->value(field_num);
++          if (details.representation().IsTagged()) {
++            all_double = false;
++            Node* value = IsUninitializedHole(raw_val)
++                ? jsgraph()->UndefinedConstant()
++                : jsgraph()->ConstantNoHole(MakeRef(broker(), raw_val), broker());
++            inobject_fields.emplace_back(access, value);
++            continue;
++          }
 +          if (IsNumber(raw_val)) {
 +            initial_val = Object::NumberValue(raw_val);
 +          }
@@ -1138,7 +1148,8 @@ index f59eb176..2257e904 100644
 +          if (TurbolightHints::TraceEnabled()) {
 +            std::cerr << "[turbolight-hints] lowered CreateObjectLiteral in "
 +                      << func_name << " (" << nof
-+                      << " Double in-object fields, instance_size="
++                      << (all_double ? " Double" : " mixed")
++                      << " in-object fields, instance_size="
 +                      << literal_map.instance_size() << ")" << std::endl;
 +          }
 +          AllocationBuilder a(jsgraph(), broker(), effect, control);
@@ -1163,7 +1174,7 @@ index f59eb176..2257e904 100644
  }
  
 diff --git a/src/compiler/js-generic-lowering.cc b/src/compiler/js-generic-lowering.cc
-index 9c7d7c3a..fbb4aaa1 100644
+index 9c7d7c3a..63e9262b 100644
 --- a/src/compiler/js-generic-lowering.cc
 +++ b/src/compiler/js-generic-lowering.cc
 @@ -3,6 +3,7 @@
@@ -1235,8 +1246,34 @@ index 9c7d7c3a..fbb4aaa1 100644
      n->RemoveInput(JSSetNamedPropertyNode::FeedbackVectorIndex());
      node->InsertInput(zone(), 1, jsgraph()->ConstantNoHole(p.name(), broker()));
      ReplaceWithRuntimeCall(node, Runtime::kSetNamedProperty);
+@@ -483,6 +506,12 @@ void JSGenericLowering::LowerJSDefineNamedOwnProperty(Node* node) {
+   FrameState frame_state = n.frame_state();
+   Node* outer_state = frame_state.outer_frame_state();
+   static_assert(JSDefineNamedOwnPropertyNode::FeedbackVectorIndex() == 2);
++  if (TurbolightAot::IsEmitting() && p.in_literal()) {
++    n->RemoveInput(JSDefineNamedOwnPropertyNode::FeedbackVectorIndex());
++    node->InsertInput(zone(), 1, jsgraph()->ConstantNoHole(p.name(), broker()));
++    ReplaceWithRuntimeCall(node, Runtime::kCreateDataProperty);
++    return;
++  }
+   if (outer_state->opcode() != IrOpcode::kFrameState) {
+     n->RemoveInput(JSDefineNamedOwnPropertyNode::FeedbackVectorIndex());
+     node->InsertInput(zone(), 1, jsgraph()->ConstantNoHole(p.name(), broker()));
+@@ -823,6 +852,12 @@ void JSGenericLowering::LowerJSCreateLiteralObject(Node* node) {
+                     jsgraph()->ConstantNoHole(p.constant(), broker()));
+   node->InsertInput(zone(), 3, jsgraph()->SmiConstant(p.flags()));
+ 
++  if (TurbolightAot::IsEmitting()) {
++    // Includes literals beyond the fast in-object layout capacity.
++    node->ReplaceInput(0, jsgraph()->UndefinedConstant());
++    ReplaceWithRuntimeCall(node, Runtime::kCreateObjectLiteral);
++    return;
++  }
+   // Use the CreateShallowObjectLiteratal builtin only for shallow boilerplates
+   // without elements up to the number of properties that the stubs can handle.
+   if ((p.flags() & AggregateLiteral::kIsShallow) != 0 &&
 diff --git a/src/compiler/js-native-context-specialization.cc b/src/compiler/js-native-context-specialization.cc
-index 8e22134c..5b157fca 100644
+index 8e22134c..ee264bc3 100644
 --- a/src/compiler/js-native-context-specialization.cc
 +++ b/src/compiler/js-native-context-specialization.cc
 @@ -4,7 +4,9 @@
@@ -1257,7 +1294,7 @@ index 8e22134c..5b157fca 100644
  #include "src/compiler/type-cache.h"
  #include "src/flags/flags.h"
  #include "src/handles/handles.h"
-@@ -2582,10 +2585,119 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
+@@ -2582,10 +2585,125 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
    }
  
    switch (feedback->kind()) {
@@ -1334,9 +1371,13 @@ index 8e22134c..5b157fca 100644
 +                !receiver_map.is_dictionary_map()) {
 +              PropertyAccessInfo access_info = broker()->GetPropertyAccessInfo(
 +                  receiver_map, *static_name, access_mode, {});
-+              bool rep_matches =
-+                  (*field_hint == TurbolightHints::FieldHint::kDouble &&
-+                   access_info.field_representation().IsDouble());
++              // A tagged slot accepts the full JS value. Never infer a
++              // narrower representation from the TypeScript prediction.
++              bool rep_matches = access_info.field_representation().IsDouble() ||
++                  (TurbolightSites::current &&
++                   (receiver->opcode() == IrOpcode::kJSCreateLiteralObject ||
++                    receiver->opcode() == IrOpcode::kFinishRegion) &&
++                   access_info.field_representation().IsTagged());
 +              if ((access_info.IsDataField() ||
 +                   access_info.IsFastDataConstant()) &&
 +                  !access_info.holder().has_value() && rep_matches) {
@@ -1350,7 +1391,9 @@ index 8e22134c..5b157fca 100644
 +                                 : "PROP_LOAD ");
 +                  std::cerr << "[turbolight-hints] specialized " << label
 +                            << func_name << " ." << prop_name
-+                            << " -> Double field (CheckMaps + "
++                            << (access_info.field_representation().IsDouble()
++                                    ? " -> Double" : " -> Tagged")
++                            << " field (CheckMaps + "
 +                            << (access_kind ==
 +                                        TurbolightHints::AccessKind::kLoad
 +                                    ? "LoadField"
@@ -1438,10 +1481,10 @@ index ce2d91e3..40b5d39e 100644
        case IrOpcode::kArgumentsLengthState:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..1233c61d
+index 00000000..3b97c8c1
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,2120 @@
+@@ -0,0 +1,2203 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1468,6 +1511,7 @@ index 00000000..1233c61d
 +#include "src/codegen/compiler.h"
 +#include "src/codegen/source-position-table.h"
 +#include "src/compiler/turbolight-hints.h"
++#include "src/compiler/turbolight-layout.h"
 +#include "src/compiler/turbolight-intrinsics.h"
 +#include "src/interpreter/bytecode-array-iterator.h"
 +#include "src/interpreter/bytecode-flags-and-tokens.h"
@@ -1578,6 +1622,7 @@ index 00000000..1233c61d
 +  BinaryReader(const uint8_t* data, size_t size)
 +      : data_(data), size_(size), pos_(0) {}
 +
++  bool CanRead(size_t len) const { return len <= size_ - pos_; }
 +  bool ReadBytes(void* out, size_t len) {
 +    if (len > size_ - pos_) return false;
 +    if (len > 0) std::memcpy(out, data_ + pos_, len);
@@ -1604,6 +1649,8 @@ index 00000000..1233c61d
 +    return true;
 +  }
 +  bool eof() const { return pos_ == size_; }
++  // Strong handles for the duration of a single artifact load.
++  std::unordered_map<std::string, Handle<Map>> layout_cache;
 +
 + private:
 +  const uint8_t* data_;
@@ -1803,6 +1850,15 @@ index 00000000..1233c61d
 +        op += name;
 +        if (IsUninitializedHole(boiler->value(i))) pending.push_back(name);
 +      }
++      if (!op.empty() && expected.starts_with(op + "|")) {
++        std::string layout = expected.substr(op.size() + 1);
++        if (layout.size() == static_cast<size_t>(boiler->boilerplate_properties_count()) &&
++            layout.find_first_not_of("DT") == std::string::npos &&
++            layout.find('T') != std::string::npos) {
++          sites->literal_layouts.emplace(it.GetFeedbackSlotOperand(1), layout);
++          expected = op;
++        }
++      }
 +      if (op != expected) {
 +        pending.clear();
 +        continue;
@@ -1889,6 +1945,8 @@ index 00000000..1233c61d
 +  kExportFunction,
 +  kExportShared,
 +  kFrozenIntrinsic,
++  kLiteralBoilerplate,
++  kUtf16String,
 +
 +};
 +
@@ -2210,6 +2268,15 @@ index 00000000..1233c61d
 +      return true;
 +    }
 +  }
++  if (IsObjectBoilerplateDescription(obj)) {
++    auto pool = function->shared()->GetBytecodeArray(isolate)->constant_pool();
++    for (uint32_t i = 0; i < pool->length().value(); ++i) {
++      if (pool->get(i) != obj) continue;
++      w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kLiteralBoilerplate));
++      w->WriteU32(i);
++      return true;
++    }
++  }
 +  if (IsSharedFunctionInfo(obj) ||
 +      (IsFixedArray(obj) && IsModule(function->shared()->kind()))) {
 +    auto pool = function->shared()->GetBytecodeArray(isolate)->constant_pool();
@@ -2298,8 +2365,13 @@ index 00000000..1233c61d
 +    return true;
 +  }
 +  if (IsString(obj)) {
-+    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kString));
-+    w->WriteString(Cast<String>(obj)->ToCString().get());
++    // Literal values may contain embedded NUL or unpaired UTF-16 surrogates.
++    auto str = Cast<String>(obj);
++    std::vector<uint16_t> units(str->length());
++    String::WriteToFlat(str, units.data(), 0, str->length());
++    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kUtf16String));
++    w->WriteU32(str->length());
++    if (!units.empty()) w->WriteBytes(units.data(), units.size() * sizeof(uint16_t));
 +    return true;
 +  }
 +  std::ostringstream message;
@@ -2395,6 +2467,16 @@ index 00000000..1233c61d
 +        return {};
 +      }
 +      return handle(cells->get(index), isolate);
++    }
++    case ObjectRefKind::kLiteralBoilerplate: {
++      uint32_t index;
++      auto pool = function->shared()->GetBytecodeArray(isolate)->constant_pool();
++      if (!r->ReadU32(&index) || index >= pool->length().value() ||
++          !IsObjectBoilerplateDescription(pool->get(index))) {
++        *error_out = "Missing literal boilerplate";
++        return {};
++      }
++      return handle(pool->get(index), isolate);
 +    }
 +    case ObjectRefKind::kNestedFunction:
 +    case ObjectRefKind::kModuleDeclarations: {
@@ -2494,6 +2576,36 @@ index 00000000..1233c61d
 +        *error_out = "Truncated kObjectMapByShape";
 +        return {};
 +      }
++      std::string layout;
++      std::vector<std::string> keys;
++      for (const auto& field : shape.props) {
++        if (field.representation_kind == Representation::Double().kind()) {
++          layout += 'D';
++        } else if (field.representation_kind == Representation::Tagged().kind()) {
++          layout += 'T';
++        } else {
++          *error_out = "Invalid literal representation";
++          return {};
++        }
++        keys.push_back(field.name);
++      }
++      if (layout.find('T') != std::string::npos) {
++        Handle<Map> map;
++        if (shape.instance_size < JSObject::kHeaderSize ||
++            shape.instance_size > JSObject::kMaxInstanceSize) {
++          *error_out = "Invalid mixed literal instance size";
++          return {};
++        }
++        int capacity = (shape.instance_size - JSObject::kHeaderSize) / kTaggedSize;
++        if (!TurbolightLayout(isolate, keys, layout, r->layout_cache, capacity)
++                 .ToHandle(&map) ||
++            !ValidateMapMatchesShape(isolate, *map, shape, false, error_out)) {
++          *error_out = "Invalid mixed literal layout " + layout + " size=" +
++              std::to_string(shape.instance_size) + " " + *error_out;
++          return {};
++        }
++        return map;
++      }
 +      return MaterializeObjectMapFromShape(isolate, shape, error_out);
 +    }
 +    case ObjectRefKind::kHeapNumber: {
@@ -2520,6 +2632,20 @@ index 00000000..1233c61d
 +        return {};
 +      }
 +      return isolate->root_handle(static_cast<RootIndex>(idx));
++    }
++    case ObjectRefKind::kUtf16String: {
++      uint32_t length;
++      if (!r->ReadU32(&length) || length > String::kMaxLength ||
++          !r->CanRead(length * sizeof(uint16_t))) {
++        *error_out = "Invalid literal string length";
++        return {};
++      }
++      if (!length) return isolate->factory()->empty_string();
++      std::vector<uint16_t> units(length);
++      if (!r->ReadBytes(units.data(), length * sizeof(uint16_t))) return {};
++      auto string = isolate->factory()->NewStringFromTwoByte(
++          base::VectorOf(units)).ToHandleChecked();
++      return isolate->factory()->InternalizeString(string);
 +    }
 +    case ObjectRefKind::kString: {
 +      std::string s;
@@ -3665,15 +3791,16 @@ index 00000000..56f56945
 +#endif  // V8_COMPILER_TURBOLIGHT_AOT_H_
 diff --git a/src/compiler/turbolight-hints.cc b/src/compiler/turbolight-hints.cc
 new file mode 100644
-index 00000000..02969c4b
+index 00000000..1378f9d8
 --- /dev/null
 +++ b/src/compiler/turbolight-hints.cc
-@@ -0,0 +1,371 @@
+@@ -0,0 +1,394 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
 +
 +#include "src/compiler/turbolight-hints.h"
++#include "src/compiler/turbolight-layout.h"
 +
 +#include <cstdlib>
 +#include <fstream>
@@ -3984,6 +4111,20 @@ index 00000000..02969c4b
 +    return MaybeHandle<Map>();
 +  }
 +
++  auto* sites = TurbolightSites::current;
++  const TurbolightSites* owner = sites;
++  if (sites && *sites->owner != shared) {
++    owner = nullptr;
++    for (const auto& fn : sites->callees) {
++      if (*fn.owner == shared) owner = &fn;
++    }
++  }
++  std::string layout;
++  if (owner) {
++    auto entry = owner->literal_layouts.find(slot);
++    if (entry != owner->literal_layouts.end()) layout = entry->second;
++  }
++  if (!layout.empty() && static_cast<int>(layout.size()) != count) return {};
 +  std::vector<std::string> prop_names;
 +  prop_names.reserve(count);
 +  for (int i = 0; i < count; ++i) {
@@ -3994,16 +4135,24 @@ index 00000000..02969c4b
 +      return MaybeHandle<Map>();
 +    }
 +    Tagged<Object> raw_val = boilerplate->value(i);
-+    if (!IsUninitializedHole(raw_val) && !IsNumber(raw_val)) {
-+      return MaybeHandle<Map>();
++    if (!IsUninitializedHole(raw_val)) {
++      if (layout.empty() || layout[i] == 'D') {
++        if (!IsNumber(raw_val)) return {};
++      } else if (!IsString(raw_val) && !IsBoolean(raw_val) &&
++                 !IsNullOrUndefined(raw_val) && !IsNumber(raw_val)) {
++        return {};
++      }
 +    }
 +    prop_names.emplace_back(Cast<String>(raw_name)->ToCString().get());
 +  }
 +
 +  std::optional<std::vector<FieldHint>> field_hints;
-+  if (auto* sites = TurbolightSites::current) {
++  if (sites) {
 +    if (!sites->MatchesSlot(shared, slot, MakeLiteralKey("literal", prop_names))) {
 +      return MaybeHandle<Map>();
++    }
++    if (!layout.empty()) {
++      return TurbolightLayout(isolate, prop_names, layout, sites->layout_cache, count);
 +    }
 +    field_hints.emplace(count, FieldHint::kDouble);
 +  } else {
@@ -4042,10 +4191,10 @@ index 00000000..02969c4b
 +}  // namespace v8
 diff --git a/src/compiler/turbolight-hints.h b/src/compiler/turbolight-hints.h
 new file mode 100644
-index 00000000..0dc63e46
+index 00000000..eeab88d1
 --- /dev/null
 +++ b/src/compiler/turbolight-hints.h
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,134 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -4086,6 +4235,8 @@ index 00000000..0dc63e46
 +  Handle<SharedFunctionInfo> owner;
 +  std::unordered_map<int, std::string> offsets;
 +  std::unordered_map<int, int> slots;
++  std::unordered_map<int, std::string> literal_layouts;
++  mutable std::unordered_map<std::string, Handle<Map>> layout_cache;
 +
 +  // Direct module exports available to this synchronous compilation.
 +  // Cell indices use the signed, one-based bytecode convention.
@@ -4203,6 +4354,66 @@ index 00000000..47baa6c5
 +
 +}  // namespace v8::internal
 +#endif  // V8_COMPILER_TURBOLIGHT_INTRINSICS_H_
+diff --git a/src/compiler/turbolight-layout.h b/src/compiler/turbolight-layout.h
+new file mode 100644
+index 00000000..1f39de63
+--- /dev/null
++++ b/src/compiler/turbolight-layout.h
+@@ -0,0 +1,54 @@
++// Copyright 2026 Turbolight. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_COMPILER_TURBOLIGHT_LAYOUT_H_
++#define V8_COMPILER_TURBOLIGHT_LAYOUT_H_
++
++#include <unordered_map>
++#include <unordered_set>
++
++#include "src/heap/factory-inl.h"
++#include "src/objects/field-type.h"
++#include "src/objects/js-objects-inl.h"
++#include "src/objects/map-inl.h"
++
++namespace v8::internal::compiler {
++
++// Keep these roots private. Two literals can have identical keys and
++// incompatible field representations, even in one compilation. Changing the
++// normal transition tree here could invalidate already serialized code.
++inline MaybeHandle<Map> TurbolightLayout(
++    Isolate* isolate, const std::vector<std::string>& names,
++    const std::string& layout,
++    std::unordered_map<std::string, Handle<Map>>& cache, int capacity) {
++  // A map in a deopt recipe can be a prefix of a longer transition
++  // chain. The root still reserves the full instance size.
++  if (capacity <= 0 || capacity > JSObject::kMaxInObjectProperties ||
++      names.empty() || names.size() != layout.size() ||
++      names.size() > static_cast<size_t>(capacity)) return {};
++  std::string key = std::to_string(capacity) + ":" + layout;
++  std::unordered_set<std::string> seen;
++  for (const auto& name : names) {
++    if (name.empty() || name.find('\0') != std::string::npos ||
++        !seen.insert(name).second) return {};
++    key.push_back('\0');
++    key.append(name);
++  }
++  if (auto it = cache.find(key); it != cache.end()) return it->second;
++  auto map = Map::Create(isolate, capacity);
++  for (size_t i = 0; i < names.size(); ++i) {
++    Handle<String> name = isolate->factory()->InternalizeUtf8String(
++        std::string_view(names[i]));
++    auto representation = layout[i] == 'D' ? Representation::Double()
++                                            : Representation::Tagged();
++    if (!Map::CopyWithField(isolate, map, name, FieldType::Any(isolate), NONE,
++                            PropertyConstness::kMutable, representation,
++                            INSERT_TRANSITION).ToHandle(&map)) return {};
++  }
++  cache.emplace(std::move(key), map);
++  return map;
++}
++
++}  // namespace v8::internal::compiler
++#endif  // V8_COMPILER_TURBOLIGHT_LAYOUT_H_
 diff --git a/src/compiler/turbolight-module.h b/src/compiler/turbolight-module.h
 new file mode 100644
 index 00000000..2f57d8ab

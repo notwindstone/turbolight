@@ -27,6 +27,7 @@ export function legacyHints(ir, input) {
     for (const site of sites) {
       const { kind, op, prediction, fields, key } = site;
       if (kind === "allocation") {
+        if (fields.some(f => f.prediction !== "Double")) continue;
         const spec = fields.map(f => f.name + ":" + f.prediction).join(",");
         lines.push(["OBJECT_LITERAL", name, spec].join(" "));
         for (const f of fields) lines.push(["PROP_DEFINE", name, f.name, f.prediction].join(" "));
@@ -36,7 +37,7 @@ export function legacyHints(ir, input) {
         if (prediction) {
           lines.push([kind === "binary" ? "BINOP" : "CMPOP", name, op, ordinal, prediction].join(" "));
         }
-      } else if (prediction && !ambiguous.has(key)) {
+      } else if (prediction === "Double" && !ambiguous.has(key)) {
         if (kind === "load") lines.push(["PROP_LOAD", name, key, prediction].join(" "));
         if (kind === "store" && site.binding?.captured) {
           lines.push(["PROP_STORE", name, key, prediction].join(" "));

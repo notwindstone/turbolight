@@ -50,6 +50,8 @@ export function generatedSites({ ir, javascript, sourceMap }, ends = new Map(), 
       let operation;
       if (kind === "allocation") {
         operation = "literal:" + site.fields.map(f => f.name).join(",");
+        const layout = site.fields.map(f => f.prediction === "Double" ? "D" : "T").join("");
+        if (layout.includes("T")) operation += "|" + layout;
       } else {
         if (!site.prediction) return;
         operation = site.op ?? kind + ":" + key;

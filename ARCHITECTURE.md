@@ -96,8 +96,8 @@ compiled native frames requires the additional machinery below.
 | Priority | Deliverable | Status |
 | --- | --- | --- |
 | 1 | Logical virtual object IR with stable allocation identities, ordered shapes, typed initial values, uses and effects | Implemented |
-| 2 | Fixed layouts of arbitrary field count and mixed representations | Next |
-| 3 | Calling convention for aggregate arguments and results in registers and stack slots | Planned |
+| 2 | Fixed layouts of arbitrary field count and mixed representations | Implemented |
+| 3 | Calling convention for aggregate arguments and results in registers and stack slots | Next |
 | 4 | Nested virtual objects and dead-field elimination | Deferred |
 | 5 | Composition through several independently compiled functions | Deferred |
 | 6 | Interprocedural mutation and alias analysis | Deferred |
@@ -127,6 +127,40 @@ unknown use cannot be optimized on the strength of the annotations alone.
 Getters, spreads, computed keys, duplicate names and prototype overrides
 have no fixed-layout recipe. The site binder consumes the same field order
 as the escape analysis and private call lowering.
+
+### Fixed layouts with mixed fields
+
+The frontend places no width limit on a fixed shape. A literal binding
+includes ordered keys and, for a mixed layout, a parallel sequence of D
+(double) and T (tagged) fields. V8 verifies the actual literal, constant
+pool and matching definitions. Numeric fields use V8's mutable double
+storage. Boolean, string, reference and unknown values retain JS tagging
+and write barriers. A tagged prediction permits any JS value. Arithmetic
+on it must still prove or guard its operands.
+
+For a mixed layout, both processes construct the same descriptor sequence
+on a private map root. Sharing the ordinary transition tree between two
+incompatible representations can invalidate an earlier compilation. Cache
+keys include instance capacity, ordered keys and representations. A map
+in a deoptimization recipe can be a prefix of a larger layout and must
+retain its original instance size. During relocation the loader validates
+offsets and representations. String constants preserve UTF-16 code units.
+
+On the pinned pointer-compressed x64 build up to 252 fields fit in the
+object. A layout outside V8's fast representation uses the original
+boilerplate in the owning bytecode constant pool. Creation and data-property
+definition can use generic runtime paths without a feedback vector. This
+keeps wide objects executable. It does not promise allocation elimination
+for every shape. Use `compare_native.sh --mixed` for the local mixed loop.
+
+### Heap-free deployment goal
+
+The long-term goal is a smaller standalone executable for a proven
+heap-free program. A loop with no surviving allocations is insufficient because
+module initialization, runtime helpers, exceptions and deoptimization
+can each require a managed heap. A future link profile must prove that
+every reachable path is supported without those dependencies. Keep the
+normal runtime and Ignition fallback until that proof is available.
 
 ### Escape, lifetime and placement
 

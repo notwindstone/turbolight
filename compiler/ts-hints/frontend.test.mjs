@@ -33,7 +33,8 @@ test("source spans, captured bindings, allocation order and legacy ordinals", t 
   assert.deepEqual(sourceMap.sourcesContent, [text]);
   assert.ok(sourceMap.mappings.length);
   const [factory, run] = ir.functions;
-  assert.equal(factory.sites.length, 1);
+  assert.equal(factory.sites.length, 2);
+  assert.equal(factory.sites[1].fields[0].prediction, "Tagged");
   const [concat, load, add, allocation, local, store] = run.sites;
   assert.equal(concat.prediction, null);
   assert.equal(text.slice(...add.span), "state.value + n");
