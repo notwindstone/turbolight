@@ -9,6 +9,7 @@
 #include "include/libplatform/libplatform.h"
 #include "include/v8.h"
 #include "src/compiler/turbolight-module.h"
+#include "src/objects/deoptimization-data-inl.h"
 #include "src/objects/bytecode-array-inl.h"
 
 namespace {
@@ -44,6 +45,10 @@ bool Run(Local<Context> context, int argc, char** argv, bool trace) {
   if (trace) {
     if (init_native >= 0) {
       std::fprintf(stderr, "initializer_native=%d\n", init_native);
+    }
+    if (fn->HasAttachedOptimizedCode(engine)) {
+      auto data = fn->code(engine)->deoptimization_data();
+      std::fprintf(stderr, "inlinees=%d\n", data->InlinedFunctionCount().value());
     }
     std::fprintf(stderr, "load_us=%lld native=%d\n",
                  static_cast<long long>(std::chrono::duration_cast<

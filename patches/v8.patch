@@ -168,7 +168,7 @@ index 3a579c91..33ea8cdd 100644
  
    DirectHandle<JSFunction> function = job->function();
 diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
-index 2e589c6d..94038d93 100644
+index 2e589c6d..7c6677dc 100644
 --- a/src/compiler/bytecode-graph-builder.cc
 +++ b/src/compiler/bytecode-graph-builder.cc
 @@ -5,7 +5,10 @@
@@ -318,7 +318,34 @@ index 2e589c6d..94038d93 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -3260,9 +3367,10 @@ void BytecodeGraphBuilder::VisitNegate() {
+@@ -2657,7 +2764,26 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+                          speculation_mode, call_feedback_relation);
+   DCHECK(IrOpcode::IsFeedbackCollectingOpcode(op->opcode()));
+ 
++  // Use the actual loaded value. An argument can change the live binding
++  // before the call, so reloading the cell here would be incorrect.
++  Node* expected = nullptr;
++  if (auto* sites = TurbolightSites::current;
++      sites && args[0]->opcode() == IrOpcode::kJSLoadModule) {
++    int index = OpParameter<int32_t>(args[0]->op());
++    for (const auto& callee : sites->callees) {
++      if (callee.cell_index != index) continue;
++      expected = jsgraph()->HeapConstantNoHole(callee.target);
++      Node* same = NewNode(simplified()->ReferenceEqual(), args[0], expected);
++      NewNode(simplified()->CheckIf(DeoptimizeReason::kWrongCallTarget), same);
++      // A cold site has unknown frequency. Leave the normal size and
++      // recursion budgets in charge of deciding whether to inline.
++      op = javascript()->Call(arg_count, CallFrequency(), feedback, receiver_mode,
++                              speculation_mode, call_feedback_relation);
++      break;
++    }
++  }
+   Node* node = MakeNode(op, static_cast<int>(arg_count), args);
++  if (expected) node->ReplaceInput(JSCallNode::TargetIndex(), expected);
+   environment()->BindAccumulator(node, Environment::kAttachFrameState);
+ }
+ 
+@@ -3260,9 +3386,10 @@ void BytecodeGraphBuilder::VisitNegate() {
  }
  
  void BytecodeGraphBuilder::VisitAdd() {
@@ -331,7 +358,7 @@ index 2e589c6d..94038d93 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Add(hint));
  }
  
-@@ -3289,23 +3397,26 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
+@@ -3289,23 +3416,26 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
  }
  
  void BytecodeGraphBuilder::VisitSub() {
@@ -364,7 +391,7 @@ index 2e589c6d..94038d93 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Divide(hint));
  }
  
-@@ -3389,30 +3500,34 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
+@@ -3389,30 +3519,34 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitAddSmi() {
@@ -407,7 +434,7 @@ index 2e589c6d..94038d93 100644
    BuildBinarySmiOpWithEmbeddedFeedback(javascript()->Divide(hint));
  }
  
-@@ -3614,30 +3729,34 @@ void BytecodeGraphBuilder::VisitTestEqualStrict() {
+@@ -3614,30 +3748,34 @@ void BytecodeGraphBuilder::VisitTestEqualStrict() {
  }
  
  void BytecodeGraphBuilder::VisitTestLessThan() {
@@ -800,10 +827,10 @@ index 9c2d3510..ce32d667 100644
    }
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..04357a15
+index 00000000..619c5856
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,1768 @@
+@@ -0,0 +1,1956 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -867,7 +894,7 @@ index 00000000..04357a15
 +namespace {
 +
 +constexpr char kMagic[8] = {'T', 'L', 'A', 'O', 'T', '0', '0', '1'};
-+constexpr uint32_t kFormatVersion = 1;
++constexpr uint32_t kFormatVersion = 2;
 +constexpr uint32_t kArchX64 = 0x78363400u;
 +
 +#ifndef TURBOLIGHT_RUNTIME
@@ -974,10 +1001,10 @@ index 00000000..04357a15
 +#ifndef TURBOLIGHT_RUNTIME
 +// Bind only against the exact script and live function being compiled.
 +// A missing source position is a missed optimization, never an ordinal match.
-+bool BindSites(Isolate* isolate, Handle<SharedFunctionInfo> shared,
-+               const char* path, TurbolightSites* sites) {
-+  using interpreter::Bytecode;
-+  using interpreter::Bytecodes;
++using SiteTable = std::unordered_map<int, std::unordered_map<int, std::string>>;
++
++bool ReadSites(Handle<SharedFunctionInfo> shared, const char* path,
++               SiteTable* table) {
 +  std::ifstream input(path, std::ios::binary);
 +  if (!input || !IsScript(shared->script())) return false;
 +  std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
@@ -992,7 +1019,6 @@ index 00000000..04357a15
 +      !reader.ReadU32(&count)) {
 +    return false;
 +  }
-+  std::unordered_map<int, std::string> predictions;
 +  for (uint32_t i = 0; i < count; ++i) {
 +    int32_t end, pos;
 +    std::string op;
@@ -1000,11 +1026,18 @@ index 00000000..04357a15
 +        !reader.ReadString(&op) || pos < 0 || pos >= end || op.empty()) {
 +      return false;
 +    }
-+    if (end != shared->EndPosition() || pos < shared->StartPosition()) continue;
-+    auto [entry, unique] = predictions.emplace(pos, op);
++    auto [entry, unique] = (*table)[end].emplace(pos, op);
 +    if (!unique) entry->second.clear();
 +  }
-+  if (input.bad() || !reader.eof()) return false;
++  return !input.bad() && reader.eof();
++}
++
++bool BindSites(Isolate* isolate, Handle<SharedFunctionInfo> shared,
++               SiteTable& table, TurbolightSites* sites,
++               std::vector<int>* module_loads) {
++  using interpreter::Bytecode;
++  using interpreter::Bytecodes;
++  const auto& predictions = table[shared->EndPosition()];
 +  sites->owner = shared;
 +  Handle<BytecodeArray> code(shared->GetBytecodeArray(isolate), isolate);
 +  if (!code->HasSourcePositionTable()) return false;
@@ -1021,6 +1054,10 @@ index 00000000..04357a15
 +  for (interpreter::BytecodeArrayIterator it(code); !it.done(); it.Advance()) {
 +    const int offset = it.current_offset();
 +    const Bytecode bc = it.current_bytecode();
++    if (bc == Bytecode::kLdaModuleVariable) {
++      int index = it.GetImmediateOperand(0);
++      if (index > 0) module_loads->push_back(index);
++    }
 +    if (expect_star) {
 +      expect_star = false;
 +      if (Bytecodes::IsAnyStar(bc)) {
@@ -1155,11 +1192,15 @@ index 00000000..04357a15
 +  kModuleCell,
 +  kNestedFunction,
 +  kClosureCell,
++  kExportFunction,
++  kExportShared,
 +};
 +
 +enum class ProtectedRefKind : uint8_t {
 +  kSharedFunctionInfo = 0,
 +  kBytecodeArray = 1,
++  kInlineBytecode,
++  kInlineShared,
 +};
 +
 +struct PropShapeDesc {
@@ -1363,6 +1404,26 @@ index 00000000..04357a15
 +  return false;
 +}
 +
++// A module binding is mutable. Resolve the linked declaration before
++// evaluation and guard the live callee identity at the call site.
++bool WriteExport(Handle<JSFunction> owner, Tagged<SharedFunctionInfo> shared,
++                 BinaryWriter* w) {
++  if (!owner->context()->IsModuleContext()) return false;
++  auto cells = owner->context()->module()->regular_exports();
++  for (uint32_t i = 0; i < cells->length().value(); ++i) {
++    auto cell = cells->get(i);
++    if (!IsCell(cell)) continue;
++    auto value = Cast<Cell>(cell)->value();
++    if (!IsJSFunction(value) || Cast<JSFunction>(value)->shared() != shared ||
++        Cast<JSFunction>(value)->context() != owner->context()) continue;
++    w->WriteU32(i);
++    w->WriteI32(shared->StartPosition());
++    w->WriteI32(shared->EndPosition());
++    return true;
++  }
++  return false;
++}
++
 +bool SerializeObjectRef(Isolate* isolate, Handle<JSFunction> function,
 +                        Tagged<Object> obj, BinaryWriter* w,
 +                        std::string* error_out) {
@@ -1473,6 +1534,17 @@ index 00000000..04357a15
 +      return true;
 +    }
 +  }
++  if (function->context()->IsModuleContext() &&
++      (IsJSFunction(obj) || IsSharedFunctionInfo(obj))) {
++    bool is_fn = IsJSFunction(obj);
++    auto shared = is_fn ? Cast<JSFunction>(obj)->shared()
++                        : Cast<SharedFunctionInfo>(obj);
++    w->WriteU8(static_cast<uint8_t>(is_fn ? ObjectRefKind::kExportFunction
++                                         : ObjectRefKind::kExportShared));
++    if (WriteExport(function, shared, w)) return true;
++    *error_out = "Missing linked export for AOT function";
++    return false;
++  }
 +  uint32_t ro_idx = 0;
 +  if (TryFindReadOnlyRootIndex(isolate, obj, &ro_idx)) {
 +    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kReadOnlyRoot));
@@ -1506,6 +1578,25 @@ index 00000000..04357a15
 +}
 +
 +#endif  // TURBOLIGHT_RUNTIME
++
++MaybeHandle<JSFunction> ReadExport(Isolate* isolate, Handle<JSFunction> owner,
++                                   BinaryReader* r) {
++  uint32_t index;
++  int32_t start, end;
++  if (!owner->context()->IsModuleContext() || !r->ReadU32(&index) ||
++      !r->ReadI32(&start) || !r->ReadI32(&end)) return {};
++  auto cells = owner->context()->module()->regular_exports();
++  if (index >= cells->length().value() || !IsCell(cells->get(index))) return {};
++  auto value = Cast<Cell>(cells->get(index))->value();
++  if (!IsJSFunction(value)) return {};
++  auto fn = Cast<JSFunction>(value);
++  auto shared = fn->shared();
++  if (fn->context() != owner->context() ||
++      shared->script() != owner->shared()->script() ||
++      shared->StartPosition() != start || shared->EndPosition() != end ||
++      !shared->HasBytecodeArray()) return {};
++  return handle(fn, isolate);
++}
 +
 +MaybeHandle<Object> DeserializeObjectRef(Isolate* isolate,
 +                                         Handle<JSFunction> function,
@@ -1541,6 +1632,16 @@ index 00000000..04357a15
 +        return {};
 +      }
 +      return handle(function->closure_feedback_cell_array()->get(index), isolate);
++    }
++    case ObjectRefKind::kExportFunction:
++    case ObjectRefKind::kExportShared: {
++      Handle<JSFunction> target;
++      if (!ReadExport(isolate, function, r).ToHandle(&target)) {
++        *error_out = "AOT module function identity mismatch";
++        return {};
++      }
++      if (kind == ObjectRefKind::kExportFunction) return target;
++      return handle(target->shared(), isolate);
 +    }
 +    case ObjectRefKind::kModuleCell: {
 +      uint32_t index;
@@ -1759,10 +1860,42 @@ index 00000000..04357a15
 +
 +  TurbolightSites sites;
 +  const char* site_path = std::getenv("TURBOLIGHT_SITES_FILE");
-+  if (site_path && !BindSites(isolate, handle(function->shared(), isolate),
-+                              site_path, &sites)) {
++  SiteTable table;
++  std::vector<int> module_loads;
++  auto owner = handle(function->shared(), isolate);
++  if (site_path && (!ReadSites(owner, site_path, &table) ||
++                    !BindSites(isolate, owner, table, &sites, &module_loads))) {
 +    *error_out = "Invalid Turbolight sites, mismatched source or missing positions";
 +    return false;
++  }
++
++  if (site_path && v8_flags.turbo_inlining &&
++      function->context()->IsModuleContext()) {
++    // At link time export cells hold hoisted declarations. Bind hints by
++    // declaration identity, including callees compiled before their own entry.
++    auto cells = handle(function->context()->module()->regular_exports(), isolate);
++    std::unordered_set<int> visited;
++    // Binding a callee appends its own loads. Visit each cell at most once.
++    for (size_t j = 0; j < module_loads.size(); ++j) {
++      const int index = module_loads[j];
++      if (!visited.insert(index).second) continue;
++      uint32_t i = index - 1;
++      if (i >= cells->length().value()) continue;
++      auto cell = cells->get(i);
++      if (!IsCell(cell) || !IsJSFunction(Cast<Cell>(cell)->value())) continue;
++      auto target = handle(Cast<JSFunction>(Cast<Cell>(cell)->value()), isolate);
++      if (*target == *function || target->context() != function->context() ||
++          target->shared()->script() != function->shared()->script() ||
++          !target->shared()->HasBytecodeArray()) continue;
++      TurbolightSites callee;
++      if (!BindSites(isolate, handle(target->shared(), isolate), table,
++                     &callee, &module_loads)) continue;
++      auto compiled = target->shared()->is_compiled_scope(isolate);
++      JSFunction::EnsureFeedbackVector(isolate, target, &compiled);
++      callee.cell_index = index;
++      callee.target = target;
++      sites.callees.push_back(std::move(callee));
++    }
 +  }
 +
 +  // Ensure feedback vector exists for cold TurboFan compilation.
@@ -1802,7 +1935,9 @@ index 00000000..04357a15
 +  BinaryWriter w;
 +  // 1. Header & ABI identity
 +  w.WriteBytes(kMagic, sizeof(kMagic));
-+  w.WriteU32(kFormatVersion);
++  Handle<DeoptimizationData> deopt_data(code->deoptimization_data(), isolate);
++  const bool inlined = deopt_data->InlinedFunctionCount().value() != 0;
++  w.WriteU32(inlined ? kFormatVersion : 1);
 +  w.WriteU32(kArchX64);
 +  w.WriteString(v8::V8::GetVersion());
 +  w.WriteU32(BuildFeatureFlags());
@@ -1871,6 +2006,12 @@ index 00000000..04357a15
 +        auto slot = ctx->GetNoCell(i);
 +        if (IsJSFunction(slot)) callee = Cast<JSFunction>(slot);
 +      }
++      for (const auto& candidate : sites.callees) {
++        if (candidate.target->dispatch_handle() == dispatch) {
++          callee = *candidate.target;
++          break;
++        }
++      }
 +      if (dispatch == kNullJSDispatchHandle || callee->dispatch_handle() != dispatch) {
 +        *error_out = "Unknown AOT dispatch target";
 +        return false;
@@ -1905,11 +2046,6 @@ index 00000000..04357a15
 +  w.WriteBytes(rw.data().data(), rw.data().size());
 +
 +  // 6. DeoptimizationData
-+  Handle<DeoptimizationData> deopt_data(code->deoptimization_data(), isolate);
-+  if (deopt_data->InlinedFunctionCount().value() != 0) {
-+    *error_out = "Inlined functions in DeoptimizationData not supported yet";
-+    return false;
-+  }
 +  Tagged<DeoptimizationFrameTranslation> ft = deopt_data->FrameTranslation();
 +  w.WriteBlob(ft->begin(), static_cast<uint32_t>(ft->length().value()));
 +
@@ -1927,6 +2063,27 @@ index 00000000..04357a15
 +                   *sfi) {
 +      w.WriteU8(static_cast<uint8_t>(ProtectedRefKind::kSharedFunctionInfo));
 +    } else {
++      bool found = false;
++      for (const auto& callee : sites.callees) {
++        auto shared = *callee.owner;
++        auto bc = shared->GetBytecodeArray(isolate);
++        bool is_bc = obj == bc;
++        if (!is_bc && !(IsSharedFunctionInfoWrapper(obj) &&
++                        TrustedCast<SharedFunctionInfoWrapper>(obj)->shared_info() ==
++                            shared)) continue;
++        w.WriteU8(static_cast<uint8_t>(is_bc ? ProtectedRefKind::kInlineBytecode
++                                           : ProtectedRefKind::kInlineShared));
++        if (!WriteExport(function, shared, &w)) break;
++        if (is_bc) {
++          w.WriteU64(Fnv1a64(reinterpret_cast<const uint8_t*>(
++              bc->GetFirstBytecodeAddress()), bc->length()));
++          w.WriteU16(bc->parameter_count());
++          w.WriteI32(bc->frame_size());
++        }
++        found = true;
++        break;
++      }
++      if (found) continue;
 +      *error_out = "Unsupported ProtectedDeoptimizationLiteralArray entry";
 +      return false;
 +    }
@@ -1949,6 +2106,16 @@ index 00000000..04357a15
 +    }
 +  }
 +
++  if (inlined) {
++    auto positions = deopt_data->InliningPositions();
++    w.WriteU32(deopt_data->InlinedFunctionCount().value());
++    w.WriteU32(positions->length().value());
++    for (uint32_t i = 0; i < positions->length().value(); ++i) {
++      auto pos = positions->get(i);
++      w.WriteU64(pos.position.raw());
++      w.WriteI32(pos.inlined_function_id);
++    }
++  }
 +  w.WriteI32(deopt_data->OptimizationId().value());
 +  w.WriteI32(deopt_data->DeoptExitStart().value());
 +  w.WriteI32(deopt_data->EagerDeoptCount().value());
@@ -2001,7 +2168,8 @@ index 00000000..04357a15
 +
 +namespace {
 +
-+bool CheckNativeHeader(BinaryReader& r, std::string* error_out) {
++bool CheckNativeHeader(BinaryReader& r, std::string* error_out,
++                       uint32_t* format = nullptr) {
 +  // 1. Validate Header & ABI identity
 +  char magic[8];
 +  uint32_t version = 0, arch = 0, feat_flags = 0;
@@ -2012,10 +2180,11 @@ index 00000000..04357a15
 +    *error_out = "Invalid artifact magic";
 +    return false;
 +  }
-+  if (!r.ReadU32(&version) || version != kFormatVersion) {
++  if (!r.ReadU32(&version) || (version != 1 && version != kFormatVersion)) {
 +    *error_out = "Unsupported artifact version";
 +    return false;
 +  }
++  if (format) *format = version;
 +  if (!r.ReadU32(&arch) || arch != kArchX64) {
 +    *error_out = "Architecture mismatch";
 +    return false;
@@ -2141,7 +2310,8 @@ index 00000000..04357a15
 +                            bool require_bytecode, std::string* error_out) {
 +  HandleScope scope(isolate);
 +  BinaryReader r(bytes.data(), bytes.size());
-+  if (!CheckNativeHeader(r, error_out)) return false;
++  uint32_t format;
++  if (!CheckNativeHeader(r, error_out, &format)) return false;
 +
 +  // Ensure target function has Ignition bytecode (no JIT compiler invoked).
 +  IsCompiledScope is_compiled_scope(
@@ -2326,6 +2496,31 @@ index 00000000..04357a15
 +    } else if (pk == static_cast<uint8_t>(
 +                         ProtectedRefKind::kSharedFunctionInfo)) {
 +      prot_lits->set(static_cast<int>(i), *sfi_wrapper);
++    } else if (pk == static_cast<uint8_t>(ProtectedRefKind::kInlineBytecode) ||
++               pk == static_cast<uint8_t>(ProtectedRefKind::kInlineShared)) {
++      Handle<JSFunction> target;
++      if (!ReadExport(isolate, function, &r).ToHandle(&target)) {
++        *error_out = "Missing inlined function";
++        return false;
++      }
++      auto shared = handle(target->shared(), isolate);
++      if (pk == static_cast<uint8_t>(ProtectedRefKind::kInlineShared)) {
++        auto wrapper = isolate->factory()->NewSharedFunctionInfoWrapper(shared);
++        prot_lits->set(i, *wrapper);
++      } else {
++        auto bc = shared->GetBytecodeArray(isolate);
++        uint64_t hash;
++        uint16_t params;
++        int32_t frame;
++        if (!r.ReadU64(&hash) || !r.ReadU16(&params) || !r.ReadI32(&frame) ||
++            params != bc->parameter_count() || frame != bc->frame_size() ||
++            hash != Fnv1a64(reinterpret_cast<const uint8_t*>(
++                bc->GetFirstBytecodeAddress()), bc->length())) {
++          *error_out = "Inlined bytecode identity mismatch";
++          return false;
++        }
++        prot_lits->set(i, bc);
++      }
 +    } else {
 +      *error_out = "Unknown ProtectedRefKind";
 +      return false;
@@ -2350,6 +2545,27 @@ index 00000000..04357a15
 +    lits->set(static_cast<int>(i), *val);
 +  }
 +
++  uint32_t inline_count = 0, position_count = 0;
++  if (format >= 2 &&
++      (!r.ReadU32(&inline_count) || !r.ReadU32(&position_count) ||
++       inline_count > lits_len || inline_count > position_count ||
++       position_count > 65535)) {
++    *error_out = "Invalid inlining table";
++    return false;
++  }
++  auto positions = TrustedPodArray<InliningPosition>::New(isolate, position_count);
++  for (uint32_t i = 0; i < position_count; ++i) {
++    uint64_t raw;
++    int32_t id;
++    if (!r.ReadU64(&raw) || raw > INT64_MAX || !r.ReadI32(&id) || id < 0 ||
++        static_cast<uint32_t>(id) >= inline_count ||
++        !IsSharedFunctionInfo(lits->get(id))) {
++      *error_out = "Invalid inlined frame position";
++      return false;
++    }
++    positions->set(i, {SourcePosition::FromRaw(raw), id});
++  }
++
 +  int32_t opt_id = 0, deopt_exit_start = 0, eager_cnt = 0, lazy_cnt = 0,
 +          deopt_cnt = 0;
 +  if (!r.ReadI32(&opt_id) || !r.ReadI32(&deopt_exit_start) ||
@@ -2361,15 +2577,14 @@ index 00000000..04357a15
 +  Handle<DeoptimizationData> deopt_data =
 +      DeoptimizationData::New(isolate, deopt_cnt);
 +  deopt_data->SetFrameTranslation(*frame_translation);
-+  deopt_data->SetInlinedFunctionCount(Smi::zero());
++  deopt_data->SetInlinedFunctionCount(Smi::FromInt(inline_count));
 +  deopt_data->SetProtectedLiteralArray(*prot_lits);
 +  deopt_data->SetLiteralArray(*lits);
 +  deopt_data->SetOsrBytecodeArray(Smi::zero());
 +  deopt_data->SetOsrPcOffset(Smi::FromInt(BytecodeOffset::None().ToInt()));
 +  deopt_data->SetOptimizationId(Smi::FromInt(opt_id));
 +  deopt_data->SetWrappedSharedFunctionInfo(*sfi_wrapper);
-+  deopt_data->SetInliningPositions(
-+      *TrustedPodArray<InliningPosition>::New(isolate, 0));
++  deopt_data->SetInliningPositions(*positions);
 +  deopt_data->SetDeoptExitStart(Smi::FromInt(deopt_exit_start));
 +  deopt_data->SetEagerDeoptCount(Smi::FromInt(eager_cnt));
 +  deopt_data->SetLazyDeoptCount(Smi::FromInt(lazy_cnt));
@@ -2674,10 +2889,10 @@ index 00000000..19fa74ef
 +#endif  // V8_COMPILER_TURBOLIGHT_AOT_H_
 diff --git a/src/compiler/turbolight-hints.cc b/src/compiler/turbolight-hints.cc
 new file mode 100644
-index 00000000..6a856ad8
+index 00000000..02969c4b
 --- /dev/null
 +++ b/src/compiler/turbolight-hints.cc
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,371 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2885,12 +3100,24 @@ index 00000000..6a856ad8
 +
 +bool TurbolightSites::Matches(Tagged<SharedFunctionInfo> shared, int offset,
 +                              const std::string& operation) const {
++  if (shared != *owner) {
++    for (const auto& callee : callees) {
++      if (*callee.owner == shared) return callee.Matches(shared, offset, operation);
++    }
++    return false;
++  }
 +  auto it = offsets.find(offset);
 +  return shared == *owner && it != offsets.end() && it->second == operation;
 +}
 +
 +bool TurbolightSites::MatchesSlot(Tagged<SharedFunctionInfo> shared, int slot,
 +                                  const std::string& operation) const {
++  if (shared != *owner) {
++    for (const auto& callee : callees) {
++      if (*callee.owner == shared) return callee.MatchesSlot(shared, slot, operation);
++    }
++    return false;
++  }
 +  auto it = slots.find(slot);
 +  return it != slots.end() && Matches(shared, it->second, operation);
 +}
@@ -3039,10 +3266,10 @@ index 00000000..6a856ad8
 +}  // namespace v8
 diff --git a/src/compiler/turbolight-hints.h b/src/compiler/turbolight-hints.h
 new file mode 100644
-index 00000000..4fc2a0ec
+index 00000000..3fb88120
 --- /dev/null
 +++ b/src/compiler/turbolight-hints.h
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,96 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -3063,6 +3290,7 @@ index 00000000..4fc2a0ec
 +
 +class Isolate;
 +class SharedFunctionInfo;
++class JSFunction;
 +class Map;
 +class NativeContext;
 +class ObjectBoilerplateDescription;
@@ -3077,6 +3305,12 @@ index 00000000..4fc2a0ec
 +  Handle<SharedFunctionInfo> owner;
 +  std::unordered_map<int, std::string> offsets;
 +  std::unordered_map<int, int> slots;
++
++  // Direct module exports available to this synchronous compilation.
++  // Cell indices use the signed, one-based bytecode convention.
++  int cell_index = 0;
++  Handle<JSFunction> target;
++  std::vector<TurbolightSites> callees;
 +
 +  bool Matches(Tagged<SharedFunctionInfo> shared, int offset,
 +               const std::string& operation) const;
@@ -3568,7 +3802,7 @@ index 330a6381..f8919766 100644
                                         HelpOptions(HelpOptions::kExit, usage));
    i::FlagList::ResolveContradictionsWhenFuzzing();
 diff --git a/src/deoptimizer/deoptimizer.cc b/src/deoptimizer/deoptimizer.cc
-index 7f1e5b6d..093e71ad 100644
+index 7f1e5b6d..4289ef5c 100644
 --- a/src/deoptimizer/deoptimizer.cc
 +++ b/src/deoptimizer/deoptimizer.cc
 @@ -577,7 +577,7 @@ void DeoptimizeAllOptimizedCodeSatisfying(Isolate* isolate,
@@ -3612,6 +3846,21 @@ index 7f1e5b6d..093e71ad 100644
  
    if (verbose_tracing_enabled()) {
      PrintF(trace_scope()->file(), "    -------------------------\n");
+@@ -3299,7 +3307,13 @@ void Deoptimizer::MaterializeHeapObjects() {
+     DCHECK(IsJSFunction(*closure));
+     Tagged<Object> feedback_vector =
+         Cast<JSFunction>(*closure)->raw_feedback_cell()->value();
+-    CHECK(IsFeedbackVector(feedback_vector));
++    // An inlined Turbolight closure can resume in Ignition without ever
++    // having allocated a vector. Its closure creation cells are not IC data.
++    if (!IsFeedbackVector(feedback_vector)) {
++      CHECK(IsUndefined(feedback_vector) ||
++            IsClosureFeedbackCellArray(feedback_vector));
++      feedback_vector = ReadOnlyRoots(isolate()).undefined_value();
++    }
+     *(reinterpret_cast<Address*>(fbv_materialization.output_slot_address_)) =
+         feedback_vector.ptr();
+   }
 diff --git a/src/execution/isolate.cc b/src/execution/isolate.cc
 index ca7ed67c..71cd77cf 100644
 --- a/src/execution/isolate.cc

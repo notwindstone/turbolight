@@ -159,8 +159,9 @@ compiled module. Preserve scope, module initialization and exception semantics.
 3. **Standalone image.** One synchronous module can share state across
    native functions. Each has independent deoptimization metadata. Direct
    module mode also compiles the initializer. Async entries can suspend,
-   resume and deoptimize. Static imports, top-level await and serialization
-   of inlined frames remain future work.
+   resume and deoptimize. Direct calls between linked exports can inline
+   and reconstruct multiple Ignition frames. Static imports and top-level
+   await remain future work.
 4. **Separate deployment.** The x64 build produces a compiler host and a
    separate runtime. Tests check the link map, dynamic JS, entry tier and
    feedback state across deoptimization.
@@ -221,9 +222,38 @@ creates a fresh instance with the image path as its runtime module origin.
 * Relocations refer to closure slots, module cells, bytecode constants and
   destination-isolate maps. A captured function's dispatch handle is rebound
   using its slot and source extent. A failed helper guard can retire the
-  helper while its caller stays native. Inlining is disabled pending support
-  for nested frame translations. Build-time protector assumptions are
-  declined so async code can use V8's Promise builtins in the new isolate.
+  helper while its caller stays native. Build-time protector assumptions
+  are declined so async code can use V8's Promise builtins in the new isolate.
+
+### Inlining linked module functions
+
+For each cold compilation the host reads the site table once and follows
+module variable loads transitively. Eligible hoisted functions must belong
+to the same script and module context. The host gives TurboFan empty
+feedback vectors and binds predictions separately for each function's
+bytecode. It leaves call frequency unknown. No training calls are needed.
+
+For a call whose target comes directly from a module load, the graph builder
+compares the loaded value to the linked function at the call checkpoint.
+The guard uses the value captured before argument evaluation. A mismatch
+resumes the original call in Ignition. TurboFan applies its usual size and
+recursion limits to the constant target on the successful path. Factory
+mode keeps independent native calls with inlining disabled.
+
+The native header retains the `TLAOT001` magic. Bodies with inlined functions
+use format version 2. After the literal array they store the distinct
+inlinee count and the list of call positions with literal IDs. Repeated
+calls can refer to the same declaration. The loader resolves function
+references by export cell and source extent, checks the inlinee bytecode
+hash, parameter count and frame size, and reconstructs protected bytecode
+and shared function references in the receiving isolate. Version 1 bodies
+still load with empty inlining metadata.
+
+A failed guard inside an inlined body retires the optimized caller. Its
+standalone helpers can stay native. Ignition receives a frame for each
+active call and an undefined feedback slot wherever no vector exists.
+The nested deoptimization test forces GC before a guard failure and checks
+that an earlier counter increment occurs exactly once.
 
 Use the same patched engine and runtime flags that produced the cache.
 Enabling other flags such as `--expose-gc` can change V8's cache identity.
@@ -300,7 +330,8 @@ scripts/run_image.sh --trace build-module/app.tli '[1000000,0.01]'
 bash benchmarks/milestone1/compare_native.sh --module
 ```
 
-The trace reports `initializer_native` after evaluation and entry tier after
+The trace reports `initializer_native` after evaluation, `inlinees` for the
+distinct functions inlined into the entry at load, and the entry tier after
 each call, including after Promise settlement. Pass comma-separated names
 such as `run,twice` to select additional exports or own factory properties.
 The compiler rejects unsupported native references. Automatic selection

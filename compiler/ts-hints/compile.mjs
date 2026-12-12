@@ -55,7 +55,7 @@ try {
   ], { stdio: "inherit", env });
   execFileSync(host, [
     "--no-enable-lazy-source-positions", "--minimum-invocations-before-optimization=0", "--no-concurrent-recompilation",
-    "--no-turbo-inlining",
+    ...(direct ? [] : ["--no-turbo-inlining"]),
     ...(direct ? [] : ["--module", path.join(dir, "load.mjs")]), "-e", `
       const [source, factory, names, args, output] = globalThis.arguments;
       if (factory && !Object.hasOwn(app, factory)) throw new Error("Missing factory export");

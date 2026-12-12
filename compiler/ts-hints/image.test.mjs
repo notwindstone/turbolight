@@ -239,3 +239,63 @@ test("the image writer rejects duplicate entries and mismatched initializers", (
   assert.throws(() => encodeImage({ ...image, siblings: [{ name: "run", code }] }),
     /function table/);
 });
+
+test("nested inline frames resume after the last visible effect", t => {
+  const { run, image } = compileFixture(t, `
+    let count = 0;
+    export function twice(n: number) { count++; return n * 2; }
+    export function middle(n: number) { return twice(n) + count; }
+    export function run(n: number) { return middle(n) + 10; }
+  `, "--module", "run");
+  const result = run("[4]", '["5"]', "[8]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /inlinees=2\b/);
+  assert.equal(result.stdout, "19\n22\n29\n");
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
+    .map(m => m[1]), ["1", "0", "0"]);
+
+  // Change only the bytecode cache for the GC-enabled host. Retain the
+  // original native bodies, positions and linked module recipe.
+  const bytes = fs.readFileSync(image);
+  let offset = 8;
+  for (let i = 0; i < 4; ++i) offset += 4 + bytes.readUInt32LE(offset);
+  const cache = image + ".cache";
+  execFileSync(host, [...flags, "--expose-gc", "-e",
+    "writeFile(arguments[1], Turbolight.cacheModule(read(arguments[0])))",
+    "--", path.join(path.dirname(image), "module.mjs"), cache]);
+  const replacement = fs.readFileSync(cache);
+  const length = Buffer.alloc(4);
+  length.writeUInt32LE(replacement.length);
+  const payload = Buffer.concat([bytes.subarray(0, offset), length, replacement,
+    bytes.subarray(offset + 4 + bytes.readUInt32LE(offset), -32)]);
+  fs.writeFileSync(image, Buffer.concat([payload, createHash("sha256").update(payload).digest()]));
+
+  // Only the caller's copy of the helper failed its guard.
+  const tiers = execFileSync(host, [...flags, "--expose-gc", "-e", `
+    const f = Turbolight.loadImage(arguments[0]);
+    gc();
+    print(f.run("5"), Turbolight.isOptimized(f.run),
+          Turbolight.isOptimized(f.middle), Turbolight.isOptimized(f.twice));
+  `, "--", image], { encoding: "utf8" });
+  assert.equal(tiers, "21 false true true\n");
+});
+
+test("inlining checks the live export before entering the helper", t => {
+  const { run } = compileFixture(t, `
+    export function twice(n: number) { return n * 2; }
+    export function other(n: number) { return n + 1; }
+    export function run(n: number) {
+      if (n === 5) {
+        // @ts-expect-error JavaScript permits replacing a function declaration.
+        twice = other;
+      }
+      return twice(n);
+    }
+  `, "--module", "run");
+  const result = run("[4]", "[5]", "[8]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /inlinees=1\b/);
+  assert.equal(result.stdout, "8\n6\n9\n");
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
+    .map(m => m[1]), ["1", "0", "0"]);
+});

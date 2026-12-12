@@ -112,8 +112,14 @@ def deployment(obj):
 host = compile_object("obj/d8/d8.o", "host")
 host_overrides = {
     obj: compile_object(obj, "host-" + Path(obj).stem)
-    for obj in ["obj/v8_compiler/turbolight-aot.o", "obj/v8_compiler/pipeline.o",
-                "obj/v8_compiler/compilation-dependencies.o"]
+    for obj in [
+        base + "deoptimizer.o",
+        "obj/v8_compiler/turbolight-aot.o",
+        "obj/v8_compiler/pipeline.o",
+        "obj/v8_compiler/compilation-dependencies.o",
+        "obj/v8_compiler/bytecode-graph-builder.o",
+        "obj/v8_compiler/turbolight-hints.o",
+    ]
 }
 
 

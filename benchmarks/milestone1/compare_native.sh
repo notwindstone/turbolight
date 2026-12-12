@@ -59,6 +59,8 @@ times = [int(n) / 1e6 for n in re.findall(
 values = run.stdout.splitlines()
 if sys.argv[2] == "--module" and "initializer_native=1" not in run.stderr:
     sys.exit("Initializer lost native tier: " + run.stderr)
+if sys.argv[2] == "--module" and "inlinees=1\n" not in run.stderr:
+    sys.exit("Expected step to be inlined: " + run.stderr)
 if not load or len(times) != 9 or len(values) != 9:
     sys.exit("Unexpected runtime state: " + run.stderr)
 print(f"{int(load[1])/1000:.3f} {times[0]:.3f} {statistics.median(times[1:8]):.3f}",
