@@ -53,7 +53,7 @@ test("relocated runtime handles dynamic JS, native entry and sustained fallback"
   fs.renameSync(path.join(build, "app.tli"), image);
   fs.rmSync(build, { recursive: true });
   fs.unlinkSync(file);
-  for (const name of ["tlrun", "snapshot_blob.bin", "icudtl.dat"]) {
+  for (const name of ["tlrun", "snapshot_blob.bin", "snapshot_frozen.bin", "icudtl.dat"]) {
     fs.copyFileSync(path.join(runtime, "dist", name), path.join(dir, name));
   }
   const run = (...args) => spawnSync(path.join(dir, "tlrun"), args, {
@@ -69,6 +69,16 @@ test("relocated runtime handles dynamic JS, native entry and sustained fallback"
   const badArgs = run("app.tli", "{}");
   assert.equal(badArgs.status, 1);
   assert.match(badArgs.stderr, /JSON array/);
+  assert.match(result.stderr, /intrinsics=frozen freeze_us=0\b/);
+  const frozen = path.join(dir, "snapshot_frozen.bin");
+  fs.unlinkSync(frozen);
+  const missing = run("app.tli");
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /Missing Turbolight snapshot/);
+  fs.copyFileSync(path.join(dir, "snapshot_blob.bin"), frozen);
+  const swapped = run("app.tli");
+  assert.equal(swapped.status, 1);
+  assert.match(swapped.stderr, /snapshot intrinsics profile mismatch/);
   fs.truncateSync(image, 128);
   const truncated = run("app.tli");
   assert.equal(truncated.status, 1);

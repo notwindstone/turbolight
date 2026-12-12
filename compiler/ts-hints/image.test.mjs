@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "../..");
 const host = path.join(root, "v8/out/x64.release/runtime/tlcompile");
+const frozenEnv = { ...process.env, TURBOLIGHT_FROZEN: "1" };
 const flags = ["--no-sparkplug", "--no-maglev", "--no-turbofan",
     "--no-use-ic", "--no-concurrent-recompilation", "--regexp-interpret-all"];
 
@@ -42,7 +43,7 @@ test("deploy a standalone image, reconstruct state and deopt into cached bytecod
     print(f.run(10, 0.25), f.outer.value);
     tier(false);
   `;
-  const run = args => execFileSync(host, args, { cwd: dir, encoding: "utf8" });
+  const run = args => execFileSync(host, args, { cwd: dir, env: frozenEnv, encoding: "utf8" });
   const expected = run(["--jitless", "--module", "build/load.mjs", "-e", exercise]);
   // Exposing gc changes the V8 cache tag. Produce matching test-only
   // bytecode while reusing exactly the same native section.
@@ -84,7 +85,7 @@ test("deploy a standalone image, reconstruct state and deopt into cached bytecod
   function reject(data, pattern, options = flags) {
     fs.writeFileSync(image, data);
     const result = spawnSync(host, [...options, "-e", "Turbolight.loadImage(arguments[0])",
-      "--", image], { cwd: dir, encoding: "utf8" });
+      "--", image], { cwd: dir, env: frozenEnv, encoding: "utf8" });
     assert.equal(result.signal, null);
     assert.notEqual(result.status, 0);
     assert.match(result.stdout + result.stderr, pattern);
@@ -145,7 +146,7 @@ test("a relocated dispatch handle follows the helper through deoptimization", t 
     const f = Turbolight.loadImage(arguments[0]);
     for (const n of [4, "5", 8])
       print(f.run(n), Turbolight.isOptimized(f.run), Turbolight.isOptimized(f.twice));
-  `, "--", image], { encoding: "utf8" });
+  `, "--", image], { env: frozenEnv, encoding: "utf8" });
   assert.equal(output, "9 true true\n11 true false\n17 true false\n");
 });
 
@@ -165,7 +166,7 @@ test("native module initializer and reachable exports share live state", t => {
   const tiers = execFileSync(host, [...flags, "-e", `
     const f = Turbolight.loadImage(arguments[0]);
     print(Turbolight.isOptimized(f.twice), Turbolight.isOptimized(f.unused));
-  `, "--", image], { encoding: "utf8" });
+  `, "--", image], { env: frozenEnv, encoding: "utf8" });
   assert.equal(tiers, "true false\n");
 });
 
@@ -264,7 +265,7 @@ test("nested inline frames resume after the last visible effect", t => {
   const cache = image + ".cache";
   execFileSync(host, [...flags, "--expose-gc", "-e",
     "writeFile(arguments[1], Turbolight.cacheModule(read(arguments[0])))",
-    "--", path.join(path.dirname(image), "module.mjs"), cache]);
+    "--", path.join(path.dirname(image), "module.mjs"), cache], { env: frozenEnv });
   const replacement = fs.readFileSync(cache);
   const length = Buffer.alloc(4);
   length.writeUInt32LE(replacement.length);
@@ -278,7 +279,7 @@ test("nested inline frames resume after the last visible effect", t => {
     gc();
     print(f.run("5"), Turbolight.isOptimized(f.run),
           Turbolight.isOptimized(f.middle), Turbolight.isOptimized(f.twice));
-  `, "--", image], { encoding: "utf8" });
+  `, "--", image], { env: frozenEnv, encoding: "utf8" });
   assert.equal(tiers, "21 false true true\n");
 });
 
@@ -319,7 +320,7 @@ test("frozen profile applies before initialization, including eval and Function"
   const result = run("[16]", '["9"]', "[25]");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "4\n3\n5\n");
-  assert.match(result.stderr, /intrinsics=frozen freeze_us=\d+/);
+  assert.match(result.stderr, /intrinsics=frozen freeze_us=0\b/);
   assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
     .map(m => m[1]), ["1", "0", "0"]);
 
@@ -374,4 +375,28 @@ test("Array.isArray handles arrays and lookalikes in native code", t => {
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "true\nfalse\nfalse\n");
   assert.equal(result.stderr.match(/native=1 feedback=0 unchanged=1/g)?.length, 3);
+});
+
+test("frozen startup contexts preserve late builtins and fresh realms", () => {
+  const script = `
+    function inspect() {
+      return [
+        Object.isFrozen(Array.prototype),
+        Object.isFrozen(Math),
+        typeof SharedArrayBuffer,
+        Error.stackTraceLimit,
+        Reflect.set(globalThis, "Array", null),
+      ].join(",");
+    }
+    const realm = Realm.create();
+    print(Realm.eval(realm, "(" + inspect + ")()"));
+    print(inspect());
+  `;
+  const env = { ...process.env };
+  delete env.TURBOLIGHT_FROZEN;
+  for (const [profile, expected] of [[frozenEnv, "true,true,function,10,false"],
+                                     [env, "false,false,function,10,true"]]) {
+    const result = execFileSync(host, ["-e", script], { env: profile, encoding: "utf8" });
+    assert.equal(result, expected + "\n" + expected + "\n");
+  }
 });

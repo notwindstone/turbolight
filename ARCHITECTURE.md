@@ -196,9 +196,10 @@ different collector.
 
 ## Intrinsics profiles
 
-**Frozen** is the default for new builds. The compiler host and standalone
-runner execute the same [realm bootstrap](v8/src/compiler/turbolight-intrinsics.h)
-before application initialization. The bootstrap locks the listed standard
+**Frozen** is the default for new builds. A dedicated V8 snapshot generator
+runs the [freezing script](runtime/freeze-intrinsics.js) once at build time.
+The compiler host and standalone runner restore the resulting realm from
+`snapshot_frozen.bin`. The script locks the listed standard
 global bindings as non-writable and non-configurable. It recursively freezes
 their constructors, prototypes, methods, getters, setters and symbol-keyed
 properties. It also visits generator and iterator prototypes. The runner
@@ -211,8 +212,8 @@ Objects may still define their own properties with `Object.defineProperty`.
 Freezing property descriptors does not make internal slots immutable, remove
 accessor side effects or provide a security sandbox. Only load trusted code.
 
-**Compatibility** (`--compat`) keeps mutable intrinsics. Use it for programs
-that replace built-ins. Both profiles use feedback-free operations for
+**Compatibility** (`--compat`) uses the ordinary `snapshot_blob.bin` and
+keeps mutable intrinsics. Use it for programs that replace built-ins. Both profiles use feedback-free operations for
 generic property loads and stores where ordinary IC trampolines require a
 feedback vector.
 
@@ -323,6 +324,13 @@ profile in bit 3 of its feature flags. Validate the initializer, entry and
 helpers against the envelope before application execution. The raw sidecar
 loader accepts compatibility bodies only.
 
+The runner reads and validates the envelope once before isolate creation.
+The image selects the snapshot. The loader checks the restored profile
+before deserializing bytecode. A missing or mismatched snapshot is an error.
+V8 checks its read-only snapshot checksum in the bytecode cache, so rebuild
+frozen images produced before snapshot-time freezing. The compatibility
+snapshot is unchanged.
+
 The final 32 bytes are SHA-256 over all preceding bytes. The size limit is
 256 MiB. This detects accidental damage. **Only load trusted images.** The
 digest does not authenticate code. Source text and factory arguments are
@@ -395,11 +403,20 @@ reference indices. It recompiles the sources that need different behavior
 into a private build directory. Rebuild the base d8 target after changing
 shared engine sources or GN settings, then rerun the runtime build.
 
-* A build-only mksnapshot generates the deployment startup snapshot and
-  embedded builtins. The Ignition handlers omit embedded feedback writes.
+* The normal `mksnapshot` produces the compatibility snapshot and the
+  embedded builtins shared by both profiles. The Ignition handlers omit
+  embedded feedback writes.
+* `mksnapshot-frozen` installs V8's feature-dependent built-ins and
+  `Error.stackTraceLimit` before the freezing script runs. This pins their
+  configuration to the generator's settings. Restored frozen contexts skip
+  those late installations because the prototypes are already locked.
+  Compatibility contexts retain V8's usual initialization order.
+  Changes to the freezing script regenerate only the frozen blob and its
+  deployment copy.
 * `tlcompile` is a d8-based host with the optimizer, emitter and hint reader.
-  It uses the deployment builtins and snapshot so cached modules and native
-  references agree with the runner. Using the regular d8 snapshot or different
+  The driver selects the frozen snapshot with `TURBOLIGHT_FROZEN=1` for
+  both bytecode caching and native emission. It unsets that variable in
+  compatibility mode. Using the regular d8 snapshot or different
   flags can invalidate an image. Recompile images from earlier milestones.
 * [tlrun](runtime/main.cc) is a standalone V8 embedder. Its link omits the
   shell, TurboFan/Turboshaft compiler objects, Maglev, Sparkplug, the native
@@ -416,7 +433,9 @@ shared engine sources or GN settings, then rerun the runtime build.
   exceptional path is free of feedback-related state.
 
 Deploy only `v8/out/x64.release/runtime/dist/` and the application image.
-Keep `tlrun`, `snapshot_blob.bin` and `icudtl.dat` together. The executable
+Keep `tlrun`, `snapshot_frozen.bin`, `snapshot_blob.bin` and `icudtl.dat`
+together to support both profiles. Only the selected blob is loaded.
+The executable
 does not accept arbitrary V8 flags. The distribution currently targets
 Linux x64 with the same system library and CPU requirements as the build.
 The runner drains V8 microtasks for Promise results before printing the
@@ -447,8 +466,12 @@ scripts/run_image.sh --trace build-m1/app.tli '[1000,0.01]' '["5",0.01]' '[10,0.
 ```
 
 Use `--explain` for profile selection, candidate source spans and the
-frozen calls recognized during graph construction. The trace reports
-`freeze_us` as part of `load_us`. Compare the profiles on the same input.
+frozen calls recognized during graph construction. In the runtime trace,
+`freeze_us=0` records that no freezing pass runs at startup. The
+`isolate_context_us` timer covers isolate and context creation. The
+`load_us` timer combines reading and validating the image with installing
+and initializing it. Use process wall time to include platform startup,
+snapshot file I/O and shutdown. Compare the profiles on the same input.
 
 ```sh
 "$node_bin" compiler/ts-hints/compile.mjs --explain benchmarks/intrinsics/fixture.ts \

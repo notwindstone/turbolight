@@ -31,14 +31,14 @@ def edge(output, inputs, args, rule="run"):
                   "  cmd = " + shlex.join(args).replace("$", "$$")])
 
 
-def compile_object(template, name, source=None):
+def compile_object(template, name, source=None, extra=()):
     args = command(template)
     output = "runtime/" + name + ".o"
     i = args.index("-c") + 1
     args[i] = source or args[i]
     args = [a.replace(template, output) for a in args]
     args.append("-DTURBOLIGHT_HOST" if name.startswith("host") else "-DTURBOLIGHT_RUNTIME")
-    edge(output, [args[i]], args, "compile")
+    edge(output, [args[i]], args + list(extra), "compile")
     return output
 
 
@@ -84,6 +84,22 @@ snapshot = [{"./mksnapshot": "./runtime/mksnapshot", "gen/embedded.S": "runtime/
 edge("runtime/icudtl.dat", ["icudtl.dat"], ["cp", "icudtl.dat", "runtime/icudtl.dat"])
 edge("runtime/embedded.S runtime/snapshot_blob.bin",
      ["runtime/mksnapshot", "runtime/icudtl.dat"], snapshot)
+# Only the frozen generator installs feature-gated globals before serializing.
+# Both profiles share one set of embedded builtins and the same V8 ABI.
+bootstrapper = base + "bootstrapper.o"
+overrides[bootstrapper] = compile_object(bootstrapper, "bootstrapper")
+frozen_bootstrapper = compile_object(bootstrapper, "frozen-bootstrapper",
+                                     extra=["-DTURBOLIGHT_FROZEN_SNAPSHOT"])
+link("mksnapshot", "runtime/mksnapshot-frozen",
+     lambda obj: {csa: generator, bootstrapper: frozen_bootstrapper}.get(obj, obj))
+freeze_script = "../../../runtime/freeze-intrinsics.js"
+frozen_blob = "runtime/snapshot_frozen.bin"
+frozen = [{"./runtime/mksnapshot": "./runtime/mksnapshot-frozen",
+           "runtime/snapshot_blob.bin": frozen_blob}.get(a, a) for a in snapshot]
+i = frozen.index("--embedded_src")
+del frozen[i:i + 2]
+edge(frozen_blob, ["runtime/mksnapshot-frozen", "runtime/icudtl.dat", freeze_script],
+     frozen + [freeze_script])
 embedded = "obj/v8_snapshot/embedded.o"
 overrides[embedded] = compile_object(embedded, "embedded", "runtime/embedded.S")
 
@@ -127,8 +143,8 @@ host_overrides = {
 def host_object(obj):
     if obj == "obj/d8/d8.o":
         return host
-    if obj == embedded:
-        return overrides[embedded]
+    if obj in (embedded, bootstrapper):
+        return overrides[obj]
     return host_overrides.get(obj, obj)
 
 
@@ -136,7 +152,7 @@ link("d8", "runtime/tlcompile", host_object)
 link("d8", "runtime/tlrun", deployment, [loader, disabled, stub, main])
 # Only these files belong in the distribution directory.
 (dest / "dist").mkdir(exist_ok=True)
-for name in ("tlrun", "snapshot_blob.bin", "icudtl.dat"):
+for name in ("tlrun", "snapshot_blob.bin", "snapshot_frozen.bin", "icudtl.dat"):
     edge("runtime/dist/" + name, ["runtime/" + name],
          ["cp", "runtime/" + name, "runtime/dist/" + name])
 finish()

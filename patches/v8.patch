@@ -979,10 +979,10 @@ index 9c2d3510..ce32d667 100644
    }
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..168ca225
+index 00000000..ec1c7fd0
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,2018 @@
+@@ -0,0 +1,2023 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1009,6 +1009,7 @@ index 00000000..168ca225
 +#include "src/codegen/compiler.h"
 +#include "src/codegen/source-position-table.h"
 +#include "src/compiler/turbolight-hints.h"
++#include "src/compiler/turbolight-intrinsics.h"
 +#include "src/interpreter/bytecode-array-iterator.h"
 +#include "src/objects/literal-objects-inl.h"
 +#include "src/objects/feedback-vector-inl.h"
@@ -2060,6 +2061,10 @@ index 00000000..168ca225
 +  const char* site_path = std::getenv("TURBOLIGHT_SITES_FILE");
 +#ifdef TURBOLIGHT_HOST
 +  sites.frozen = std::getenv("TURBOLIGHT_FROZEN") != nullptr;
++  if (sites.frozen != HasFrozenTurbolightIntrinsics(*isolate->native_context())) {
++    *error_out = "Compiler snapshot intrinsics profile mismatch";
++    return false;
++  }
 +#endif
 +  if (sites.frozen) {
 +    for (uint32_t i = 0; i < std::size(kIntrinsics); ++i) {
@@ -3591,91 +3596,38 @@ index 00000000..a28eeb73
 +#endif  // V8_COMPILER_TURBOLIGHT_HINTS_H_
 diff --git a/src/compiler/turbolight-intrinsics.h b/src/compiler/turbolight-intrinsics.h
 new file mode 100644
-index 00000000..fb0f03f6
+index 00000000..47baa6c5
 --- /dev/null
 +++ b/src/compiler/turbolight-intrinsics.h
-@@ -0,0 +1,70 @@
-+// Shared realm bootstrap for the compiler host and the deployment runtime.
+@@ -0,0 +1,19 @@
++// Frozen startup contexts are finalized by runtime/freeze-intrinsics.js.
 +#ifndef V8_COMPILER_TURBOLIGHT_INTRINSICS_H_
 +#define V8_COMPILER_TURBOLIGHT_INTRINSICS_H_
 +
-+#include "include/v8.h"
++#include "src/objects/contexts-inl.h"
++#include "src/objects/js-objects-inl.h"
++#include "src/objects/map-inl.h"
 +
-+namespace v8 {
++namespace v8::internal {
 +
-+// Run before application code in a fresh realm. Walk descriptors without
-+// invoking accessors. Leave the global object and user-created objects open.
-+inline bool FreezeTurbolightIntrinsics(Local<Context> context) {
-+  constexpr char source[] = R"JS(
-+    (() => {
-+      "use strict";
-+      const roots = [
-+        "Object", "Function", "Array", "Number", "String", "Boolean",
-+        "Symbol", "BigInt", "Date", "RegExp", "Math", "JSON", "Reflect",
-+        "Proxy", "Promise", "Map", "Set", "WeakMap", "WeakSet", "WeakRef",
-+        "FinalizationRegistry", "ArrayBuffer", "SharedArrayBuffer", "Atomics",
-+        "DataView", "Int8Array", "Int16Array", "Int32Array", "Uint8Array",
-+        "Uint8ClampedArray", "Uint16Array", "Uint32Array", "Float16Array",
-+        "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array",
-+        "Error", "AggregateError", "EvalError", "RangeError", "ReferenceError",
-+        "SyntaxError", "TypeError", "URIError", "SuppressedError",
-+        "DisposableStack", "AsyncDisposableStack", "Iterator", "AsyncIterator",
-+        "Intl", "Temporal", "eval", "isFinite", "isNaN", "parseInt",
-+        "parseFloat", "decodeURI", "decodeURIComponent", "encodeURI",
-+        "encodeURIComponent", "escape", "unescape"
-+      ];
-+      const seen = new Set();
-+      function lock(value) {
-+        if (value === null || (typeof value !== "object" &&
-+            typeof value !== "function") || seen.has(value)) return;
-+        seen.add(value);
-+        lock(Object.getPrototypeOf(value));
-+        for (const key of Reflect.ownKeys(value)) {
-+          const d = Object.getOwnPropertyDescriptor(value, key);
-+          if ("value" in d) {
-+            lock(d.value);
-+          } else {
-+            lock(d.get);
-+            lock(d.set);
-+          }
-+        }
-+        Object.freeze(value);
-+      }
-+      for (const key of roots) {
-+        const d = Object.getOwnPropertyDescriptor(globalThis, key);
-+        if (!d) continue;
-+        const value = globalThis[key];
-+        lock(value);
-+        Object.defineProperty(globalThis, key, {
-+          value, writable: false, configurable: false, enumerable: d.enumerable
-+        });
-+      }
-+      for (const sample of [function*(){}, async function(){}, async function*(){},
-+           [][Symbol.iterator](), ""[Symbol.iterator](), new Set().values(),
-+           new Map().entries(), "".matchAll(/x/g)]) {
-+        lock(Object.getPrototypeOf(sample));
-+      }
-+    })();
-+  )JS";
-+  auto* isolate = Isolate::GetCurrent();
-+  Local<Script> script;
-+  return Script::Compile(context, String::NewFromUtf8Literal(isolate, source))
-+             .ToLocal(&script) && !script->Run(context).IsEmpty();
++// Inspect the fresh realm before any application code runs. Frozen contexts
++// already contain feature-gated prototype methods and Error.stackTraceLimit.
++inline bool HasFrozenTurbolightIntrinsics(Tagged<NativeContext> context) {
++  return !context->initial_array_prototype()->map()->is_extensible() &&
++         !context->initial_object_prototype()->map()->is_extensible();
 +}
 +
-+}  // namespace v8
++}  // namespace v8::internal
 +#endif  // V8_COMPILER_TURBOLIGHT_INTRINSICS_H_
 diff --git a/src/compiler/turbolight-module.h b/src/compiler/turbolight-module.h
 new file mode 100644
-index 00000000..8919a1d1
+index 00000000..2f57d8ab
 --- /dev/null
 +++ b/src/compiler/turbolight-module.h
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,166 @@
 +// Shared by the build-side d8 test harness and the standalone runner.
 +#ifndef V8_COMPILER_TURBOLIGHT_MODULE_H_
 +#define V8_COMPILER_TURBOLIGHT_MODULE_H_
-+
-+#include <chrono>
 +
 +#include "src/api/api-inl.h"
 +#include "src/compiler/turbolight-aot.h"
@@ -3694,32 +3646,16 @@ index 00000000..8919a1d1
 +                       ->generator()->function(), engine);
 +}
 +
-+inline bool InstantiateTurbolightImage(Local<Context> context,
-+                                       const std::string& specifier,
-+                                       Local<String> name, ScriptOrigin origin,
-+                                       Local<Object>* instance_out,
-+                                       Local<Function>* target_out,
-+                                       int* init_native = nullptr,
-+                                       int64_t* freeze_us = nullptr) {
++inline bool InstantiateTurbolightImage(
++    Local<Context> context, const i::compiler::TurbolightImage& image,
++    Local<String> name, ScriptOrigin origin, Local<Object>* instance_out,
++    Local<Function>* target_out, int* init_native = nullptr) {
 +  Isolate* isolate = Isolate::GetCurrent();
 +  auto* engine = reinterpret_cast<i::Isolate*>(isolate);
-+  i::compiler::TurbolightImage image;
 +  std::string error;
-+  if (!image.Read(specifier, &error)) {
-+    isolate->ThrowError(
-+        String::NewFromUtf8(isolate, error.c_str()).ToLocalChecked());
++  if (image.frozen != i::HasFrozenTurbolightIntrinsics(*engine->native_context())) {
++    isolate->ThrowError("Turbolight snapshot intrinsics profile mismatch");
 +    return false;
-+  }
-+  if (image.frozen) {
-+    using Clock = std::chrono::steady_clock;
-+    const auto start = Clock::now();
-+    if (!FreezeTurbolightIntrinsics(context)) return false;
-+    if (freeze_us) {
-+      *freeze_us = std::chrono::duration_cast<std::chrono::microseconds>(
-+          Clock::now() - start).count();
-+    }
-+  } else if (freeze_us) {
-+    *freeze_us = -1;
 +  }
 +  auto decode = [isolate](const std::string& data, Local<String>* out) {
 +    return String::NewFromUtf8(isolate, data.data(), NewStringType::kNormal,
@@ -3745,7 +3681,8 @@ index 00000000..8919a1d1
 +  if (!i::CodeSerializer::Deserialize(engine, &cache,
 +                                      Utils::OpenDirectHandle(*source), details)
 +           .ToHandle(&shared) || !shared->HasBytecodeArray()) {
-+    isolate->ThrowError("Incompatible Turbolight module bytecode");
++    isolate->ThrowError("Incompatible Turbolight module bytecode "
++                        "(recompile the image for this snapshot and flags)");
 +    return false;
 +  }
 +  Local<Module> module = Utils::ToLocal(
@@ -3855,14 +3792,15 @@ index 00000000..8919a1d1
 +}  // namespace v8
 +#endif  // V8_COMPILER_TURBOLIGHT_MODULE_H_
 diff --git a/src/d8/d8.cc b/src/d8/d8.cc
-index 330a6381..11b86129 100644
+index 330a6381..c5ef10e3 100644
 --- a/src/d8/d8.cc
 +++ b/src/d8/d8.cc
-@@ -59,6 +59,11 @@
+@@ -59,6 +59,12 @@
  #include "src/base/utils/random-number-generator.h"
  #include "src/codegen/compilation-cache.h"
  #include "src/codegen/compiler.h"
 +#include "src/compiler/turbolight-aot.h"
++#include "src/base/file-utils.h"
 +#include "src/compiler/turbolight-module.h"
 +#include "src/objects/source-text-module-inl.h"
 +#include "src/objects/script-inl.h"
@@ -3870,7 +3808,7 @@ index 330a6381..11b86129 100644
  #include "src/compiler-dispatcher/optimizing-compile-dispatcher.h"
  #include "src/d8/d8-console.h"
  #include "src/d8/d8-platforms.h"
-@@ -1022,8 +1027,13 @@ class ModuleEmbedderData {
+@@ -1022,8 +1028,13 @@ class ModuleEmbedderData {
    std::string GetModuleSpecifier(Local<Module> module) {
      Global<Module> global_module(isolate_, module);
      auto specifier_it = module_to_specifier_map.find(global_module);
@@ -3886,23 +3824,7 @@ index 330a6381..11b86129 100644
    }
  
    Local<Module> GetModule(
-@@ -3044,6 +3054,15 @@ MaybeLocal<Context> Shell::CreateRealm(
-                    DeserializeInternalFieldsCallback(), microtask_queue);
-   if (context.IsEmpty()) return MaybeLocal<Context>();
-   DCHECK(!try_catch.HasCaught());
-+#ifdef TURBOLIGHT_HOST
-+  if (std::getenv("TURBOLIGHT_FROZEN")) {
-+    Context::Scope entered(context);
-+    if (!FreezeTurbolightIntrinsics(context)) {
-+      try_catch.ReThrow();
-+      return {};
-+    }
-+  }
-+#endif
-   InitializeModuleEmbedderData(context);
- #ifdef V8_ENABLE_EXPERIMENTAL_MOCK_DOM
-   if (UseMockDOM()) mock_dom::InitializeContext(isolate, context);
-@@ -5168,6 +5187,180 @@ Local<FunctionTemplate> Shell::CreateNodeTemplates(
+@@ -5168,6 +5179,186 @@ Local<FunctionTemplate> Shell::CreateNodeTemplates(
    return div_element;
  }
  
@@ -3975,7 +3897,13 @@ index 330a6381..11b86129 100644
 +  auto origin = CreateScriptOrigin(isolate, name, ScriptType::kModule);
 +  Local<Object> instance;
 +  Local<Function> target;
-+  if (!InstantiateTurbolightImage(context, specifier, name, origin, &instance,
++  i::compiler::TurbolightImage image;
++  std::string error;
++  if (!image.Read(specifier, &error)) {
++    isolate->ThrowError(String::NewFromUtf8(isolate, error.c_str()).ToLocalChecked());
++    return;
++  }
++  if (!InstantiateTurbolightImage(context, image, name, origin, &instance,
 +                                   &target)) return;
 +  if (!invoke) {
 +    info.GetReturnValue().Set(instance);
@@ -4083,7 +4011,7 @@ index 330a6381..11b86129 100644
  // Note: the result is cached per isolate (see GetOrCreateGlobalTemplate), so
  // it must not depend on the context or on state that changes after startup.
  Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
-@@ -5238,6 +5431,27 @@ Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
+@@ -5238,6 +5429,27 @@ Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
    }
    global_template->Set(isolate, "d8", Shell::CreateD8Template(isolate));
  
@@ -4111,18 +4039,7 @@ index 330a6381..11b86129 100644
    if (i::v8_flags.expose_async_hooks) {
      global_template->Set(isolate, "async_hooks",
                           Shell::CreateAsyncHookTemplate(isolate));
-@@ -5766,6 +5980,10 @@ MaybeLocal<Context> Shell::CreateEvaluationContext(Isolate* isolate) {
-   }
-   InitializeModuleEmbedderData(context);
-   Context::Scope scope(context);
-+#ifdef TURBOLIGHT_HOST
-+  if (std::getenv("TURBOLIGHT_FROZEN") &&
-+      !FreezeTurbolightIntrinsics(context)) return {};
-+#endif
-   if (options.include_arguments) {
-     const std::vector<const char*>& args = options.arguments;
-     int size = static_cast<int>(args.size());
-@@ -7450,7 +7668,9 @@ void ReportFlagWarning(const char* format, ...) {
+@@ -7450,7 +7662,9 @@ void ReportFlagWarning(const char* format, ...) {
  }  // namespace
  
  bool Shell::SetOptions(int argc, char* argv[]) {
@@ -4132,7 +4049,7 @@ index 330a6381..11b86129 100644
    options.d8_path = argv[0];
    bool disallow_unsafe_flags = false;
    bool disallow_developer_only_features = false;
-@@ -7755,7 +7975,9 @@ bool Shell::SetOptions(int argc, char* argv[]) {
+@@ -7755,7 +7969,9 @@ bool Shell::SetOptions(int argc, char* argv[]) {
        "  -C        set the current working directory before executing "
        "subsequent files\n";
    using HelpOptions = i::FlagList::HelpOptions;
@@ -4142,6 +4059,18 @@ index 330a6381..11b86129 100644
    i::FlagList::SetFlagsFromCommandLine(&argc, argv, true,
                                         HelpOptions(HelpOptions::kExit, usage));
    i::FlagList::ResolveContradictionsWhenFuzzing();
+@@ -8839,6 +9055,11 @@ int Shell::Main(int argc, char* argv[]) {
+   v8::V8::Initialize();
+   if (options.snapshot_blob) {
+     v8::V8::InitializeExternalStartupDataFromFile(options.snapshot_blob);
++#ifdef TURBOLIGHT_HOST
++  } else if (std::getenv("TURBOLIGHT_FROZEN")) {
++    auto path = base::RelativePath(argv[0], "snapshot_frozen.bin");
++    v8::V8::InitializeExternalStartupDataFromFile(path.get());
++#endif
+   } else {
+     v8::V8::InitializeExternalStartupData(argv[0]);
+   }
 diff --git a/src/deoptimizer/deoptimizer.cc b/src/deoptimizer/deoptimizer.cc
 index 7f1e5b6d..4289ef5c 100644
 --- a/src/deoptimizer/deoptimizer.cc
@@ -4274,6 +4203,82 @@ index b0b9e9bd..d643cfad 100644
    if (TestAndClear(&interrupt_flags, INSTALL_MAGLEV_CODE)) {
      TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.compile"),
                  "V8.FinalizeMaglevConcurrentCompilation");
+diff --git a/src/init/bootstrapper.cc b/src/init/bootstrapper.cc
+index 383a92a9..3c79a2cb 100644
+--- a/src/init/bootstrapper.cc
++++ b/src/init/bootstrapper.cc
+@@ -11,6 +11,9 @@
+ #include "src/base/ieee754.h"
+ #include "src/builtins/accessors.h"
+ #include "src/codegen/compiler.h"
++#if defined(TURBOLIGHT_HOST) || defined(TURBOLIGHT_RUNTIME)
++#include "src/compiler/turbolight-intrinsics.h"
++#endif
+ #include "src/common/globals.h"
+ #include "src/debug/debug.h"
+ #include "src/execution/isolate-inl.h"
+@@ -6465,18 +6468,23 @@ bool Bootstrapper::InstallExtensions(DirectHandle<NativeContext> native_context,
+          Genesis::InstallSpecialObjects(isolate_, native_context);
+ }
+ 
++static void InstallStackTraceLimit(Isolate* isolate) {
++  DirectHandle<JSObject> Error = isolate->error_function();
++  DirectHandle<String> name = isolate->factory()->stackTraceLimit_string();
++  DirectHandle<Smi> stack_trace_limit(
++      Smi::FromInt(v8_flags.stack_trace_limit), isolate);
++  JSObject::AddProperty(isolate, Error, name, stack_trace_limit, NONE);
++}
++
+ bool Genesis::InstallSpecialObjects(
+     Isolate* isolate, DirectHandle<NativeContext> native_context) {
+   HandleScope scope(isolate);
+ 
+-  // Error.stackTraceLimit.
+-  {
+-    DirectHandle<JSObject> Error = isolate->error_function();
+-    DirectHandle<String> name = isolate->factory()->stackTraceLimit_string();
+-    DirectHandle<Smi> stack_trace_limit(
+-        Smi::FromInt(v8_flags.stack_trace_limit), isolate);
+-    JSObject::AddProperty(isolate, Error, name, stack_trace_limit, NONE);
+-  }
++  // Frozen contexts already contain this property with its build-time value.
++#if defined(TURBOLIGHT_HOST) || defined(TURBOLIGHT_RUNTIME)
++  if (!HasFrozenTurbolightIntrinsics(*native_context))
++#endif
++    InstallStackTraceLimit(isolate);
+ 
+ #if V8_ENABLE_WEBASSEMBLY
+   WasmJs::Install(isolate);
+@@ -6965,11 +6973,25 @@ Genesis::Genesis(Isolate* isolate,
+       isolate, microtask_queue ? static_cast<MicrotaskQueue*>(microtask_queue)
+                                : isolate->default_microtask_queue());
+ 
+-  // Install experimental natives. Do not include them into the
+-  // snapshot as we should be able to turn them off at runtime. Re-installing
+-  // them after they have already been deserialized would also fail.
+-  if (!isolate->serializer_enabled()) {
++  // The Turbolight frozen snapshot pins this build's feature set. Install
++  // feature methods before the embedding script locks their prototypes.
++  // Normal snapshots still install features when the context is restored.
++#ifdef TURBOLIGHT_FROZEN_SNAPSHOT
++  const bool install_features = true;
++#else
++  bool install_features = !isolate->serializer_enabled();
++#if defined(TURBOLIGHT_HOST) || defined(TURBOLIGHT_RUNTIME)
++  if (isolate->initialized_from_snapshot() &&
++      HasFrozenTurbolightIntrinsics(*native_context())) {
++    install_features = false;
++  }
++#endif
++#endif
++  if (install_features) {
+     InitializeExperimentalGlobal();
++#ifdef TURBOLIGHT_FROZEN_SNAPSHOT
++    InstallStackTraceLimit(isolate);
++#endif
+ 
+     // Store String.prototype's map again in case it has been changed by
+     // experimental natives.
 diff --git a/src/objects/js-function.cc b/src/objects/js-function.cc
 index ccd150eb..bc553dca 100644
 --- a/src/objects/js-function.cc

@@ -25,7 +25,8 @@ void ImportMeta(Local<Context> context, Local<Module> module, Local<Object> meta
                            Utils::ToLocal(name)).Check();
 }
 
-bool Run(Local<Context> context, int argc, char** argv, bool trace) {
+bool Run(Local<Context> context, int argc, char** argv, bool trace,
+         i::compiler::TurbolightImage& image, Clock::duration read_time) {
   auto* isolate = Isolate::GetCurrent();
   auto* engine = reinterpret_cast<i::Isolate*>(isolate);
   if (trace) std::fprintf(stderr, "flags=%08x\n", i::FlagList::Hash());
@@ -38,18 +39,15 @@ bool Run(Local<Context> context, int argc, char** argv, bool trace) {
   Local<Object> instance;
   Local<Function> entry;
   int init_native = -1;
-  int64_t freeze_us = -1;
-  if (!InstantiateTurbolightImage(context, path, name, origin, &instance, &entry,
-                                   &init_native, trace ? &freeze_us : nullptr))
+  if (!InstantiateTurbolightImage(context, image, name, origin, &instance, &entry,
+                                   &init_native))
     return false;
+  const bool frozen = image.frozen;
+  image = {};  // Native code and bytecode are owned by V8 after installation.
   auto fn = i::Cast<i::JSFunction>(Utils::OpenHandle(*entry));
   if (trace) {
-    if (freeze_us >= 0) {
-      std::fprintf(stderr, "intrinsics=frozen freeze_us=%lld\n",
-                   static_cast<long long>(freeze_us));
-    } else {
-      std::fprintf(stderr, "intrinsics=compatible freeze_us=0\n");
-    }
+    std::fprintf(stderr, "intrinsics=%s freeze_us=0\n",
+                 frozen ? "frozen" : "compatible");
     if (init_native >= 0) {
       std::fprintf(stderr, "initializer_native=%d\n", init_native);
     }
@@ -57,9 +55,10 @@ bool Run(Local<Context> context, int argc, char** argv, bool trace) {
       auto data = fn->code(engine)->deoptimization_data();
       std::fprintf(stderr, "inlinees=%d\n", data->InlinedFunctionCount().value());
     }
+    const auto load = read_time + (Clock::now() - start);
     std::fprintf(stderr, "load_us=%lld native=%d\n",
                  static_cast<long long>(std::chrono::duration_cast<
-                     std::chrono::microseconds>(Clock::now() - start).count()),
+                     std::chrono::microseconds>(load).count()),
                  fn->HasAttachedOptimizedCode(engine));
   }
   std::vector<uint8_t> original;
@@ -128,11 +127,28 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "usage: tlrun [--trace] app.tli [JSON-array ...]\n");
     return 2;
   }
+  // Validate the envelope and native headers before choosing a snapshot.
+  // Keep the parsed sections so a changed file cannot switch the profile.
+  const auto read_start = Clock::now();
+  i::compiler::TurbolightImage image;
+  std::string error;
+  if (!image.Read(argv[first], &error)) {
+    std::fprintf(stderr, "%s\n", error.c_str());
+    return 1;
+  }
+  const auto read_time = Clock::now() - read_start;
+  auto snapshot = std::filesystem::path(argv[0]).parent_path() /
+      (image.frozen ? "snapshot_frozen.bin" : "snapshot_blob.bin");
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(snapshot, ec)) {
+    std::fprintf(stderr, "Missing Turbolight snapshot: %s\n", snapshot.c_str());
+    return 1;
+  }
   v8::V8::SetFlagsFromString("--no-sparkplug --no-maglev --no-turbofan "
                              "--no-use-ic --no-concurrent-recompilation "
                              "--regexp-interpret-all --sandbox-prohibit-insecure-mode");
   if (!v8::V8::InitializeICUDefaultLocation(argv[0])) return 1;
-  v8::V8::InitializeExternalStartupData(argv[0]);
+  v8::V8::InitializeExternalStartupDataFromFile(snapshot.c_str());
   auto platform = v8::platform::NewDefaultPlatform();
   v8::V8::InitializePlatform(platform.get());
   v8::V8::Initialize();
@@ -140,6 +156,7 @@ int main(int argc, char** argv) {
       v8::ArrayBuffer::Allocator::NewDefaultAllocator());
   v8::Isolate::CreateParams params;
   params.array_buffer_allocator = allocator.get();
+  const auto startup = Clock::now();
   auto* isolate = v8::Isolate::New(params);
   bool ok;
   {
@@ -149,10 +166,15 @@ int main(int argc, char** argv) {
     auto context = v8::Context::New(isolate);
     v8::Context::Scope entered(context);
     v8::TryCatch caught(isolate);
-    ok = Run(context, argc - first, argv + first, trace);
+    if (trace) {
+      auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+          Clock::now() - startup).count();
+      std::fprintf(stderr, "isolate_context_us=%lld\n", static_cast<long long>(us));
+    }
+    ok = Run(context, argc - first, argv + first, trace, image, read_time);
     if (!ok && caught.HasCaught()) {
-      v8::String::Utf8Value error(isolate, caught.Exception());
-      std::fprintf(stderr, "%s\n", *error ? *error : "Application failed");
+      v8::String::Utf8Value exception(isolate, caught.Exception());
+      std::fprintf(stderr, "%s\n", *exception ? *exception : "Application failed");
     }
   }
   isolate->Dispose();
