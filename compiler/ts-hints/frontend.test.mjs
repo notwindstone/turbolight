@@ -135,3 +135,22 @@ test("observable objects and open helper expressions keep ordinary calls", t => 
   assert.deepEqual(ir.allocations.map(a => a.reason),
     ["not-single-call", "unknown", "not-single-call", "mutation", "unsupported-expression"]);
 });
+
+test("the private numeric ABI excludes JS effects and unbounded expressions", t => {
+  const { ir } = compileUnit(source(t, `
+    let captured = 3;
+    export function safe(x: number) { return x * 1_000 + 0.125; }
+    export function state(x: number) { return x + captured; }
+    export function nested(x: number) { return safe(x); }
+    export function defaults(x = 1) { return x + 1; }
+    export function object(x: {y:number}) { return x.y; }
+    export async function suspend(x: number) { return x; }
+    export function* generate(x: number) { return x; }
+    export function deep(x: number) { return x+(x+(x+(x+(x+(x+x))))); }
+  `));
+  assert.deepEqual(ir.functions.filter(f => f.numericLeaf).map(f => f.name), ["safe"]);
+  const { arity, program } = ir.functions[0].numericLeaf;
+  assert.equal(arity, 1);
+  assert.deepEqual(program.map(op => typeof op === "string" ?
+    Buffer.from(op, "hex").readDoubleLE() : op), [0, 1000, 11, 0.125, 9]);
+});

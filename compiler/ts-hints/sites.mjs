@@ -80,7 +80,7 @@ export function generatedSites({ ir, javascript, sourceMap }, ends = new Map(), 
 // Little-endian, length-prefixed build input. The exact module text prevents
 // accidentally applying positions to a different script in the same isolate.
 export function encodeSites(javascript, sites, calls = []) {
-  const chunks = [Buffer.from(calls.length ? "TLS2" : "TLS1")];
+  const chunks = [Buffer.from(calls.some(c => c.program) ? "TLS3" : calls.length ? "TLS2" : "TLS1")];
   function u32(n) {
     const bytes = Buffer.alloc(4);
     bytes.writeUInt32LE(n);
@@ -100,11 +100,21 @@ export function encodeSites(javascript, sites, calls = []) {
   }
   if (calls.length) {
     u32(calls.length);
-    for (const { end, pos, target, entry } of calls) {
+    for (const { end, pos, target, entry, arity, program } of calls) {
       u32(end);
       u32(pos);
       u32(target);
       u32(entry);
+      if (program) {
+        u32(arity);
+        u32(program.length);
+        for (const op of program) {
+          if (typeof op === "string") {
+            u32(8);
+            chunks.push(Buffer.from(op, "hex"));
+          } else u32(op);
+        }
+      }
     }
   }
   return Buffer.concat(chunks);
@@ -113,7 +123,7 @@ export function encodeSites(javascript, sites, calls = []) {
 // Append sibling functions without shifting the original source-map segments.
 // Each field order has its own signature. Keep the public object-taking entry
 // and its bytecode intact for ordinary calls and deoptimization.
-export function prepareSites(unit, names, enabled) {
+export function prepareSites(unit, names, enabled, unboxed = false) {
   const { ir, javascript } = unit;
   const selected = new Set(ir.exports.filter(e => names.includes(e.name)).map(e => e.id));
   const entries = new Map();
@@ -126,6 +136,10 @@ export function prepareSites(unit, names, enabled) {
   let serial = 0;
   for (const a of ir.allocations) {
     if (!enabled || !selected.has(a.caller)) continue;
+    if (unboxed && a.program) {
+      a.unboxed = true;
+      continue;
+    }
     const key = JSON.stringify([a.target, a.fields]);
     if (!entries.has(key)) {
       if (names.length >= 4096) {
@@ -146,12 +160,22 @@ export function prepareSites(unit, names, enabled) {
   const ends = new Map();
   const sites = generatedSites(unit, ends, new Set(entries.values()));
   const calls = [];
+  if (enabled && unboxed) {
+    for (const fn of ir.functions) {
+      if (fn.numericLeaf && selected.has(fn.id) && ends.has(fn.id)) {
+        calls.push({ end: 0, pos: 0, target: ends.get(fn.id), entry: 0, ...fn.numericLeaf });
+      }
+    }
+  }
   for (const a of ir.allocations) {
-    if (!a.entry) continue;
+    if (!a.entry && !a.unboxed) continue;
     const literal = sites.find(s => s.end === ends.get(a.caller) && s.span?.[0] === a.span[0] &&
       s.operation === "literal:" + a.fields.join(","));
     const target = ends.get(a.target), entry = ends.get(a.entry);
-    if (literal && target && entry) calls.push({ end: literal.end, pos: literal.pos, target, entry });
+    if (literal && target && a.unboxed) {
+      calls.push({ end: literal.end, pos: literal.pos, target, entry: 0,
+        arity: a.fields.length, program: a.program });
+    } else if (literal && target && entry) calls.push({ end: literal.end, pos: literal.pos, target, entry });
     else a.reason = "unbound-site";
   }
   return { sites, calls };

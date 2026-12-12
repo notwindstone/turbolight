@@ -9,7 +9,7 @@ import { prepareSites, encodeSites } from "./sites.mjs";
 
 const argv = process.argv.slice(2);
 const options = new Set();
-while (["--compat", "--frozen-intrinsics", "--explain", "--no-inline", "--no-scalar-calls"].includes(argv[0])) {
+while (["--compat", "--frozen-intrinsics", "--explain", "--no-inline", "--no-scalar-calls", "--unboxed-calls", "--no-unboxed-calls"].includes(argv[0])) {
   options.add(argv.shift());
 }
 const frozen = !options.has("--compat");
@@ -17,7 +17,7 @@ if (!frozen && options.has("--frozen-intrinsics")) throw new Error("Conflicting 
 const explain = options.has("--explain");
 const [input, factory, member, json, output, ...extra] = argv;
 if (!factory || !output || extra.length) {
-  console.error("Usage: compile.mjs [--compat|--frozen-intrinsics] [--explain] [--no-inline] [--no-scalar-calls] <input.ts> <exported factory|--module> <entry[,helper...]> <JSON argument array> <new directory>");
+  console.error("Usage: compile.mjs [--compat|--frozen-intrinsics] [--explain] [--no-inline] [--no-scalar-calls] [--unboxed-calls|--no-unboxed-calls] <input.ts> <exported factory|--module> <entry[,helper...]> <JSON argument array> <new directory>");
   process.exit(1);
 }
 const direct = factory === "--module";
@@ -35,7 +35,12 @@ const host = fileURLToPath(new URL("../../v8/out/x64.release/runtime/tlcompile",
 const unit = compileUnit(input);
 const { sourceMap, ir } = unit;
 if (direct) names = reachableExports(ir, names);
-const { sites, calls } = prepareSites(unit, names, direct && !options.has("--no-scalar-calls"));
+if (options.has("--unboxed-calls") &&
+    (options.has("--no-unboxed-calls") || options.has("--no-scalar-calls")))
+  throw new Error("Conflicting scalar call options");
+const unboxed = options.has("--unboxed-calls") ||
+  (options.has("--no-inline") && !options.has("--no-unboxed-calls"));
+const { sites, calls } = prepareSites(unit, names, direct && !options.has("--no-scalar-calls"), unboxed);
 const { javascript } = unit;
 if (names.length > 4096) throw new Error("Too many native functions");
 const dir = path.resolve(output);
@@ -60,7 +65,7 @@ try {
     env.TURBOLIGHT_EXPLAIN = "1";
     console.error(`intrinsics=${frozen ? "frozen" : "compatible"} entries=${names.join(",")}`);
     for (const a of ir.allocations) {
-      console.error(`allocation=${a.span.join("..")} scalar=${a.reason ?? a.entry ?? "disabled"}`);
+      console.error(`allocation=${a.span.join("..")} scalar=${a.reason ?? a.entry ?? (a.unboxed ? "f64" : "disabled")}`);
     }
     for (const { target, span, requires } of ir.builtinCalls) {
       console.error(`candidate=${target} span=${span.join("..")} requires=${requires.join(",")}`);

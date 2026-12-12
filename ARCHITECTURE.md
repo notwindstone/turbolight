@@ -261,8 +261,15 @@ compiled module. Preserve scope, module initialization and exception semantics.
    string byte lengths are unsigned 32-bit values. TLS2 adds a count and
    four u32s per scalar call plan (caller end, literal position, original
    target end, scalar entry end). Positions use UTF-16 code units in the
-   generated module. The table is build input
-   only. The driver deletes it after emission.
+   generated module. TLS3 also permits an entry end of zero, followed by
+   arity, instruction count and a bounded postfix arithmetic program. A zero
+   caller end and position identify a numeric declaration by target end.
+   Otherwise the program applies to the validated literal at that position.
+   Opcodes 0 through 7 read arguments, 8 carries eight little-endian bytes
+   of IEEE 754 binary64, and 9 through 12 add, subtract, multiply and divide.
+   The compiler checks argument indices, stack depth and the single result
+   before graph construction. The driver deletes this build input after
+   emission. The runtime image format is unchanged.
 
    V8 compiles Ignition bytecode with source positions before any call to the
    target. It checks the module, function extent, opcode and keys, then binds
@@ -381,8 +388,8 @@ identity tests, capture, publication, unknown callees and dynamic scope
 prevent this specialization. Use `--explain` to distinguish frontend plans
 and rejection reasons from actual `scalar-call` redirects in V8.
 
-The compiler appends an exported sibling per helper and field order. These
-extra names are currently visible on the generated module namespace. The
+The tagged path appends an exported sibling per helper and field order.
+These extra names are visible on the generated module namespace. The
 original function and caller bytecode remain available. V8 verifies the
 literal and its ordered keys, tracks initialization values in the graph,
 checks the live target and guards the fields as numbers. The call checkpoint
@@ -392,23 +399,60 @@ The map used when allocating the literal and the map used for its field
 checks must share the same canonical broker reference for TurboFan to
 eliminate the allocation.
 
-This path uses ordinary tagged JS calls. Numbers can still be boxed. It
-requires neither shared stack objects nor a new GC protocol. The compiler
-can still inline the scalar entry. The x64 regression test disables inlining
-and inspects the final caller for both the separate call and the absence of
-the pair allocation.
+### Unboxed numeric calls on x64
 
-Run `bash benchmarks/milestone1/compare_native.sh` with these options on the
-same loop in `benchmarks/escape/fixture.ts`.
+The private calling convention covers two cases in direct module mode.
+A caller can pass the numeric fields of a virtual object, or call a linked
+export with one to eight numeric arguments directly. The frontend recognizes
+a single return expression over parameters or fields, numeric constants and
+binary arithmetic. The program has at most 128 operations and six live
+intermediate values. Calls, mutable captures, default parameters, generators
+and suspension in the callee are outside this subset.
+
+The default build keeps normal TurboFan inlining available. With
+`--no-inline` the compiler selects unboxed calls when eligible. Specify
+`--unboxed-calls` to select this path while still allowing other functions
+to inline. Use `--no-unboxed-calls` to measure the tagged scalar path or
+`--no-scalar-calls` to disable both specializations. Look for
+`unboxed-call` in `--explain` output. The private path adds no JS export.
+
+The graph builder guards the previously loaded module target and the
+numeric inputs after argument evaluation. A failed guard resumes the original
+call in Ignition. The public function retains its normal JS calling convention
+and bytecode. A Float64 call descriptor carries the private signature through
+TurboFan and Turboshaft. The instruction selector recognizes the descriptor
+by identity within the synchronous compilation and declares the inputs,
+result and scratch registers to the register allocator.
+
+The x64 backend emits a direct relative call to an out-of-line arithmetic
+function inside the caller's instruction stream. Arguments occupy xmm0
+through xmm7 in order, the result returns in xmm0, and xmm8 through xmm13
+provide temporary storage as needed. V8's reserved scratch register can
+load constants. The helper uses only a return address on the stack. It
+cannot allocate, throw, call JS, reach a safepoint or deoptimize. All guards
+and deoptimization metadata belong to the caller. A value returned to JS can
+still need boxing. Extending this convention to allocating functions requires
+a frame layout, stack maps and deoptimization support.
+
+Repeated calls to the same numeric declaration or a peeled copy of the
+same scalar call share a local label. Separate compiled callers can each
+contain a copy of the helper. Relocating the caller preserves the relative
+offset. The assembly test follows that offset and checks for double arithmetic
+and a register return with zero inlinees.
+
+Run `bash benchmarks/milestone1/compare_native.sh` with these options.
 
 | Option | AOT configuration |
 | --- | --- |
 | `--escape-control` | Ordinary object argument with inlining disabled |
-| `--escape` | Scalar arguments with inlining disabled |
+| `--escape-tagged` | Tagged scalar arguments with inlining disabled |
+| `--escape` | Unboxed scalar arguments with inlining disabled |
 | `--escape-inline` | Scalar arguments with normal inlining |
+| `--module-unboxed` | Direct numeric arguments with inlining disabled |
 
-Node, Bun and d8 use their normal optimization policies in every run.
-Only the first two AOT rows isolate the effect of scalar calls.
+The first four options use `benchmarks/escape/fixture.ts`. The last uses
+`benchmarks/module/fixture.ts`. Node, Bun and d8 use their normal optimization
+policies in every run.
 
 ### Inlining linked module functions
 

@@ -413,7 +413,7 @@ test("non-inlined scalar calls preserve field order, original entry and deopt st
       return score(alias);
     }
   `, "--module", "run", ["--explain", "--no-inline"]);
-  assert.match(diagnostics, /scalar-call=score fields=2/);
+  assert.match(diagnostics, /unboxed-call=score f64=2 result=f64/);
   assert.equal(ir.generatedScalarCalls.length, 1);
   const result = run("[3]", '["4"]', "[5]");
   assert.equal(result.status, 0, result.stderr);
@@ -441,37 +441,125 @@ test("replacing a scalar call target materializes the object for Ignition", t =>
       return score(p);
     }
   `, "--module", "run", ["--explain", "--no-inline"]);
-  assert.match(diagnostics, /scalar-call=score fields=2/);
+  assert.match(diagnostics, /unboxed-call=score f64=2 result=f64/);
   const result = run("[1]", "[3]", "[4]");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "3\nx,y32\nx,y42\n");
   assert.match(result.stderr, /native=0 feedback=0 unchanged=1/);
 });
 
-test("the non-inlined loop calls the scalar entry without allocating the pair", t => {
-  const fixture = fs.readFileSync(path.join(root, "benchmarks/escape/fixture.ts"), "utf8");
-  const { ir, image, run } = compileFixture(t, fixture, "--module", "run", ["--no-inline"]);
-  const dir = path.dirname(image);
-  const input = path.join(dir, "module.mjs");
-  const sites = path.join(dir, "sites");
-  fs.writeFileSync(sites, encodeSites(fs.readFileSync(input, "utf8"),
-    ir.generatedSites, ir.generatedScalarCalls));
-  // Check the final x64 caller. A redirect in the graph alone does not
-  // prove that TurboFan removed the allocation and its field stores.
-  const dump = execFileSync(host, ["--print-opt-code", "--no-turbo-inlining",
-    "--no-enable-lazy-source-positions", "--minimum-invocations-before-optimization=0",
-    "--no-concurrent-recompilation", "-e", `
-      const app = Turbolight.cacheModule(read(arguments[0]), arguments[1]);
-      Turbolight.emitAot(app.run, arguments[2]);
-    `, "--", input, path.join(dir, "init"), path.join(dir, "check")],
-    { encoding: "utf8", env: { ...frozenEnv, TURBOLIGHT_SITES_FILE: sites } });
-  const caller = dump.split("name = run\n")[1]?.split("--- End code ---")[0];
-  assert.ok(caller);
-  assert.match(caller, /JSFunction __tl_scalar_/);
-  assert.match(caller, /Inlined functions \(count = 0\)/);
-  assert.doesNotMatch(caller, /AllocateInYoungGeneration|CreateObjectLiteral|Map\[20\]/);
-  const result = run("[1000000,0.01]", '[5,"4"]');
+for (const abi of ["tagged", "unboxed"]) {
+  test(`non-inlined ${abi} calls eliminate the pair in machine code`, t => {
+    const fixture = fs.readFileSync(path.join(root, "benchmarks/escape/fixture.ts"), "utf8");
+    const options = ["--no-inline"];
+    if (abi === "tagged") options.push("--no-unboxed-calls");
+    const { ir, image, run } = compileFixture(t, fixture, "--module", "run", options);
+    const dir = path.dirname(image);
+    const input = path.join(dir, "module.mjs");
+    const sites = path.join(dir, "sites");
+    fs.writeFileSync(sites, encodeSites(fs.readFileSync(input, "utf8"),
+      ir.generatedSites, ir.generatedScalarCalls));
+    // Check the final x64 caller. A redirect in the graph alone does not
+    // prove that TurboFan removed the allocation and its field stores.
+    const dump = execFileSync(host, ["--print-opt-code", "--no-turbo-inlining",
+      "--no-enable-lazy-source-positions", "--minimum-invocations-before-optimization=0",
+      "--no-concurrent-recompilation", "-e", `
+        const app = Turbolight.cacheModule(read(arguments[0]), arguments[1]);
+        Turbolight.emitAot(app.run, arguments[2]);
+      `, "--", input, path.join(dir, "init"), path.join(dir, "check")],
+      { encoding: "utf8", env: { ...frozenEnv, TURBOLIGHT_SITES_FILE: sites } });
+    const caller = dump.split("name = run\n")[1]?.split("--- End code ---")[0];
+    assert.ok(caller);
+    if (abi === "tagged") {
+      assert.match(caller, /JSFunction __tl_scalar_/);
+      assert.doesNotMatch(caller, /AllocateInYoungGeneration/);
+    } else {
+      assert.deepEqual(ir.nativeEntries, ["run", "score"]);
+      assert.doesNotMatch(caller, /JSFunction __tl_scalar_/);
+      // Follow the relative call. The private callee reads xmm0 and xmm1,
+      // performs double arithmetic and returns a double without a JS frame.
+      const destinations = [...caller.matchAll(/call (0x[0-9a-f]+) +<\+0x[0-9a-f]+>/g)]
+        .map(match => match[1]);
+      assert.equal(new Set(destinations).size, 1, "peeled and loop calls must share a leaf");
+      const [dest] = destinations;
+      const leaf = caller.split("\n" + dest + " ")[1]?.split("retl")[0];
+      assert.ok(leaf);
+      assert.match(leaf, /xmm8,xmm0[\s\S]*mulsd[\s\S]*xmm9,xmm1[\s\S]*addsd[\s\S]*xmm0,xmm8/);
+      assert.doesNotMatch(leaf, /call |push |Allocate/);
+    }
+    assert.match(caller, /Inlined functions \(count = 0\)/);
+    assert.doesNotMatch(caller, /CreateObjectLiteral|Map\[20\]/);
+    const result = run("[1000000,0.01]", '[5,"4"]');
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "999.9566452385321\n44.997754044839584\n");
+    assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
+  });
+}
+
+test("numeric leaves keep live values across multiple calls and deopt once", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    let calls = 0;
+    function tick(x: number) { ++calls; return x; }
+    export function sum(x: number, y: number) { return x + y; }
+    export function diff(x: number, y: number) { return x - y; }
+    export function run(x: number, y: number) {
+      const first = diff(x, 1);
+      const second = sum(tick(y), 2);
+      return String(first) + "," + String(second) + "," + calls;
+    }
+  `, "--module", "run", ["--explain", "--unboxed-calls"]);
+  assert.match(diagnostics, /unboxed-call=diff f64=2/);
+  assert.match(diagnostics, /unboxed-call=sum f64=2/);
+  const result = run("[3.5,4.25]", '[5,"4"]', "[6,7]");
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, "999.9566452385321\n44.997754044839584\n");
+  assert.equal(result.stdout, "2.5,6.25,1\n4,42,2\n5,9,3\n");
+  assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
+});
+
+test("numeric leaf arguments preserve signed zero, NaN and infinities", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    export function div(x: number, y: number) { return x / y; }
+    export function run(x: number, y: number) { return String(div(x, y)); }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /unboxed-call=div f64=2/);
+  const result = run("[1,-0]", "[0,0]", "[1,0]", "[1,4]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "-Infinity\nNaN\nInfinity\n0.25\n");
+  assert.equal(result.stderr.match(/call_ns=\d+ native=1 feedback=0 unchanged=1/g)?.length, 4);
+});
+
+test("eight register arguments and nested arithmetic survive a loop", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    export function mix(a:number,b:number,c:number,d:number,e:number,f:number,g:number,h:number) {
+      return (a + b - c) - (d * (e - (f / (g + h))));
+    }
+    export function run(n: number) {
+      let x = 0;
+      for (let i = 0; i < n; ++i) x = mix(x, 9, 2, 3, 1, 5, 2, 3);
+      return x;
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /unboxed-call=mix f64=8/);
+  const result = run("[100000]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "700000\n");
+  assert.match(result.stderr, /call_ns=\d+ native=1 feedback=0 unchanged=1/);
+});
+
+test("a numeric target is captured before arguments change its export", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    export function add(x: number, y: number) { return x + y; }
+    export function subtract(x: number, y: number) { return x - y; }
+    function replace(x: number) {
+      // @ts-expect-error Test a legal reassignment of a JS export.
+      add = subtract;
+      return x;
+    }
+    export function run(x: number) { return add(replace(x), 2); }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /unboxed-call=add f64=2/);
+  const result = run("[3]", "[3]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "5\n1\n");
   assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
 });
