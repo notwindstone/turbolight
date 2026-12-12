@@ -91,6 +91,43 @@ no heap allocation in the loop.
 calls from one optimized frame. Sharing unboxed objects across independently
 compiled native frames requires the additional machinery below.
 
+### Virtual object milestones
+
+| Priority | Deliverable | Status |
+| --- | --- | --- |
+| 1 | Logical virtual object IR with stable allocation identities, ordered shapes, typed initial values, uses and effects | Implemented |
+| 2 | Fixed layouts of arbitrary field count and mixed representations | Next |
+| 3 | Calling convention for aggregate arguments and results in registers and stack slots | Planned |
+| 4 | Nested virtual objects and dead-field elimination | Deferred |
+| 5 | Composition through several independently compiled functions | Deferred |
+| 6 | Interprocedural mutation and alias analysis | Deferred |
+| 7 | Deferred materialization and coordinated deoptimization of affected frames | Deferred |
+| 8 | Local, caller and ancestor stack allocation of objects | Deferred |
+
+A stack argument slot in priority 3 carries a value. A stack object in
+priority 8 has an address, identity, lifetime and GC obligations. Keep these
+decisions separate.
+
+### Logical objects in the frontend
+
+`module.ir.json` contains a versioned `virtualObjects` table. Within a
+content-addressed module, each object ID indexes an allocation-site recipe.
+Each execution creates a fresh identity. Sites with the same ordered keys
+and prototype share a shape. Their field values and aliases remain separate.
+The ordered field list references typed value nodes for parameter reads,
+constants, arithmetic and opaque bytecode evaluations. The last category
+preserves the original execution of expressions with observable effects.
+A source span identifies a computation, never permission to replay it.
+
+The frontend links immutable aliases and records loads, stores, returns,
+direct call arguments and possible materialization sites. These annotations
+are indexed by source location. V8's effect chain and SSA graph determine
+which value reaches each use across control flow. A captured object or an
+unknown use cannot be optimized on the strength of the annotations alone.
+Getters, spreads, computed keys, duplicate names and prototype overrides
+have no fixed-layout recipe. The site binder consumes the same field order
+as the escape analysis and private call lowering.
+
 ### Escape, lifetime and placement
 
 Returning a fresh object proves that it can outlive its creator. Its caller

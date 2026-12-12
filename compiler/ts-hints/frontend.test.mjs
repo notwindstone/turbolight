@@ -171,3 +171,56 @@ test("return plans require a closed pair of own numeric data properties", t => {
   assert.deepEqual(eligible[0].numericLeaf.program, [1, 0]);
   assert.deepEqual(eligible[0].numericLeaf.result.fields, ["y", "x"]);
 });
+
+test("virtual sites preserve field order, identity, aliases and original effect spans", t => {
+  const { ir } = compileUnit(source(t, `
+    type RecordValue = {x: number, tag: string, active: boolean, ref: object};
+    export function make(x: number, tag: string, active: boolean, ref: object) {
+      return {x: x + 1, tag, active, ref};
+    }
+    export function read(p: RecordValue) { return p.x; }
+    export function run(x: number, tag: string, active: boolean, ref: object) {
+      const a = {x, tag, active, ref};
+      const alias = a;
+      alias.x = x + 2;
+      const b = {x, tag, active, ref};
+      const c = {tag, x, active, ref};
+      return read(a) + b.x + c.x + read(make(x, tag, active, ref));
+    }
+  `));
+  const { shapes, objects, values } = ir.virtualObjects;
+  const [returned, a, b, c] = objects;
+  assert.equal(objects.length, 4);
+  assert.equal(shapes.length, 2);
+  assert.equal(a.shape, returned.shape);
+  assert.equal(a.shape, b.shape);
+  assert.notEqual(a.id, b.id);
+  assert.notEqual(a.shape, c.shape);
+  assert.deepEqual(shapes[a.shape].keys, ["x", "tag", "active", "ref"]);
+  assert.deepEqual(a.fields.map(v => values[v].type), ["number", "string", "boolean", "reference"]);
+  assert.deepEqual(a.fields.map(v => values[v].index), [0, 1, 2, 3]);
+  assert.equal(values[returned.fields[0]].op, "binary");
+  assert.equal(a.aliases.length, 2);
+  assert.deepEqual(a.uses.map(u => u.op), ["store", "argument"]);
+  assert.equal(a.uses[1].target, ir.functions[1].id);
+  assert.equal(b.uses[0].field, 0);
+  assert.equal(c.uses[0].field, 1);
+  assert.equal(returned.uses[0].op, "return");
+  assert.equal(ir.functions[2].calls.length, 3);
+});
+
+test("unknown values keep bytecode evaluation and dynamic shapes have no recipe", t => {
+  const { ir } = compileUnit(source(t, `
+    export function f(key: string, next: () => number) {
+      const one = {x: next()};
+      const two = {[key]: 1};
+      const three = {...one};
+      const four = {get x() { return 1; }};
+      return one;
+    }
+  `));
+  const { objects, values } = ir.virtualObjects;
+  assert.equal(objects.length, 1);
+  assert.equal(values[objects[0].fields[0]].op, "evaluate");
+  assert.deepEqual(ir.allocations.map(a => a.object), [0, undefined, undefined, undefined]);
+});

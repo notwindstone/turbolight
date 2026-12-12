@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import ts from "typescript";
-import { analyzeEscapes, numericField } from "./escape.mjs";
+import { createVirtualObjects } from "./virtual-objects.mjs";
+import { analyzeEscapes } from "./escape.mjs";
 import { builtinSummary } from "./builtins.mjs";
 
 const operations = new Map([
@@ -60,6 +61,7 @@ export function compileUnit(input) {
   }
 
   const id = fn => moduleId + "@" + fn.getStart(source);
+  const objects = createVirtualObjects(source, checker, ir, id, numeric);
   const moduleSymbol = checker.getSymbolAtLocation(source);
   ir.exports = [];
   if (moduleSymbol) {
@@ -122,9 +124,12 @@ export function compileUnit(input) {
       }
       if (ts.isObjectLiteralExpression(node)) {
         ts.forEachChild(node, walk);
-        if (node.properties.length && node.properties.every(p => numericField(p, numeric))) {
-          sites.push({ kind: "allocation", anchor: node.getStart(source), span: span(node), fields: node.properties.map(p =>
-            ({ name: p.name.text, span: span(p), prediction: "Double" })) });
+        const object = objects.declare(node, fn === source ? undefined : fn);
+        const layout = object && objects.fields(object);
+        if (layout?.length && layout.every(f => f.value.type === "number")) {
+          sites.push({ kind: "allocation", object: object.id, anchor: node.getStart(source),
+            span: object.span, fields: layout.map(({ name }, i) =>
+              ({ name, span: span(node.properties[i]), prediction: "Double" })) });
         }
         return;
       }
@@ -164,7 +169,7 @@ export function compileUnit(input) {
   }
   analyze(source);
   findFunctions(source);
-  analyzeEscapes(source, checker, ir, id, numeric);
+  analyzeEscapes(source, checker, ir, id, numeric, objects);
   // Preserve generated positions when publishing under the driver's fixed name.
   javascript = javascript.replace(/\/\/# sourceMappingURL=.*$/, "//# sourceMappingURL=module.mjs.map");
   sourceMap.file = "module.mjs";

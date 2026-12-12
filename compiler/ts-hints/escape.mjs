@@ -1,17 +1,11 @@
 import ts from "typescript";
 
-// Only own, statically named data properties have an ordered numeric layout.
-export function numericField(p, numeric) {
-  if (!ts.isPropertyAssignment(p) && !ts.isShorthandPropertyAssignment(p)) return;
-  if (!ts.isIdentifier(p.name) || p.name.text === "__proto__") return;
-  const value = ts.isPropertyAssignment(p) ? p.initializer : p.name;
-  if (numeric(value)) return value;
-}
+import { numericPair } from "./virtual-objects.mjs";
 
 // Summaries describe uses of an object identity, not of values read from it.
 // Calls are conditional on the lexical target. Only a guarded edge can justify
 // changing generated code. Unsupported uses keep the original object.
-export function analyzeEscapes(source, checker, ir, id, numeric) {
+export function analyzeEscapes(source, checker, ir, id, numeric, objects) {
   const functions = new Map(ir.functions.map(f => [f.id, f]));
   const declarations = new Map();
   const references = new Map();
@@ -44,7 +38,7 @@ export function analyzeEscapes(source, checker, ir, id, numeric) {
   const all = [];
   function describe(root, fn) {
     const info = {
-      reads: new Set(), writes: new Set(), effects: new Set(), edges: [], uses: [],
+      reads: new Set(), writes: new Set(), effects: new Set(), edges: [], uses: [], aliases: [],
     };
     all.push(info);
     if (dynamicScope) info.effects.add("dynamic-scope");
@@ -54,6 +48,7 @@ export function analyzeEscapes(source, checker, ir, id, numeric) {
       if (!key) return info.effects.add("unknown");
       if (seen.has(key)) return;
       seen.add(key);
+      info.aliases.push(name);
       for (const use of references.get(key) ?? []) visit(use);
     }
     function visit(use) {
@@ -85,7 +80,7 @@ export function analyzeEscapes(source, checker, ir, id, numeric) {
           (target && decl.parameters[0]?.name.getText(source) === "this" ? 1 : 0);
         if (target && index < decl.parameters.length &&
             !p.arguments.some(ts.isSpreadElement) && !decl.parameters[index].dotDotDotToken) {
-          info.edges.push({ target, index, call: p });
+          info.edges.push({ target, index, call: p, argument: use });
         } else info.effects.add("unknown-call");
       } else if (ts.isReturnStatement(p)) info.effects.add("return");
       else if (ts.isThrowStatement(p)) info.effects.add("throw");
@@ -205,18 +200,8 @@ export function analyzeEscapes(source, checker, ir, id, numeric) {
     const expression = decl.body.statements[0].expression;
     const value = expression && ts.skipParentheses(expression);
     if (value && ts.isObjectLiteralExpression(value)) {
-      if (value.properties.length !== 2) continue;
-      const initializers = value.properties.map(p => numericField(p, numeric));
-      if (initializers.some(v => !v)) continue;
-      const fields = value.properties.map(p => p.name.text);
-      if (fields[0] === fields[1]) continue;
-      // Leave the first value on the expression stack until both results
-      // are ready. The second expression can still read every input.
-      const [a, b] = initializers.map(v => arithmetic(v, indexOf));
-      if (!a.program || !b.program || b.peak + 1 > 6 ||
-          a.program.length + b.program.length > 128) continue;
-      fn.numericLeaf = { arity: params.length, program: [...a.program, ...b.program],
-        result: { fields, span: span(value) } };
+      const pair = numericPair(ir, objects.lookup(value));
+      if (pair) fn.numericLeaf = { arity: params.length, ...pair };
     } else {
       const { program } = arithmetic(value, indexOf);
       if (program) fn.numericLeaf = { arity: params.length, program };
@@ -224,7 +209,9 @@ export function analyzeEscapes(source, checker, ir, id, numeric) {
   }
 
   ir.allocations = allocations.map(({ node, fn, info }) => {
-    const result = { span: span(node), ...report(info) };
+    const object = objects.lookup(node);
+    objects.recordUses(node, info);
+    const result = { span: span(node), object: object?.id, ...report(info) };
     const skip = reason => ({ ...result, reason });
     if (info.effects.size) return skip([...info.effects].join(","));
     if (info.writes.size) return skip("mutation");
@@ -237,12 +224,10 @@ export function analyzeEscapes(source, checker, ir, id, numeric) {
     const decl = symbol(call.expression).valueDeclaration;
     if (decl.parameters.length !== 1 || !singleReturn(decl))
       return skip("unsupported-helper");
-    const fields = [];
-    for (const p of node.properties) {
-      if (!numericField(p, numeric) || fields.includes(p.name.text))
-        return skip("unsupported-fields");
-      fields.push(p.name.text);
-    }
+    if (!object) return skip("unsupported-fields");
+    const layout = objects.fields(object);
+    if (!layout.every(f => f.value.type === "number")) return skip("unsupported-fields");
+    const fields = layout.map(f => f.name);
     if (!fields.length || fields.length > 8 || [...info.reads].some(k => !fields.includes(k)))
       return skip("unsupported-fields");
 
