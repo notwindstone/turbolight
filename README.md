@@ -41,6 +41,10 @@ The runner calls `run(1, 0.25)` and prints `45.49955`.
 2. Extend these optimizations across several function calls.
 3. Track changes to an object when several variables refer to it.
 
+The [Turboshaft plan](ARCHITECTURE.md#turboshaft-optimization-plan) also covers
+specialized functions and faster loops. For example, one processor instruction
+can add several independent pairs of numbers in typed arrays.
+
 The [long-term plan](ARCHITECTURE.md#heap-free-deployment-goal) includes smaller standalone executables for programs that need no managed heap.
 
 ## Performance

@@ -108,6 +108,9 @@ A stack argument slot in priority 3 carries a value. A stack object in
 priority 8 has an address, identity, lifetime and GC obligations. Keep these
 decisions separate.
 
+Priority 4 remains next. The [Turboshaft optimization plan](#turboshaft-optimization-plan)
+uses its field analysis to specialize calls across function boundaries.
+
 ### Logical objects in the frontend
 
 `module.ir.json` contains a versioned `virtualObjects` table. Within a
@@ -264,6 +267,107 @@ protocol. Evaluate pinning or non-moving spaces separately using Map-heavy
 and allocation-heavy workloads, pause time, throughput, locality, fragmentation
 and peak memory. Scalar replacement needs neither stable addresses nor a
 different collector.
+
+## Turboshaft optimization plan
+
+**Proposed work.** Implement LLVM-inspired optimizations in the V8 build
+host. Keep Turboshaft as the optimizing backend and V8 as the code generator.
+This plan adds no LLVM dependency. The deployed runtime needs no new compiler
+or profiling pass.
+
+The host can see several linked functions. Use that view to compute
+summaries and select specializations before compiling individual functions.
+TurboFan binds these decisions to actual JS operations, guards and frame
+states. Turboshaft uses the resulting graph to optimize loops, memory
+accesses and machine operations before instruction selection. Keep the
+TypeScript frontend responsible for predictions and source locations.
+
+### Function specialization across calls
+
+Start with the [nine-field example](benchmarks/wide/fixture.ts). The caller
+reads only `scaled` and `increment`. With inlining disabled, today's private
+call still returns all nine values. The first target is a private version
+that returns two doubles in registers. Keep the public `step` entry intact.
+Check the generated call and result locations in the assembly test.
+
+1. Extend function summaries with field reads and writes, alias relationships,
+   argument capture, exceptions, allocation and calls to unknown code. Propagate
+   effects to a fixed point across recursive groups. Treat unknown effects
+   conservatively. This follows the approach of LLVM's Attributor.
+2. Use interprocedural sparse conditional constant propagation (IPSCCP) to
+   find constant arguments and reachable branches. Include unknown callers
+   of public exports. A constant at one call site applies only to that call
+   unless all possible callers supply it.
+3. Use function specialization when different callers need different code.
+   Select private versions by constant arguments, guarded layouts, known
+   call targets and required result fields. Reuse identical versions. Limit
+   code growth per function and per image. Keep the ordinary entry available
+   when a guard fails or the compiler reaches the limit.
+4. Apply argument promotion and scalar replacement to nested fields. Remove
+   a field only if neither JS code nor a deoptimization frame needs it.
+   Preserve the evaluation order of initializers that can throw or cause
+   side effects, even when the caller discards their values.
+
+For example, specializing a helper for a constant `debug = false` can remove
+a logging branch. Recompute the helper's escape summary after that change.
+An object that escaped only through the log call can then stay virtual.
+
+### Loop analysis and native fallback
+
+Start with a loop that computes `out[i] = a[i] + b[i]` on fixed-length
+`Float64Array` views of ordinary, non-resizable buffers. Exclude calls that
+can run JS or invalidate the views. Keep the original loop for unsupported
+cases. Extend the analysis in this order.
+
+| Technique | Purpose in Turboshaft |
+| --- | --- |
+| ScalarEvolution | Describe induction variables, strides, ranges and trip counts. Prove bounds and overflow conditions before narrowing a JS number to an integer. |
+| Loop Access Analysis | Derive byte ranges from backing stores, view offsets and strides. Check for dependencies between iterations. |
+| Loop Versioning | Test uncertain conditions before the loop. Select a specialized native loop or the original scalar loop. |
+| Loop-invariant code motion (LICM) | Move stable computations outside the loop when the move preserves effects and exceptions, including for zero iterations. |
+| Loop Unswitching | Test an invariant condition once and select a loop body when the saved work justifies the extra code. |
+| Loop Vectorizer | Process independent iterations with SIMD instructions. Use scalar code for the remaining elements. |
+
+Two distinct views can share a buffer. If `out` starts one element after
+`a`, a store can change the next iteration's input. A check of object
+identity alone misses this dependency. Route unsafe overlap to the scalar
+loop. A failed vectorization guard should keep execution in native code
+when the scalar loop supports the input. If a later JS guard fails, resume
+in Ignition at the correct iteration without repeating completed stores.
+
+### SIMD and machine code
+
+Superword-level parallelism (SLP) combines independent scalar operations
+within a block. It can proceed alongside loop analysis once scalar
+replacement exposes the fields. For example, four independent additions
+of vector coordinates can use one SIMD instruction. Include the cost of
+packing, unpacking and register spills. Consider SIMD arguments and results
+only after measurements show a benefit across calls.
+
+Preserve JavaScript rounding, signed zero, NaN behavior and exception order.
+Keep the original order of floating-point reductions. Do not fuse a multiply
+and an addition if that changes the result. The nine-field example depends
+on the preceding iteration's total. It tests call specialization and cannot
+demonstrate independent loop iterations.
+
+V8 already performs value numbering, load elimination and machine
+simplification. Extend these passes for specific missed opportunities in
+global value numbering (GVN) and instruction combining (InstCombine).
+Consider MemorySSA-style tracking for redundant loads and dead stores if
+the current effect analysis cannot prove which writes reach a read.
+
+### Validation and cost
+
+Compare each change with the same AOT build with that optimization disabled.
+Measure both inlined and separate calls. Compare identical inputs with
+Ignition, warmed V8, Node.js and Bun. Report execution time, native code size
+and build time separately. Inspect generated code for removed field transfers,
+guards outside loops and actual SIMD instructions.
+
+Test zero and short loops, vector tails, overlapping views, detached buffers,
+NaN, infinities and signed zero. Compare final buffer contents and exceptions
+as well as return values. Force guard failures after observable writes and
+check that each write occurs once.
 
 ## Intrinsics profiles
 
