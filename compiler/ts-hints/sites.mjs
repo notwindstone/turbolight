@@ -17,18 +17,21 @@ export function generatedSites({ ir, javascript, sourceMap }) {
   }
   const functions = new Map(ir.functions.map(f => [f.span[1], f]));
   const result = [];
+  function makeScope(end, list) {
+    const sites = new Map();
+    for (const site of list) {
+      const key = site.kind + ":" + site.anchor;
+      sites.set(key, sites.has(key) ? null : site);
+    }
+    return { end, sites };
+  }
   function visit(node, scope) {
     if (ts.isFunctionLike(node)) {
       scope = undefined;
       if (ts.isFunctionDeclaration(node) && node.body) {
         const fn = functions.get(original(node.end));
         if (fn && node.name?.text === fn.name) {
-          const sites = new Map();
-          for (const site of fn.sites) {
-            const key = site.kind + ":" + site.anchor;
-            sites.set(key, sites.has(key) ? null : site);
-          }
-          scope = { end: node.end, sites };
+          scope = makeScope(node.end, fn.sites);
         }
       }
     }
@@ -61,7 +64,7 @@ export function generatedSites({ ir, javascript, sourceMap }) {
     }
     ts.forEachChild(node, child => visit(child, scope));
   }
-  visit(js);
+  visit(js, makeScope(javascript.length, ir.moduleSites ?? []));
   return result;
 }
 

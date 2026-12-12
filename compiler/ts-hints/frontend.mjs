@@ -57,10 +57,30 @@ export function compileUnit(input) {
     ir.shapes.push({ name: stmt.name.text, span: span(stmt), fields });
   }
 
+  const id = fn => moduleId + "@" + fn.getStart(source);
+  const moduleSymbol = checker.getSymbolAtLocation(source);
+  ir.exports = [];
+  if (moduleSymbol) {
+    for (const symbol of checker.getExportsOfModule(moduleSymbol)) {
+      const target = symbol.flags & ts.SymbolFlags.Alias
+        ? checker.getAliasedSymbol(symbol) : symbol;
+      const decl = target.valueDeclaration;
+      if (decl?.parent === source && ts.isFunctionDeclaration(decl) && decl.body && decl.name &&
+          !symbol.declarations?.some(d => ts.isExportSpecifier(d) &&
+            (d.isTypeOnly || d.parent.parent.isTypeOnly))) {
+        ir.exports.push({ name: symbol.name, id: id(decl) });
+      }
+    }
+  }
+
   function analyze(fn) {
     const sites = [];
-    ir.functions.push({
-      id: moduleId + "@" + fn.getStart(source),
+    const calls = [];
+    if (fn === source) {
+      ir.moduleSites = sites;
+      ir.moduleCalls = calls;
+    } else ir.functions.push({
+      id: id(fn), calls,
       name: fn.name.text, span: span(fn), sites,
     });
 
@@ -82,6 +102,11 @@ export function compileUnit(input) {
     // including those of unpredicted operations, are the frontend identities.
     function walk(node) {
       if (!node || ts.isFunctionLike(node) || ts.isTypeNode(node)) return;
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+        const decl = checker.getSymbolAtLocation(node.expression)?.valueDeclaration;
+        if (decl && ts.isFunctionDeclaration(decl) && decl.body && decl.getSourceFile() === source)
+          calls.push({ target: id(decl), span: span(node) });
+      }
       if (ts.isForStatement(node)) {
         walk(node.initializer);
         walk(node.condition);
@@ -126,13 +151,14 @@ export function compileUnit(input) {
       }
       ts.forEachChild(node, walk);
     }
-    walk(fn.body);
+    walk(fn === source ? source : fn.body);
   }
 
   function findFunctions(node) {
     if (ts.isFunctionDeclaration(node) && node.name && node.body) analyze(node);
     ts.forEachChild(node, findFunctions);
   }
+  analyze(source);
   findFunctions(source);
   // Preserve generated positions when publishing under the driver's fixed name.
   javascript = javascript.replace(/\/\/# sourceMappingURL=.*$/, "//# sourceMappingURL=module.mjs.map");
@@ -140,4 +166,23 @@ export function compileUnit(input) {
   sourceMap.sources = [path.basename(file)];
   sourceMap.sourcesContent = [source.text];
   return { ir, javascript, sourceMap };
+}
+
+// Follow direct lexical call edges only. Runtime dispatch still observes
+// binding changes. Each declaration gets one native body, even in a cycle.
+export function reachableExports(ir, requested) {
+  const functions = new Map(ir.functions.map(f => [f.id, f]));
+  const bindings = new Map(ir.exports.map(e => [e.name, e.id]));
+  const exported = new Map(ir.exports.map(e => [e.id, e.name]));
+  const selected = new Set(requested.map(name => bindings.get(name)));
+  const result = [...requested];
+  const pending = [...ir.moduleCalls.map(c => c.target), ...selected];
+  const visited = new Set();
+  for (const id of pending) {
+    if (visited.has(id)) continue;
+    visited.add(id);
+    if (!selected.has(id) && exported.has(id)) result.push(exported.get(id));
+    for (const call of functions.get(id)?.calls ?? []) pending.push(call.target);
+  }
+  return result;
 }

@@ -1,11 +1,17 @@
 import { createHash } from "node:crypto";
 
-// TLIMG001 targets the pinned little-endian x64 V8 build. The digest catches
+// Images target the pinned little-endian x64 V8 build. The digest catches
 // accidental changes. Images contain executable code and must be trusted.
-export function encodeImage({ javascript, factory, member, json, bytecode, native }) {
-  const chunks = [Buffer.from("TLIMG001")];
+export function encodeImage({ javascript, factory, member, json, bytecode, native,
+                              direct = false, initializer, siblings = [] }) {
+  const table = direct || siblings.length;
+  if (siblings.length > 4095 || direct !== !!initializer ||
+      new Set([member, ...siblings.map(s => s.name)]).size !== siblings.length + 1) {
+    throw new Error("Invalid Turbolight function table");
+  }
+  const chunks = [Buffer.from(table ? "TLIMG002" : "TLIMG001")];
   let total = 8 + 32;
-  for (const section of [javascript, factory, member, json, bytecode, native]) {
+  function write(section) {
     const bytes = Buffer.isBuffer(section) ? section : Buffer.from(section);
     total += 4 + bytes.length;
     if (!bytes.length || total > 256 * 1024 * 1024) {
@@ -14,6 +20,21 @@ export function encodeImage({ javascript, factory, member, json, bytecode, nativ
     const length = Buffer.alloc(4);
     length.writeUInt32LE(bytes.length);
     chunks.push(length, bytes);
+  }
+  [javascript, factory, member, json, bytecode, native].forEach(write);
+  if (table) {
+    chunks.push(Buffer.from([Number(direct)]));
+    if (direct) write(initializer);
+    else chunks.push(Buffer.alloc(4));
+    const count = Buffer.alloc(4);
+    count.writeUInt32LE(siblings.length);
+    chunks.push(count);
+    total += direct ? 5 : 9;
+    for (const { name, code } of siblings) {
+      write(name);
+      write(code);
+    }
+    if (total > 256 * 1024 * 1024) throw new Error("Oversized image");
   }
   const hash = createHash("sha256");
   for (const chunk of chunks) hash.update(chunk);

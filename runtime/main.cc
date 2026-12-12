@@ -36,10 +36,15 @@ bool Run(Local<Context> context, int argc, char** argv, bool trace) {
                       PrimitiveArray::New(isolate, 0));
   Local<Object> instance;
   Local<Function> entry;
-  if (!InstantiateTurbolightImage(context, path, name, origin, &instance, &entry))
+  int init_native = -1;
+  if (!InstantiateTurbolightImage(context, path, name, origin, &instance, &entry,
+                                   &init_native))
     return false;
   auto fn = i::Cast<i::JSFunction>(Utils::OpenHandle(*entry));
   if (trace) {
+    if (init_native >= 0) {
+      std::fprintf(stderr, "initializer_native=%d\n", init_native);
+    }
     std::fprintf(stderr, "load_us=%lld native=%d\n",
                  static_cast<long long>(std::chrono::duration_cast<
                      std::chrono::microseconds>(Clock::now() - start).count()),
@@ -69,6 +74,20 @@ bool Run(Local<Context> context, int argc, char** argv, bool trace) {
     auto before = Clock::now();
     if (!entry->Call(context, instance, static_cast<int>(values.size()),
                      values.data()).ToLocal(&result)) return false;
+    if (result->IsPromise()) {
+      auto promise = result.As<Promise>();
+      promise->MarkAsHandled();
+      isolate->PerformMicrotaskCheckpoint();
+      if (promise->State() == Promise::kPending) {
+        isolate->ThrowError("Entry promise pending after draining microtasks");
+        return false;
+      }
+      result = promise->Result();
+      if (promise->State() == Promise::kRejected) {
+        isolate->ThrowException(result);
+        return false;
+      }
+    }
     if (trace) {
       auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
           Clock::now() - before).count();

@@ -37,7 +37,7 @@ def compile_object(template, name, source=None):
     i = args.index("-c") + 1
     args[i] = source or args[i]
     args = [a.replace(template, output) for a in args]
-    args.append("-DTURBOLIGHT_HOST" if name == "host" else "-DTURBOLIGHT_RUNTIME")
+    args.append("-DTURBOLIGHT_HOST" if name.startswith("host") else "-DTURBOLIGHT_RUNTIME")
     edge(output, [args[i]], args, "compile")
     return output
 
@@ -110,6 +110,11 @@ def deployment(obj):
 # The cache and native code must see the deployment read-only heap layout.
 # Build a full host against those same builtins. Do not ship this binary.
 host = compile_object("obj/d8/d8.o", "host")
+host_overrides = {
+    obj: compile_object(obj, "host-" + Path(obj).stem)
+    for obj in ["obj/v8_compiler/turbolight-aot.o", "obj/v8_compiler/pipeline.o",
+                "obj/v8_compiler/compilation-dependencies.o"]
+}
 
 
 def host_object(obj):
@@ -117,7 +122,7 @@ def host_object(obj):
         return host
     if obj == embedded:
         return overrides[embedded]
-    return obj
+    return host_overrides.get(obj, obj)
 
 
 link("d8", "runtime/tlcompile", host_object)

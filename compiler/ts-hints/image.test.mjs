@@ -116,3 +116,126 @@ test("incomplete or asynchronous module graphs are rejected at build time", () =
     assert.match(result.stdout + result.stderr, error);
   }
 });
+
+function compileFixture(t, source, mode, names) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-functions-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const input = path.join(dir, "test.ts");
+  const output = path.join(dir, "build");
+  fs.writeFileSync(input, source);
+  execFileSync(process.execPath, [path.join(here, "compile.mjs"), input,
+    mode, names, "[]", output]);
+  const image = path.join(output, "app.tli");
+  const ir = JSON.parse(fs.readFileSync(path.join(output, "module.ir.json")));
+  const run = (...args) => spawnSync(path.join(root, "scripts/run_image.sh"),
+    ["--trace", image, ...args], { encoding: "utf8" });
+  return { image, ir, run };
+}
+
+test("a relocated dispatch handle follows the helper through deoptimization", t => {
+  const { image } = compileFixture(t, `
+    export function make() {
+      function twice(n: number) { return n * 2; }
+      function run(n: number) { return twice(n) + 1; }
+      return { run, twice };
+    }`, "make", "run,twice");
+  const output = execFileSync(host, [...flags, "-e", `
+    const f = Turbolight.loadImage(arguments[0]);
+    for (const n of [4, "5", 8])
+      print(f.run(n), Turbolight.isOptimized(f.run), Turbolight.isOptimized(f.twice));
+  `, "--", image], { encoding: "utf8" });
+  assert.equal(output, "9 true true\n11 true false\n17 true false\n");
+});
+
+test("native module initializer and reachable exports share live state", t => {
+  const { run, ir, image } = compileFixture(t, `
+    let seed = 0;
+    for (let i = 0; i < 10; i++) seed += i;
+    export function twice(n: number) { return n * 2; }
+    export function run(n: number) { return twice(n) + seed; }
+    export function unused() { return 7; }`, "--module", "run");
+  assert.deepEqual(ir.nativeEntries, ["run", "twice"]);
+  assert.ok(ir.moduleSites.length);
+  const result = run("[4]", '["5"]', "[8]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "53\n55\n61\n");
+  assert.match(result.stderr, /initializer_native=1/);
+  const tiers = execFileSync(host, [...flags, "-e", `
+    const f = Turbolight.loadImage(arguments[0]);
+    print(Turbolight.isOptimized(f.twice), Turbolight.isOptimized(f.unused));
+  `, "--", image], { encoding: "utf8" });
+  assert.equal(tiers, "true false\n");
+});
+
+test("module statements only execute at load", t => {
+  const { run } = compileFixture(t, "throw 42; export function run() { return 0; }",
+    "--module", "run");
+  const result = run();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /\b42\b/);
+});
+
+test("native async resumes twice and falls back after await without feedback", t => {
+  const { run } = compileFixture(t, `
+    export async function run(n: number) {
+      const first = await n;
+      const second = await first;
+      return second * 2;
+    }`, "--module", "run");
+  const result = run("[4]", '["5"]', "[8]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "8\n10\n16\n");
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
+    .map(m => m[1]), ["1", "0", "0"]);
+});
+
+test("initializer deopt resumes after the prior effect and keeps the entry native", t => {
+  const { run } = compileFixture(t, `
+    let counter = 0;
+    export function getNumber(): number {
+      counter++;
+      return "4" as unknown as number;
+    }
+    let seed = getNumber() * 2;
+    export function run() { return seed + counter; }`, "--module", "run");
+  const result = run("[]", "[]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "9\n9\n");
+  assert.match(result.stderr, /initializer_native=0/);
+  assert.match(result.stderr, /call_ns=\d+ native=1 feedback=0 unchanged=1/);
+});
+
+test("private helpers can remain interpreted in direct mode", t => {
+  const { run, ir } = compileFixture(t, `
+    function twice(n: number) { return n * 2; }
+    export function run(n: number) { return twice(n); }`, "--module", "run");
+  assert.deepEqual(ir.nativeEntries, ["run"]);
+  const result = run("[3]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "6\n");
+  assert.match(result.stderr, /initializer_native=1/);
+});
+
+test("rejected and pending entries report errors instead of printing Promises", t => {
+  for (const [body, message] of [
+    ["await 1; throw 73;", /\b73\b/],
+    ["return await new Promise(() => {});", /pending after draining microtasks/],
+  ]) {
+    const { run } = compileFixture(t, `export async function run() { ${body} }`,
+      "--module", "run");
+    const result = run();
+    assert.notEqual(result.status, 0);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, message);
+  }
+});
+
+test("the image writer rejects duplicate entries and mismatched initializers", () => {
+  const code = Buffer.from([1]);
+  const image = { javascript: "export function run() {}", factory: "make",
+    member: "run", json: "[]", bytecode: code, native: code };
+  assert.throws(() => encodeImage({ ...image, direct: true }), /function table/);
+  assert.throws(() => encodeImage({ ...image, initializer: code }), /function table/);
+  assert.throws(() => encodeImage({ ...image, siblings: [{ name: "run", code }] }),
+    /function table/);
+});

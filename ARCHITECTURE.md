@@ -132,8 +132,9 @@ compiled module. Preserve scope, module initialization and exception semantics.
 
 1. **Current prototype.** [The frontend](compiler/ts-hints/frontend.mjs)
    generates JS and a versioned source-level prediction table from one
-   checked TS program. [The driver](compiler/ts-hints/compile.mjs) instantiates
-   a trusted factory in the compiler host and emits one cold closure.
+   checked TS program. [The driver](compiler/ts-hints/compile.mjs) can link
+   a standalone module without evaluating its statements or instantiate a
+   trusted factory to discover its closures. It emits each target cold.
 2. **Bytecode binding in the prototype.** [The site mapper](compiler/ts-hints/sites.mjs)
    matches exact TypeScript source-map segments to the emitted JS syntax tree.
    The end of a binary expression's left operand identifies its operator even
@@ -155,11 +156,11 @@ compiled module. Preserve scope, module initialization and exception semantics.
    from the slots. Set `TURBOLIGHT_TRACE_HINTS=1` during compilation to inspect
    bindings and missed JS positions. The [text adapter](compiler/ts-hints/extract_hints.mjs)
    remains available for the older in-process comparison tests.
-3. **Standalone image.** The current x64 image supports a synchronous ES
-   module with one native entry. It replays initialization from bytecode.
-   Tests cover relocation, independent instances, GC, changed shapes and
-   deopt after visible writes. Multiple native functions sharing a module,
-   static dependencies and inlined frame translations remain future work.
+3. **Standalone image.** One synchronous module can share state across
+   native functions. Each has independent deoptimization metadata. Direct
+   module mode also compiles the initializer. Async entries can suspend,
+   resume and deoptimize. Static imports, top-level await and serialization
+   of inlined frames remain future work.
 4. **Separate deployment.** The x64 build produces a compiler host and a
    separate runtime. Tests check the link map, dynamic JS, entry tier and
    feedback state across deoptimization.
@@ -174,11 +175,11 @@ and load time separately from first-call and warmed throughput. Check emitted
 loads, stores and allocations alongside timings. Record versions and use
 multiple independent runs before drawing performance conclusions.
 
-## Application image v1
+## Application images
 
 The deployable file is `app.tli`. The [writer](compiler/ts-hints/image.mjs)
 and [reader](v8/src/compiler/turbolight-aot.cc) use the eight ASCII bytes
-`TLIMG001` followed by six sections in order. Each section starts with a
+`TLIMG001` or `TLIMG002` followed by six common sections in order. Each section starts with a
 little-endian unsigned 32-bit byte length.
 
 | Section | Contents |
@@ -190,23 +191,39 @@ little-endian unsigned 32-bit byte length.
 | Bytecode | V8 eager module code cache including nested functions and constants |
 | Native | Existing TLAOT001 code, dependencies, relocations and deoptimization data |
 
+Single-entry factory images retain v1. Version 2 adds a mode byte (0 for
+factory, 1 for direct module), a length-prefixed initializer (empty in
+factory mode), a little-endian uint32 helper count and up to 4095 pairs
+of length-prefixed UTF-8 names and native bodies. Direct images use
+`--module` and `[]` in the factory and arguments sections.
+
 The final 32 bytes are SHA-256 over all preceding bytes. The size limit is
 256 MiB. This detects accidental damage. **Only load trusted images.** The
 digest does not authenticate code. Source text and factory arguments are
 readable in the image.
 
-A separate build process creates the cache with the deployment flags because
-V8 checks them during deserialization. It never evaluates the module. The
-native emitter still executes the module and factory to discover the closure.
-The [shared loader](v8/src/compiler/turbolight-module.h) validates the envelope and native header,
-calls V8's deserializer directly, then evaluates the fresh module and invokes
-the factory with its saved arguments. Module, factory and target must already
-have bytecode. Incompatible caches fail without a source compilation retry.
-The loader checks the target's bytecode and source identity, resolves layouts
-and installs the native entry in memory. An invalid target can fail after
-initialization has run. Build and runtime initialization should be repeatable.
-The image stores an initialization recipe, so a new load creates new state.
-The image path provides the runtime module origin for `import.meta.url`.
+A separate build process creates the cache with deployment flags. The
+[loader](v8/src/compiler/turbolight-module.h) deserializes it directly.
+Incompatible caches fail without a source compilation retry. Each load
+creates a fresh instance with the image path as its runtime module origin.
+
+* In direct mode the compiler links the module. V8 creates hoisted functions
+  and suspends the initializer before the first application statement.
+  The compiler emits that continuation and the selected functions. At load
+  time the runner installs all of them before evaluating the module once.
+  TypeScript symbol identities connect direct calls to named declarations.
+  The driver follows these edges from the entry and initializer and adds
+  reachable exported functions. Private helpers can run in Ignition.
+  Indirect calls and aliasing can leave additional functions interpreted.
+* Factory mode executes the module and factory both during emission and
+  at load. Only use trusted repeatable initialization. The first property
+  selects the entry. Additional properties name other closures to install.
+* Relocations refer to closure slots, module cells, bytecode constants and
+  destination-isolate maps. A captured function's dispatch handle is rebound
+  using its slot and source extent. A failed helper guard can retire the
+  helper while its caller stays native. Inlining is disabled pending support
+  for nested frame translations. Build-time protector assumptions are
+  declined so async code can use V8's Promise builtins in the new isolate.
 
 Use the same patched engine and runtime flags that produced the cache.
 Enabling other flags such as `--expose-gc` can change V8's cache identity.
@@ -247,8 +264,9 @@ Deploy only `v8/out/x64.release/runtime/dist/` and the application image.
 Keep `tlrun`, `snapshot_blob.bin` and `icudtl.dat` together. The executable
 does not accept arbitrary V8 flags. The distribution currently targets
 Linux x64 with the same system library and CPU requirements as the build.
-It supports synchronous calls. It does not provide a module resolver or an
-asynchronous host event loop.
+The runner drains V8 microtasks for Promise results before printing the
+fulfilled value or reporting rejection. A still-pending Promise is an error.
+There is no host event loop, timer service or module resolver.
 
 ## Running the current compiler
 
@@ -273,12 +291,20 @@ entry bytecode to stderr. Results go to stdout.
 scripts/run_image.sh --trace build-m1/app.tli '[1000,0.01]' '["5",0.01]' '[10,0.25]'
 ```
 
-The driver accepts a standalone TS module, exported factory name, own
-function-valued property, JSON array of factory arguments and output directory.
-Use trusted code only. Both module initialization and the factory execute
-during compilation. The driver never invokes the selected closure for warmup.
-The loader repeats initialization at load time. Native code generation is
-currently tested for the milestone pattern and is limited by the serializer.
+For native module initialization, specify a hoisted function export. This
+example also compiles `step` through the direct call in `run`.
+
+```sh
+"$node_bin" compiler/ts-hints/compile.mjs benchmarks/module/fixture.ts --module run '[]' build-module
+scripts/run_image.sh --trace build-module/app.tli '[1000000,0.01]'
+bash benchmarks/milestone1/compare_native.sh --module
+```
+
+The trace reports `initializer_native` after evaluation and entry tier after
+each call, including after Promise settlement. Pass comma-separated names
+such as `run,twice` to select additional exports or own factory properties.
+The compiler rejects unsupported native references. Automatic selection
+currently covers direct calls between named declarations in one module.
 
 * `module.mjs` is the ES module emitted by TypeScript. `load.mjs` makes its
   exports available to d8 as `app`. Keep harness objects out of the module.

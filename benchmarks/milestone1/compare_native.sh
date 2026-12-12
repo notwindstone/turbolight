@@ -10,12 +10,17 @@ runner="$root/v8/out/x64.release/runtime/dist/tlrun"
 scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
 unset TURBOLIGHT_HINTS_FILE TURBOLIGHT_TRACE_HINTS
+case "${1:-}" in
+  "") compile=("$here/fixture.ts" makeMilestoneFixture run '[1.25]') ;;
+  --module) compile=("$here/../module/fixture.ts" --module run '[]') ;;
+  *) echo "Usage: $0 [--module]" >&2; exit 1 ;;
+esac
 start_ns=$(date +%s%N)
-"$node" "$root/compiler/ts-hints/compile.mjs" "$here/fixture.ts" makeMilestoneFixture run '[1.25]' "$scratch/build"
+"$node" "$root/compiler/ts-hints/compile.mjs" "${compile[@]}" "$scratch/build"
 echo "AOT build $(( ($(date +%s%N) - start_ns) / 1000000 )) ms"
 cd "$scratch/build"
 cat > measure.js <<'JS'
-const f = globalThis.app.makeMilestoneFixture(1.25);
+const f = globalThis.app.makeMilestoneFixture?.(1.25) ?? globalThis.app;
 const start = performance.now();
 const first = f.run(1_000_000, 0.01);
 const cold = performance.now() - start;
@@ -52,6 +57,8 @@ load = re.search(r"load_us=(\d+) native=1", run.stderr)
 times = [int(n) / 1e6 for n in re.findall(
     r"call_ns=(\d+) native=1 feedback=0 unchanged=1", run.stderr)]
 values = run.stdout.splitlines()
+if sys.argv[2] == "--module" and "initializer_native=1" not in run.stderr:
+    sys.exit("Initializer lost native tier: " + run.stderr)
 if not load or len(times) != 9 or len(values) != 9:
     sys.exit("Unexpected runtime state: " + run.stderr)
 print(f"{int(load[1])/1000:.3f} {times[0]:.3f} {statistics.median(times[1:8]):.3f}",
@@ -72,7 +79,7 @@ measure() {
   [[ "$values" == "$reference" ]] || { echo "Result mismatch" >&2; exit 1; }
 }
 for round in 1 2 3; do
-  measure AOT python3 measure_runner.py "$runner"
+  measure AOT python3 measure_runner.py "$runner" "${1:-}"
   measure d8 "$d8" --module measure.mjs
   measure Node "$node" measure.mjs
   measure Bun "$bun" measure.mjs

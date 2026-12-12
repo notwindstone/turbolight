@@ -451,18 +451,21 @@ index 2e589c6d..94038d93 100644
        javascript()->GreaterThanOrEqual(type_hint));
  }
 diff --git a/src/compiler/compilation-dependencies.cc b/src/compiler/compilation-dependencies.cc
-index 514f6b79..acdbc26e 100644
+index 514f6b79..586876ee 100644
 --- a/src/compiler/compilation-dependencies.cc
 +++ b/src/compiler/compilation-dependencies.cc
-@@ -3,6 +3,7 @@
+@@ -3,6 +3,10 @@
  // found in the LICENSE file.
  
  #include "src/compiler/compilation-dependencies.h"
++#ifdef TURBOLIGHT_HOST
++#include "src/compiler/turbolight-aot.h"
++#endif
 +#include "src/compiler/turbolight-aot.h"
  
  #include <optional>
  
-@@ -151,6 +152,10 @@ class PendingDependencies final {
+@@ -151,6 +155,10 @@ class PendingDependencies final {
      AllowGarbageCollection yes_gc;
      for (auto* entry = deps_.Start(); entry != nullptr;
           entry = deps_.Next(entry)) {
@@ -473,7 +476,7 @@ index 514f6b79..acdbc26e 100644
        DependentCode::InstallDependency(isolate, code, entry->key, entry->value);
      }
      deps_.Invalidate();
-@@ -176,6 +181,10 @@ class PendingDependencies final {
+@@ -176,6 +184,10 @@ class PendingDependencies final {
      // hashing.
      AllowGarbageCollection yes_gc;
      for (const auto* entry : entries) {
@@ -484,6 +487,18 @@ index 514f6b79..acdbc26e 100644
        DependentCode::InstallDependency(isolate, code, entry->key, entry->value);
      }
      deps_.Invalidate();
+@@ -1313,6 +1325,11 @@ bool CompilationDependencies::DependOnEmptyContextExtension(
+ }
+ 
+ bool CompilationDependencies::DependOnProtector(PropertyCellRef cell) {
++#ifdef TURBOLIGHT_HOST
++  // The destination isolate owns its own protectors. Keep builtin paths
++  // until images can validate and register these dependencies at load.
++  if (TurbolightAot::IsEmitting()) return false;
++#endif
+   cell.CacheAsProtector(broker_);
+   if (cell.value(broker_).AsSmi() != Protectors::kProtectorValid) return false;
+   RecordDependency(zone_->New<ProtectorDependency>(cell));
 diff --git a/src/compiler/js-create-lowering.cc b/src/compiler/js-create-lowering.cc
 index f59eb176..8dae1b85 100644
 --- a/src/compiler/js-create-lowering.cc
@@ -755,12 +770,40 @@ index 8e22134c..377ba9e6 100644
      case ProcessedFeedback::kProxy:
        return NoChange();
      case ProcessedFeedback::kNamedAccess:
+diff --git a/src/compiler/pipeline.cc b/src/compiler/pipeline.cc
+index 9c2d3510..ce32d667 100644
+--- a/src/compiler/pipeline.cc
++++ b/src/compiler/pipeline.cc
+@@ -3,6 +3,9 @@
+ // found in the LICENSE file.
+ 
+ #include "src/compiler/pipeline.h"
++#ifdef TURBOLIGHT_HOST
++#include "src/compiler/turbolight-aot.h"
++#endif
+ 
+ #include <algorithm>
+ #include <array>
+@@ -769,7 +772,12 @@ PipelineCompilationJob::Status PipelineCompilationJob::PrepareJobImpl(
+   }
+   // TODO(victorgomes): We can remove this compilation option. This should
+   // always be true.
+-  compilation_info()->set_bailout_on_uninitialized();
++#ifdef TURBOLIGHT_HOST
++  // Cold AOT calls have no training data. Preserve normal call semantics
++  // instead of installing an unconditional deopt at the first call.
++  if (!TurbolightAot::IsEmitting())
++#endif
++    compilation_info()->set_bailout_on_uninitialized();
+   if (v8_flags.turbo_loop_peeling) {
+     compilation_info()->set_loop_peeling();
+   }
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..0c632e0a
+index 00000000..04357a15
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,1564 @@
+@@ -0,0 +1,1768 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -777,6 +820,7 @@ index 00000000..0c632e0a
 +#include <sstream>
 +#include <string>
 +#include <unordered_map>
++#include <unordered_set>
 +#include <utility>
 +#include <vector>
 +
@@ -788,6 +832,8 @@ index 00000000..0c632e0a
 +#include "src/compiler/turbolight-hints.h"
 +#include "src/interpreter/bytecode-array-iterator.h"
 +#include "src/objects/literal-objects-inl.h"
++#include "src/objects/feedback-vector-inl.h"
++#include "src/objects/source-text-module-inl.h"
 +#include "src/codegen/external-reference-table.h"
 +#include "src/codegen/reloc-info-inl.h"
 +#include "src/common/globals.h"
@@ -1099,6 +1145,16 @@ index 00000000..0c632e0a
 +  kReadOnlyRoot = 6,
 +  kString = 7,
 +  kTargetSharedFunctionInfo = 8,
++  kSelf,
++  kClosureContext,
++  kSibling,
++  kAsyncFunctionMap,
++  kPromiseMap,
++  kModuleDeclarations,
++  kInitialMap,
++  kModuleCell,
++  kNestedFunction,
++  kClosureCell,
 +};
 +
 +enum class ProtectedRefKind : uint8_t {
@@ -1324,12 +1380,73 @@ index 00000000..0c632e0a
 +    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kNativeContext));
 +    return true;
 +  }
++  if (obj == *function) {
++    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kSelf));
++    return true;
++  }
++  if (obj == function->context()) {
++    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kClosureContext));
++    return true;
++  }
++  if (obj == isolate->native_context()->async_function_object_map()) {
++    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kAsyncFunctionMap));
++    return true;
++  }
++  if (obj == isolate->native_context()->promise_function()->initial_map()) {
++    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kPromiseMap));
++    return true;
++  }
++  if (function->has_initial_map() && obj == function->initial_map()) {
++    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kInitialMap));
++    return true;
++  }
++  if (IsFeedbackCell(obj) && function->has_feedback_vector()) {
++    auto cells = function->feedback_vector()->closure_feedback_cell_array();
++    for (uint32_t i = 0; i < cells->length().value(); ++i) {
++      if (cells->get(i) != obj) continue;
++      w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kClosureCell));
++      w->WriteU32(i);
++      return true;
++    }
++  }
++  if (IsCell(obj) && function->context()->IsModuleContext()) {
++    auto cells = function->context()->module()->regular_exports();
++    for (uint32_t i = 0; i < cells->length().value(); ++i) {
++      if (cells->get(i) != obj) continue;
++      w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kModuleCell));
++      w->WriteU32(i);
++      return true;
++    }
++  }
++  if (IsSharedFunctionInfo(obj) ||
++      (IsFixedArray(obj) && IsModule(function->shared()->kind()))) {
++    auto pool = function->shared()->GetBytecodeArray(isolate)->constant_pool();
++    for (uint32_t i = 0; i < pool->length().value(); ++i) {
++      if (pool->get(i) != obj) continue;
++      w->WriteU8(static_cast<uint8_t>(IsFixedArray(obj)
++          ? ObjectRefKind::kModuleDeclarations : ObjectRefKind::kNestedFunction));
++      w->WriteU32(i);
++      return true;
++    }
++  }
 +  // Check function's closure context slots (captures `outer` and `outer`'s map).
 +  Tagged<Context> ctx = function->context();
 +  int ctx_len = ctx->length();
 +  for (int i = Context::MIN_CONTEXT_SLOTS; i < ctx_len; ++i) {
 +    Tagged<Object> slot_val = ctx->GetNoCell(i);
 +    if (slot_val == obj) {
++      if (IsJSFunction(obj)) {
++        auto sibling = Cast<JSFunction>(obj)->shared();
++        if (sibling->script() != function->shared()->script()) {
++          *error_out = "Captured function belongs to another script";
++          return false;
++        }
++        w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kSibling));
++        w->WriteU32(i);
++        w->WriteI32(sibling->StartPosition());
++        w->WriteI32(sibling->EndPosition());
++        return true;
++      }
 +      w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kContextSlot));
 +      w->WriteU32(static_cast<uint32_t>(i));
 +      if (IsJSObject(slot_val)) {
@@ -1382,7 +1499,9 @@ index 00000000..0c632e0a
 +    w->WriteString(Cast<String>(obj)->ToCString().get());
 +    return true;
 +  }
-+  *error_out = "Unsupported HeapObject in AOT artifact";
++  std::ostringstream message;
++  message << "Unsupported HeapObject in AOT artifact: " << Brief(obj);
++  *error_out = message.str();
 +  return false;
 +}
 +
@@ -1400,6 +1519,75 @@ index 00000000..0c632e0a
 +  }
 +  ObjectRefKind kind = static_cast<ObjectRefKind>(kind_raw);
 +  switch (kind) {
++    case ObjectRefKind::kSelf:
++      return function;
++    case ObjectRefKind::kClosureContext:
++      return handle(function->context(), isolate);
++    case ObjectRefKind::kAsyncFunctionMap:
++      return handle(isolate->native_context()->async_function_object_map(), isolate);
++    case ObjectRefKind::kPromiseMap:
++      return handle(isolate->native_context()->promise_function()->initial_map(), isolate);
++    case ObjectRefKind::kInitialMap:
++      if (!function->has_initial_map()) {
++        *error_out = "Missing generator initial map";
++        return {};
++      }
++      return handle(function->initial_map(), isolate);
++    case ObjectRefKind::kClosureCell: {
++      uint32_t index;
++      if (!r->ReadU32(&index) || !function->has_closure_feedback_cell_array() ||
++          index >= function->closure_feedback_cell_array()->length().value()) {
++        *error_out = "Missing closure creation slot";
++        return {};
++      }
++      return handle(function->closure_feedback_cell_array()->get(index), isolate);
++    }
++    case ObjectRefKind::kModuleCell: {
++      uint32_t index;
++      if (!function->context()->IsModuleContext() || !r->ReadU32(&index)) {
++        *error_out = "Missing module context";
++        return {};
++      }
++      auto cells = function->context()->module()->regular_exports();
++      if (index >= cells->length().value() || !IsCell(cells->get(index))) {
++        *error_out = "Invalid module binding";
++        return {};
++      }
++      return handle(cells->get(index), isolate);
++    }
++    case ObjectRefKind::kNestedFunction:
++    case ObjectRefKind::kModuleDeclarations: {
++      uint32_t index;
++      auto pool = function->shared()->GetBytecodeArray(isolate)->constant_pool();
++      if (!r->ReadU32(&index) ||
++          index >= pool->length().value() ||
++          !(kind == ObjectRefKind::kNestedFunction
++                ? IsSharedFunctionInfo(pool->get(index))
++                : IsModule(function->shared()->kind()) && IsFixedArray(pool->get(index)))) {
++        *error_out = "Missing bytecode constant";
++        return {};
++      }
++      return handle(pool->get(index), isolate);
++    }
++    case ObjectRefKind::kSibling: {
++      uint32_t slot;
++      int32_t start, end;
++      auto ctx = function->context();
++      if (!r->ReadU32(&slot) || !r->ReadI32(&start) || !r->ReadI32(&end) ||
++          slot < Context::MIN_CONTEXT_SLOTS || slot >= static_cast<uint32_t>(ctx->length()) ||
++          !IsJSFunction(ctx->GetNoCell(slot))) {
++        *error_out = "Invalid captured function slot";
++        return {};
++      }
++      auto sibling = Cast<JSFunction>(ctx->GetNoCell(slot));
++      auto shared = sibling->shared();
++      if (shared->script() != function->shared()->script() ||
++          shared->StartPosition() != start || shared->EndPosition() != end) {
++        *error_out = "Captured function identity mismatch";
++        return {};
++      }
++      return handle(sibling, isolate);
++    }
 +    case ObjectRefKind::kTargetSharedFunctionInfo:
 +      return handle(function->shared(), isolate);
 +    case ObjectRefKind::kNativeContext:
@@ -1674,6 +1862,20 @@ index 00000000..0c632e0a
 +      if (!SerializeObjectRef(isolate, function, target, &rw, error_out)) {
 +        return false;
 +      }
++    } else if (RelocInfo::IsJSDispatchHandle(mode)) {
++      auto dispatch = rinfo->js_dispatch_handle();
++      auto ctx = function->context();
++      Tagged<JSFunction> callee = *function;
++      for (int i = Context::MIN_CONTEXT_SLOTS;
++           callee->dispatch_handle() != dispatch && i < ctx->length(); ++i) {
++        auto slot = ctx->GetNoCell(i);
++        if (IsJSFunction(slot)) callee = Cast<JSFunction>(slot);
++      }
++      if (dispatch == kNullJSDispatchHandle || callee->dispatch_handle() != dispatch) {
++        *error_out = "Unknown AOT dispatch target";
++        return false;
++      }
++      if (!SerializeObjectRef(isolate, function, callee, &rw, error_out)) return false;
 +    } else if (RelocInfo::IsNearBuiltinEntry(mode) ||
 +               RelocInfo::IsOffHeapTarget(mode)) {
 +      Address target_addr = rinfo->target_address();
@@ -1859,13 +2061,46 @@ index 00000000..0c632e0a
 +  }
 +  BinaryReader reader(bytes.data(), payload);
 +  char magic[8];
-+  if (!reader.ReadBytes(magic, 8) || std::memcmp(magic, "TLIMG001", 8) ||
++  if (!reader.ReadBytes(magic, 8)) return false;
++  const bool table = std::memcmp(magic, "TLIMG002", 8) == 0;
++  if ((!table && std::memcmp(magic, "TLIMG001", 8)) ||
 +      !reader.ReadString(&source) || !reader.ReadString(&factory) ||
 +      !reader.ReadString(&member) || !reader.ReadString(&arguments) ||
 +      !reader.ReadBlob(&bytecode) || !reader.ReadBlob(&native) ||
-+      !reader.eof() || source.empty() || factory.empty() || member.empty() ||
++      source.empty() || factory.empty() || member.empty() ||
 +      arguments.empty() || bytecode.empty()) {
 +    *error_out = "Invalid Turbolight image format";
++    return false;
++  }
++  if (table) {
++    uint8_t mode;
++    uint32_t count;
++    if (!reader.ReadU8(&mode) || mode > 1 || !reader.ReadBlob(&initializer) ||
++        !reader.ReadU32(&count) || count > 4095 ||
++        (mode == 0) != initializer.empty()) {
++      *error_out = "Invalid Turbolight function table";
++      return false;
++    }
++    direct = mode == 1;
++    if (!initializer.empty()) {
++      BinaryReader init(initializer.data(), initializer.size());
++      if (!CheckNativeHeader(init, error_out)) return false;
++    }
++    std::unordered_set<std::string> seen{member};
++    for (uint32_t i = 0; i < count; ++i) {
++      Entry entry;
++      if (!reader.ReadString(&entry.name) || entry.name.empty() ||
++          !seen.insert(entry.name).second || !reader.ReadBlob(&entry.code)) {
++        *error_out = "Invalid Turbolight sibling entry";
++        return false;
++      }
++      BinaryReader code(entry.code.data(), entry.code.size());
++      if (!CheckNativeHeader(code, error_out)) return false;
++      siblings.push_back(std::move(entry));
++    }
++  }
++  if (!reader.eof()) {
++    *error_out = "Trailing Turbolight image data";
 +    return false;
 +  }
 +  BinaryReader header(native.data(), native.size());
@@ -2020,11 +2255,16 @@ index 00000000..0c632e0a
 +      return false;
 +    }
 +    entry.mode = static_cast<RelocInfo::Mode>(mode_raw);
-+    if (RelocInfo::IsEmbeddedObjectMode(entry.mode)) {
++    if (RelocInfo::IsEmbeddedObjectMode(entry.mode) ||
++        RelocInfo::IsJSDispatchHandle(entry.mode)) {
 +      Handle<Object> resolved;
 +      if (!DeserializeObjectRef(isolate, function, &r, false, error_out)
 +               .ToHandle(&resolved) ||
 +          !IsHeapObject(*resolved)) {
++        return false;
++      }
++      if (RelocInfo::IsJSDispatchHandle(entry.mode) && !IsJSFunction(*resolved)) {
++        *error_out = "Invalid AOT dispatch target";
 +        return false;
 +      }
 +      entry.obj = Cast<HeapObject>(resolved);
@@ -2263,6 +2503,10 @@ index 00000000..0c632e0a
 +          it.rinfo()->set_target_object(isolate, raw_istream, *entry.obj,
 +                                        SKIP_WRITE_BARRIER_SCOPE,
 +                                        SKIP_ICACHE_FLUSH);
++        } else if (RelocInfo::IsJSDispatchHandle(entry.mode)) {
++          it.rinfo()->set_js_dispatch_handle(
++              raw_istream, Cast<JSFunction>(*entry.obj)->dispatch_handle(),
++              SKIP_WRITE_BARRIER_SCOPE, SKIP_ICACHE_FLUSH);
 +        } else if (RelocInfo::IsNearBuiltinEntry(entry.mode) ||
 +                   RelocInfo::IsOffHeapTarget(entry.mode)) {
 +          Address p = Builtins::EntryOf(entry.builtin, isolate);
@@ -2287,7 +2531,10 @@ index 00000000..0c632e0a
 +    // Run GC write barriers after dropping JIT write permissions.
 +    for (RelocIterator it(*code, RelocInfo::AllRealModesMask()); !it.done();
 +         it.next()) {
-+      if (RelocInfo::IsEmbeddedObjectMode(it.rinfo()->rmode())) {
++      if (RelocInfo::IsJSDispatchHandle(it.rinfo()->rmode())) {
++        WriteBarrier::ForJSDispatchHandle(raw_istream, it.rinfo()->js_dispatch_handle(),
++                                          UPDATE_WRITE_BARRIER);
++      } else if (RelocInfo::IsEmbeddedObjectMode(it.rinfo()->rmode())) {
 +        Tagged<HeapObject> p = it.rinfo()->target_object();
 +        WriteBarrier::ForRelocInfo(isolate, raw_istream, it.rinfo(), p,
 +                                   UPDATE_WRITE_BARRIER);
@@ -2327,10 +2574,10 @@ index 00000000..0c632e0a
 +}  // namespace v8
 diff --git a/src/compiler/turbolight-aot.h b/src/compiler/turbolight-aot.h
 new file mode 100644
-index 00000000..9f3c5f3b
+index 00000000..19fa74ef
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.h
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,94 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2353,7 +2600,7 @@ index 00000000..9f3c5f3b
 +
 +namespace compiler {
 +
-+// Build-specific, trusted image of one synchronous ES module and one entry.
++// Build-specific, trusted image of one ES module and its native entries.
 +struct TurbolightImage {
 +  std::string source;
 +  std::string factory;
@@ -2361,6 +2608,13 @@ index 00000000..9f3c5f3b
 +  std::string arguments;
 +  std::vector<uint8_t> bytecode;
 +  std::vector<uint8_t> native;
++  std::vector<uint8_t> initializer;
++  struct Entry {
++    std::string name;
++    std::vector<uint8_t> code;
++  };
++  std::vector<Entry> siblings;
++  bool direct = false;
 +
 +  bool Read(const std::string& path, std::string* error_out);
 +};
@@ -2880,10 +3134,10 @@ index 00000000..4fc2a0ec
 +#endif  // V8_COMPILER_TURBOLIGHT_HINTS_H_
 diff --git a/src/compiler/turbolight-module.h b/src/compiler/turbolight-module.h
 new file mode 100644
-index 00000000..78a61de8
+index 00000000..310ee0a5
 --- /dev/null
 +++ b/src/compiler/turbolight-module.h
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,168 @@
 +// Shared by the build-side d8 test harness and the standalone runner.
 +#ifndef V8_COMPILER_TURBOLIGHT_MODULE_H_
 +#define V8_COMPILER_TURBOLIGHT_MODULE_H_
@@ -2891,16 +3145,25 @@ index 00000000..78a61de8
 +#include "src/api/api-inl.h"
 +#include "src/compiler/turbolight-aot.h"
 +#include "src/objects/js-function-inl.h"
++#include "src/objects/js-generator-inl.h"
 +#include "src/objects/source-text-module-inl.h"
 +#include "src/snapshot/code-serializer.h"
 +
 +namespace v8 {
 +
++inline i::Handle<i::JSFunction> TurbolightInitializer(i::Isolate* engine,
++                                                      Local<Module> module) {
++  using Linked = i::SourceTextModule::InState<i::Module::kLinked>;
++  return i::handle(i::Cast<Linked>(*Utils::OpenHandle(*module))
++                       ->generator()->function(), engine);
++}
++
 +inline bool InstantiateTurbolightImage(Local<Context> context,
 +                                       const std::string& specifier,
 +                                       Local<String> name, ScriptOrigin origin,
 +                                       Local<Object>* instance_out,
-+                                       Local<Function>* target_out) {
++                                       Local<Function>* target_out,
++                                       int* init_native = nullptr) {
 +  Isolate* isolate = Isolate::GetCurrent();
 +  auto* engine = reinterpret_cast<i::Isolate*>(isolate);
 +  i::compiler::TurbolightImage image;
@@ -2950,6 +3213,58 @@ index 00000000..78a61de8
 +    isolate->ThrowError("Top-level await is unsupported in Turbolight images");
 +    return false;
 +  }
++  Local<Object> exports = module->GetModuleNamespace().As<Object>();
++  auto install = [&](Local<Object> instance) {
++    std::vector<Local<Function>> installed;
++    auto attach = [&](Local<String> key, const std::vector<uint8_t>& code) {
++      Local<Value> descriptor, target;
++      if (!instance->GetOwnPropertyDescriptor(context, key)
++               .ToLocal(&descriptor)) return false;
++      if (!descriptor->IsObject() ||
++          !descriptor.As<Object>()->Get(context, String::NewFromUtf8Literal(isolate, "value"))
++               .ToLocal(&target) || !target->IsFunction()) {
++        isolate->ThrowError("Missing Turbolight entry");
++        return false;
++      }
++      for (auto previous : installed) {
++        if (previous == target) {
++          isolate->ThrowError("Duplicate Turbolight function");
++          return false;
++        }
++      }
++      auto receiver = Utils::OpenHandle(*target.As<Function>());
++      if (!i::IsJSFunction(*receiver)) {
++        isolate->ThrowError("Invalid Turbolight entry");
++        return false;
++      }
++      if (!i::compiler::TurbolightAot::Install(
++              engine, i::Cast<i::JSFunction>(receiver), code, true, &error)) {
++        isolate->ThrowError(
++            String::NewFromUtf8(isolate, error.c_str()).ToLocalChecked());
++        return false;
++      }
++      installed.push_back(target.As<Function>());
++      return true;
++    };
++    if (!attach(member, image.native)) return false;
++    for (const auto& sibling : image.siblings) {
++      Local<String> key;
++      if (!decode(sibling.name, &key) || !attach(key, sibling.code)) return false;
++    }
++    *instance_out = instance;
++    *target_out = installed.front();
++    return true;
++  };
++  i::Handle<i::JSFunction> initializer;
++  if (image.direct) {
++    initializer = TurbolightInitializer(engine, module);
++    if (!i::compiler::TurbolightAot::Install(
++            engine, initializer, image.initializer, true, &error)) {
++      isolate->ThrowError(String::NewFromUtf8(isolate, error.c_str()).ToLocalChecked());
++      return false;
++    }
++    if (!install(exports)) return false;
++  }
 +  Local<Value> evaluation;
 +  if (!module->Evaluate(context).ToLocal(&evaluation)) return false;
 +  auto promise = evaluation.As<Promise>();
@@ -2959,7 +3274,10 @@ index 00000000..78a61de8
 +    return false;
 +  }
 +
-+  Local<Object> exports = module->GetModuleNamespace().As<Object>();
++  if (image.direct) {
++    if (init_native) *init_native = initializer->HasAttachedOptimizedCode(engine);
++    return true;
++  }
 +  Local<Value> make;
 +  if (!exports->Get(context, factory).ToLocal(&make)) return false;
 +  if (!make->IsFunction()) {
@@ -2979,39 +3297,17 @@ index 00000000..78a61de8
 +  Local<Value> instance;
 +  if (!make.As<Function>()->Call(context, exports, static_cast<int>(argv.size()),
 +                                 argv.data()).ToLocal(&instance)) return false;
-+  Local<Value> descriptor, target;
 +  if (!instance->IsObject()) {
 +    isolate->ThrowError("Turbolight factory must return an object");
 +    return false;
 +  }
-+  if (!instance.As<Object>()->GetOwnPropertyDescriptor(context, member)
-+           .ToLocal(&descriptor)) return false;
-+  if (!descriptor->IsObject() ||
-+      !descriptor.As<Object>()->Get(context, String::NewFromUtf8Literal(isolate, "value"))
-+           .ToLocal(&target) || !target->IsFunction()) {
-+    isolate->ThrowError("Missing Turbolight entry");
-+    return false;
-+  }
-+  auto receiver = Utils::OpenHandle(*target.As<Function>());
-+  if (!i::IsJSFunction(*receiver)) {
-+    isolate->ThrowError("Invalid Turbolight entry");
-+    return false;
-+  }
-+  if (!i::compiler::TurbolightAot::Install(
-+          engine, i::Cast<i::JSFunction>(receiver), image.native, true, &error)) {
-+    isolate->ThrowError(
-+        String::NewFromUtf8(isolate, error.c_str()).ToLocalChecked());
-+    return false;
-+  }
-+  *instance_out = instance.As<Object>();
-+  *target_out = target.As<Function>();
-+  return true;
++  return install(instance.As<Object>());
 +}
 +
 +}  // namespace v8
 +#endif  // V8_COMPILER_TURBOLIGHT_MODULE_H_
 diff --git a/src/d8/d8.cc b/src/d8/d8.cc
-index 330a6381..7572a55e 100644
+index 330a6381..f8919766 100644
 --- a/src/d8/d8.cc
 +++ b/src/d8/d8.cc
 @@ -59,6 +59,11 @@
@@ -3042,7 +3338,7 @@ index 330a6381..7572a55e 100644
    }
  
    Local<Module> GetModule(
-@@ -5168,6 +5178,162 @@ Local<FunctionTemplate> Shell::CreateNodeTemplates(
+@@ -5168,6 +5178,180 @@ Local<FunctionTemplate> Shell::CreateNodeTemplates(
    return div_element;
  }
  
@@ -3050,7 +3346,7 @@ index 330a6381..7572a55e 100644
 +
 +void TurbolightCacheModule(const FunctionCallbackInfo<Value>& info) {
 +  Isolate* isolate = info.GetIsolate();
-+  if (info.Length() != 1 || !info[0]->IsString()) {
++  if ((info.Length() != 1 && info.Length() != 2) || !info[0]->IsString()) {
 +    isolate->ThrowError("Turbolight.cacheModule requires module text");
 +    return;
 +  }
@@ -3068,6 +3364,24 @@ index 330a6381..7572a55e 100644
 +  if (i::Cast<i::SourceTextModule>(*Utils::OpenHandle(*module))
 +          ->has_toplevel_await()) {
 +    isolate->ThrowError("Top-level await is unsupported in Turbolight images");
++    return;
++  }
++  if (info.Length() == 2) {
++    // Linking creates the hoisted exports and suspends the module before
++    // user statements. Never evaluate application code in this build path.
++    auto no_imports = [](Local<Context>, Local<String>, Local<FixedArray>,
++                         Local<Module>) -> MaybeLocal<Module> { return {}; };
++    if (!module->InstantiateModule(isolate->GetCurrentContext(), no_imports)
++             .FromMaybe(false)) return;
++    auto* engine = reinterpret_cast<i::Isolate*>(isolate);
++    String::Utf8Value path(isolate, info[1]);
++    std::string error;
++    if (!*path || !i::compiler::TurbolightAot::EmitAotArtifact(
++            engine, TurbolightInitializer(engine, module), *path, &error)) {
++      isolate->ThrowError(String::NewFromUtf8(isolate, error.c_str()).ToLocalChecked());
++      return;
++    }
++    info.GetReturnValue().Set(module->GetModuleNamespace());
 +    return;
 +  }
 +  std::unique_ptr<ScriptCompiler::CachedData> cache(
@@ -3205,7 +3519,7 @@ index 330a6381..7572a55e 100644
  // Note: the result is cached per isolate (see GetOrCreateGlobalTemplate), so
  // it must not depend on the context or on state that changes after startup.
  Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
-@@ -5238,6 +5404,27 @@ Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
+@@ -5238,6 +5422,27 @@ Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
    }
    global_template->Set(isolate, "d8", Shell::CreateD8Template(isolate));
  
@@ -3233,7 +3547,7 @@ index 330a6381..7572a55e 100644
    if (i::v8_flags.expose_async_hooks) {
      global_template->Set(isolate, "async_hooks",
                           Shell::CreateAsyncHookTemplate(isolate));
-@@ -7450,7 +7637,9 @@ void ReportFlagWarning(const char* format, ...) {
+@@ -7450,7 +7655,9 @@ void ReportFlagWarning(const char* format, ...) {
  }  // namespace
  
  bool Shell::SetOptions(int argc, char* argv[]) {
@@ -3243,7 +3557,7 @@ index 330a6381..7572a55e 100644
    options.d8_path = argv[0];
    bool disallow_unsafe_flags = false;
    bool disallow_developer_only_features = false;
-@@ -7755,7 +7944,9 @@ bool Shell::SetOptions(int argc, char* argv[]) {
+@@ -7755,7 +7962,9 @@ bool Shell::SetOptions(int argc, char* argv[]) {
        "  -C        set the current working directory before executing "
        "subsequent files\n";
    using HelpOptions = i::FlagList::HelpOptions;
