@@ -87,7 +87,7 @@ export function generatedSites({ ir, javascript, sourceMap }, ends = new Map(), 
 // Little-endian, length-prefixed build input. The exact module text prevents
 // accidentally applying positions to a different script in the same isolate.
 export function encodeSites(javascript, sites, calls = []) {
-  const version = calls.some(c => c.result) ? "TLS4" :
+  const version = calls.some(c => c.inputs) ? "TLS5" : calls.some(c => c.result) ? "TLS4" :
     calls.some(c => c.program) ? "TLS3" : calls.length ? "TLS2" : "TLS1";
   const chunks = [Buffer.from(version)];
   function u32(n) {
@@ -109,13 +109,17 @@ export function encodeSites(javascript, sites, calls = []) {
   }
   if (calls.length) {
     u32(calls.length);
-    for (const { end, pos, target, entry, arity, program } of calls) {
+    for (const { end, pos, target, entry, arity, program, inputs, outputs } of calls) {
       u32(end);
       u32(pos);
       u32(target);
       u32(entry);
       if (program) {
-        u32(arity);
+        u32(inputs ? 0 : arity);
+        if (inputs) {
+          string(inputs);
+          string(outputs);
+        }
         u32(program.length);
         for (const op of program) {
           if (typeof op === "string") {
@@ -149,6 +153,7 @@ export function prepareSites(unit, names, enabled, unboxed = false) {
       a.unboxed = true;
       continue;
     }
+    if (a.inputs) continue;
     const key = JSON.stringify([a.target, a.fields]);
     if (!entries.has(key)) {
       if (names.length >= 4096) {
@@ -171,28 +176,29 @@ export function prepareSites(unit, names, enabled, unboxed = false) {
   const calls = [];
   if (enabled && unboxed) {
     for (const fn of ir.functions) {
-      if (fn.numericLeaf && selected.has(fn.id) && ends.has(fn.id)) {
+      const leaf = fn.aggregateLeaf ?? fn.numericLeaf;
+      if (leaf && selected.has(fn.id) && ends.has(fn.id)) {
         const target = ends.get(fn.id);
-        const { result } = fn.numericLeaf;
+        const { result } = leaf;
         let pos = 0;
         if (result) {
           const literal = sites.find(s => s.end === target && s.span?.[0] === result.span[0] &&
-            s.operation === "literal:" + result.fields.join(","));
+            s.operation.split("|")[0] === "literal:" + result.fields.join(","));
           if (!literal) continue;
           pos = literal.pos;
         }
-        calls.push({ end: 0, pos, target, entry: 0, ...fn.numericLeaf });
+        calls.push({ end: 0, pos, target, entry: 0, ...leaf });
       }
     }
   }
   for (const a of ir.allocations) {
     if (!a.entry && !a.unboxed) continue;
     const literal = sites.find(s => s.end === ends.get(a.caller) && s.span?.[0] === a.span[0] &&
-      s.operation === "literal:" + a.fields.join(","));
+      s.operation.split("|")[0] === "literal:" + a.fields.join(","));
     const target = ends.get(a.target), entry = ends.get(a.entry);
     if (literal && target && a.unboxed) {
       calls.push({ end: literal.end, pos: literal.pos, target, entry: 0,
-        arity: a.fields.length, program: a.program });
+        arity: a.fields.length, program: a.program, inputs: a.inputs, outputs: a.outputs });
     } else if (literal && target && entry) calls.push({ end: literal.end, pos: literal.pos, target, entry });
     else a.reason = "unbound-site";
   }

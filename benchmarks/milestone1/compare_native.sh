@@ -12,6 +12,9 @@ trap 'rm -rf -- "$scratch"' EXIT
 unset TURBOLIGHT_HINTS_FILE TURBOLIGHT_TRACE_HINTS
 case "${1:-}" in
   "") compile=("$here/fixture.ts" makeMilestoneFixture run '[1.25]') ;;
+  --wide|--wide-control)
+    compile=(--explain --no-inline "$here/../wide/fixture.ts" --module run '[]')
+    if [[ "$1" == "--wide-control" ]]; then compile=(--no-unboxed-calls "${compile[@]}"); fi ;;
   --mixed) compile=("$here/../mixed/fixture.ts" --module run '[]') ;;
   --module) compile=("$here/../module/fixture.ts" --module run '[]') ;;
   --module-unboxed) compile=(--explain --no-inline "$here/../module/fixture.ts" --module run '[]') ;;
@@ -25,7 +28,7 @@ case "${1:-}" in
     if [[ "$1" == "--escape-tagged" ]]; then compile=(--no-unboxed-calls "${compile[@]}"); fi
     if [[ "$1" == "--escape-control" ]]; then compile=(--no-scalar-calls "${compile[@]}"); fi ;;
   --intrinsics) compile=("$here/../intrinsics/fixture.ts" --module run '[]') ;;
-  *) echo "Usage: $0 [--mixed|--module|--module-unboxed|--intrinsics|--escape|--escape-tagged|--escape-inline|--escape-control|--returns|--returns-control|--returns-inline] [--compat]" >&2; exit 1 ;;
+  *) echo "Usage: $0 [--wide|--wide-control|--mixed|--module|--module-unboxed|--intrinsics|--escape|--escape-tagged|--escape-inline|--escape-control|--returns|--returns-control|--returns-inline] [--compat]" >&2; exit 1 ;;
 esac
 if [[ $# -gt 2 || ( $# -eq 2 && "$2" != "--compat" ) ]]; then
   echo "Expected --compat after benchmark selection" >&2
@@ -36,6 +39,7 @@ start_ns=$(date +%s%N)
 "$node" "$root/compiler/ts-hints/compile.mjs" "${compile[@]}" "$scratch/build" 2>"$scratch/log" || { cat "$scratch/log" >&2; exit 1; }
 cat "$scratch/log" >&2
 case "${1:-}" in
+  --wide) grep -q '^aggregate-call=step .* stack-in=1 stack-out=1$' "$scratch/log" ;;
   --returns) grep -q '^unboxed-call=step f64=2 result=f64,f64$' "$scratch/log" ;;
   --escape) grep -q '^unboxed-call=score f64=2 ' "$scratch/log" ;;
   --escape-tagged) grep -q '^scalar-call=score fields=2 ' "$scratch/log" ;;
@@ -81,7 +85,7 @@ load = re.search(r"load_us=(\d+) native=1", run.stderr)
 times = [int(n) / 1e6 for n in re.findall(
     r"call_ns=(\d+) native=1 feedback=0 unchanged=1", run.stderr)]
 values = run.stdout.splitlines()
-if sys.argv[2] in ("--escape", "--escape-tagged", "--escape-control", "--module-unboxed", "--returns", "--returns-control") and "inlinees=0\n" not in run.stderr:
+if sys.argv[2] in ("--wide", "--wide-control", "--escape", "--escape-tagged", "--escape-control", "--module-unboxed", "--returns", "--returns-control") and "inlinees=0\n" not in run.stderr:
     sys.exit("Unexpected inlining: " + run.stderr)
 if sys.argv[2] and "initializer_native=1" not in run.stderr:
     sys.exit("Initializer lost native tier: " + run.stderr)

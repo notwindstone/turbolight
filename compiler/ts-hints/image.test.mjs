@@ -452,9 +452,9 @@ test("replacing a scalar call target materializes the object for Ignition", t =>
   assert.match(result.stderr, /native=0 feedback=0 unchanged=1/);
 });
 
-for (const abi of ["tagged", "unboxed", "pair-return"]) {
-  test(`non-inlined ${abi} calls eliminate the pair in machine code`, t => {
-    const dirName = abi === "pair-return" ? "returns" : "escape";
+for (const abi of ["tagged", "unboxed", "pair-return", "wide"]) {
+  test(`non-inlined ${abi} calls eliminate the object in machine code`, t => {
+    const dirName = abi === "wide" ? "wide" : abi === "pair-return" ? "returns" : "escape";
     const fixture = fs.readFileSync(path.join(root, "benchmarks", dirName, "fixture.ts"), "utf8");
     const options = ["--no-inline"];
     if (abi === "tagged") options.push("--no-unboxed-calls");
@@ -479,17 +479,20 @@ for (const abi of ["tagged", "unboxed", "pair-return"]) {
       assert.match(caller, /JSFunction __tl_scalar_/);
       assert.doesNotMatch(caller, /AllocateInYoungGeneration/);
     } else {
-      assert.deepEqual(ir.nativeEntries, ["run", abi === "pair-return" ? "step" : "score"]);
+      assert.deepEqual(ir.nativeEntries, ["run", dirName === "escape" ? "score" : "step"]);
       assert.doesNotMatch(caller, /JSFunction __tl_scalar_/);
-      // Follow the relative call. The private callee reads xmm0 and xmm1,
-      // performs double arithmetic and returns a double without a JS frame.
+      // Follow the relative call and inspect the private callee.
       const destinations = [...caller.matchAll(/call (0x[0-9a-f]+) +<\+0x[0-9a-f]+>/g)]
         .map(match => match[1]);
       assert.equal(new Set(destinations).size, 1, "peeled and loop calls must share a leaf");
       const [dest] = destinations;
-      const leaf = caller.split("\n" + dest + " ")[1]?.split("retl")[0];
+      const leaf = caller.split("\n" + dest + " ")[1]?.split(/\bretl?\b/)[0];
       assert.ok(leaf);
-      if (abi === "pair-return") {
+      if (abi === "wide") {
+        assert.match(leaf, /movsd xmm\d+,\[rsp\+0x8\]/);
+        assert.match(leaf, /mulsd[\s\S]*movsd \[rsp\+0x10\],xmm\d+/);
+        assert.doesNotMatch(caller, /Map\[48\]/);
+      } else if (abi === "pair-return") {
         assert.match(leaf, /mulsd[\s\S]*xmm0,xmm8[\s\S]*xmm1,xmm9/);
         assert.doesNotMatch(leaf, /addsd/);
         assert.match(caller, /addsd .*xmm[01],xmm[01]/);
@@ -502,7 +505,8 @@ for (const abi of ["tagged", "unboxed", "pair-return"]) {
     assert.doesNotMatch(caller, /CreateObjectLiteral|Map\[20\]/);
     const result = run("[1000000,0.01]", '[5,"4"]');
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout, "999.9566452385321\n44.997754044839584\n");
+    assert.equal(result.stdout, abi === "wide" ? "1999.9112475823833\n84.99695005299954\n"
+      : "999.9566452385321\n44.997754044839584\n");
     assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
   });
 }
@@ -715,5 +719,138 @@ test("wide fixed layouts and literals beyond in-object capacity preserve every f
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, width + ":4z\n");
     assert.match(result.stderr, /native=1 feedback=0 unchanged=1/);
+  }
+});
+
+test("mixed aggregate results keep tagged stack slots and identity across GC", t => {
+  const { run, diagnostics, image } = compileFixture(t, `
+    export function pack(a: string, b: string, c: boolean, d: object, e: object,
+                         x: number, y: number) {
+      return { x: y - x, e, c, b, d, a, again: e, y: x + y };
+    }
+    let saved: ReturnType<typeof pack> | undefined;
+    export function run(x: number) {
+      const obj = {x};
+      const p = pack("first", "second", true, {}, obj, x, 7);
+      const old = saved;
+      saved = p;
+      return p.x + "," + p.y + "," + (p.e === obj) + "," + p.c + "," + p.b + "," +
+             p.a + "," + (p.d !== obj) + "," + (p.again === p.e) + "," +
+             (old?.again === old?.e) + "," + (old?.x ?? "");
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /aggregate-call=pack inputs=TTTTTDD outputs=DTTTTTTD stack-in=1 stack-out=2/);
+  const result = run("[3]", "[6]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "4,10,true,true,second,first,true,true,true,\n1,13,true,true,second,first,true,true,true,4\n");
+  assert.equal(result.stderr.match(/native=1 feedback=0 unchanged=1/g)?.length, 2);
+  enableGcForImage(image);
+  assert.equal(execFileSync(host, [...flags, "--expose-gc", "-e", `
+    const app = Turbolight.loadImage(arguments[0]);
+    print(app.run(3));
+    gc();
+    print(app.run(6));
+  `, "--", image], { env: frozenEnv, encoding: "utf8" }), result.stdout);
+});
+
+test("wide numeric calls consume stack results and deopt before a failed argument", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    export function pack(a:number,b:number,c:number,d:number,e:number,
+                         f:number,g:number,h:number,i:number,j:number) {
+      return {a, b, c, d, e, f, g, h, v:j+1, w:i*2};
+    }
+    export function run(x: number) {
+      const p = pack(1,2,3,4,5,6,7,8,9,x);
+      return p.a + p.v + p.w;
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /aggregate-call=pack .*stack-in=2 stack-out=2/);
+  const result = run("[7]", '["7"]');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "27\n17118\n");
+  assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
+});
+
+test("a single-use mixed literal passes stack fields to a numeric consumer", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    export function sum(p: {a:number, b:number, c:number, d:number, e:number,
+                             f:number, g:number, h:number, i:number, name:string}) {
+      return p.i + p.b;
+    }
+    export function run(x:number) {
+      const point = {a:1,b:2,c:3,d:4,e:5,f:6,g:7,h:8,i:x,name:"tag"};
+      return sum(point);
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /aggregate-call=sum inputs=DDDDDDDDDT outputs=D stack-in=1 stack-out=0/);
+  const result = run("[9]", '["7"]');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "11\n72\n");
+  assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
+});
+
+test("single tagged results forward references without a numeric conversion", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    export function wrap(value: object) { return {value}; }
+    export function pick(p: {a:string, b:string, c:string, d:string, value:object}) {
+      return p.value;
+    }
+    export function run(x: number) {
+      const obj = {x};
+      const boxed = wrap(obj);
+      const record = {a:"a", b:"b", c:"c", d:"d", value:obj};
+      return pick(record) === boxed.value;
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /aggregate-call=wrap inputs=T outputs=T/);
+  assert.match(diagnostics, /aggregate-call=pick inputs=TTTTT outputs=T stack-in=1/);
+  const result = run("[3]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "true\n");
+  assert.match(result.stderr, /native=1 feedback=0 unchanged=1/);
+});
+
+test("the largest in-object return preserves the last stack slot", t => {
+  const fields = Array.from({length: 252}, (_, i) => `p${i}: x + ${i}`);
+  const { run, diagnostics } = compileFixture(t, `
+    export function pack(x: number) { return { ${fields.join(", ")} }; }
+    export function run(x: number) {
+      const p = pack(x);
+      return p.p0 + p.p251;
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /aggregate-call=pack .*stack-in=0 stack-out=244/);
+  const result = run("[3]", "[6]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "257\n263\n");
+  assert.equal(result.stderr.match(/native=1 feedback=0 unchanged=1/g)?.length, 2);
+});
+
+test("the compiler rejects ill-typed and incomplete aggregate recipes", t => {
+  const { image, ir } = compileFixture(t, `
+    export function pack(x: number, tag: string) { return {x, tag}; }
+    export function run(x: number) { return pack(x, "ok").x; }
+  `, "--module", "run", ["--no-inline"]);
+  const dir = path.dirname(image);
+  const input = path.join(dir, "module.mjs");
+  const source = fs.readFileSync(input, "utf8");
+  const sites = path.join(dir, "bad-sites");
+  const [leaf] = ir.generatedScalarCalls;
+  assert.deepEqual(leaf.program, [16, 13, 17, 13]);
+  for (const program of [
+    [18, 13, 17, 13],     // missing input
+    [16, 17, 9, 13, 17, 13], // arithmetic on a tagged value
+    [16, 13, 16, 13],     // wrong output representation
+    [16, 13, 17],         // missing result delimiter
+  ]) {
+    fs.writeFileSync(sites, encodeSites(source, ir.generatedSites, [{ ...leaf, program }]));
+    const child = spawnSync(host, ["--no-enable-lazy-source-positions", "-e", `
+      const app = Turbolight.cacheModule(read(arguments[0]), arguments[1]);
+      Turbolight.emitAot(app.run, arguments[2]);
+    `, "--", input, path.join(dir, "init"), path.join(dir, "check")],
+    { encoding: "utf8", env: { ...frozenEnv, TURBOLIGHT_SITES_FILE: sites } });
+    assert.equal(child.signal, null);
+    assert.notEqual(child.status, 0);
+    assert.match(child.stdout + child.stderr, /Invalid Turbolight sites/);
   }
 });

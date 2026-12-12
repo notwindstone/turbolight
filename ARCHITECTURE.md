@@ -97,7 +97,7 @@ compiled native frames requires the additional machinery below.
 | --- | --- | --- |
 | 1 | Logical virtual object IR with stable allocation identities, ordered shapes, typed initial values, uses and effects | Implemented |
 | 2 | Fixed layouts of arbitrary field count and mixed representations | Implemented |
-| 3 | Calling convention for aggregate arguments and results in registers and stack slots | Next |
+| 3 | Calling convention for aggregate arguments and results in registers and stack slots | Implemented on x64 for closed leaves |
 | 4 | Nested virtual objects and dead-field elimination | Deferred |
 | 5 | Composition through several independently compiled functions | Deferred |
 | 6 | Interprocedural mutation and alias analysis | Deferred |
@@ -342,9 +342,14 @@ compiled module. Preserve scope, module initialization and exception semantics.
    the literal opcode, field order and slot against the original bytecode.
    Opcodes 0 through 7 read arguments, 8 carries eight little-endian bytes
    of IEEE 754 binary64, and 9 through 12 add, subtract, multiply and divide.
-   The compiler checks argument indices, stack depth and the expected
-   result count before graph construction. The driver deletes this build input after
-   emission. The runtime image format is unchanged.
+   TLS5 adds typed leaves. A zero arity in a private call record introduces
+   two length-prefixed strings for input and output classes (D or T), then
+   a u32 instruction count and the program. Opcodes 16 + i select input i,
+   8 through 12 retain their numeric meanings and 13 ends one result.
+   Ordinary positive arities keep their previous encoding. The reader
+   validates operand classes, argument indices, expression boundaries and
+   result count before graph construction. The driver deletes the table
+   after emission. The runtime image format is unchanged.
 
    V8 compiles Ignition bytecode with source positions before any call to the
    target. It checks the module, function extent, opcode and keys, then binds
@@ -366,9 +371,9 @@ compiled module. Preserve scope, module initialization and exception semantics.
 4. **Separate deployment.** The x64 build produces a compiler host and a
    separate runtime. Tests check the link map, dynamic JS, entry tier and
    feedback state across deoptimization.
-5. **Extend escape analysis.** The first implementation specializes read-only
-   numeric calls across a module function boundary. Next propagate conditional
-   built-in effects and handle more than one consumer. Before enabling shared
+5. **Extend escape analysis.** Read-only consumers and fresh results can
+   cross one module function boundary. Follow the virtual object milestones
+   above for nested objects, dead fields and composition. Before enabling shared
    stack storage, test coordinated deoptimization across separately compiled
    frames against Ignition. Cover alias identity, repeated publication,
    mutation, forced GC, exceptions, recursion and suspension.
@@ -474,7 +479,7 @@ The map used when allocating the literal and the map used for its field
 checks must share the same canonical broker reference for TurboFan to
 eliminate the allocation.
 
-### Unboxed numeric calls on x64
+### Compact numeric calls on x64
 
 The private calling convention covers two cases in direct module mode.
 A caller can pass the numeric fields of a virtual object, or call a linked
@@ -515,7 +520,7 @@ contain a copy of the helper. Relocating the caller preserves the relative
 offset. The assembly test follows that offset and checks for double arithmetic
 and a register return with zero inlinees.
 
-### Returning fresh objects in registers
+### Returning fresh numeric pairs in registers
 
 A numeric helper can directly return a fresh object with two distinct
 named numeric data properties. Both initializers must be closed arithmetic
@@ -541,6 +546,39 @@ If the object escapes, ordinary heap allocation in the caller preserves
 identity, key order and mutation across garbage collection. This path
 needs no stack-object pointers or shared frame storage.
 
+### Mixed arguments and results on x64
+
+With private calls enabled, a linked helper can return a fresh literal with
+1 to 252 own fields. Each field can forward a tagged parameter or use
+closed numeric arithmetic. A single-use literal can also supply the fields
+for a numeric consumer or a direct tagged field read. The consumer takes
+one object in its public signature. Both paths retain the public bytecode,
+check the live module binding and guard numeric inputs in the caller.
+The compiler falls back to the original call for unsupported expressions,
+ambiguous binding, or missing bytecode positions. Ignition can omit a
+position for a literal written directly inside a call argument.
+
+The compiler host builds a machine graph for each typed helper. TurboFan
+and Turboshaft schedule it, allocate registers and emit its instructions.
+The helper has no calls, heap accesses, safepoints or exits to Ignition.
+Only relocation-free code can be embedded behind a relative call in the
+caller image. The compact ABI remains available for small numeric leaves.
+
+A single V8 call descriptor factory assigns arguments and results
+independently in field order. The first eight doubles use xmm0 through
+xmm7. The first four tagged values use rax, rdx, rcx and r8. Excess fields
+use consecutive caller slots with V8's argument padding between the two
+areas. Standard call lowering handles pushes, clobbers and stack result
+loads. The caller projects the values and models the object using the
+validated descriptor sequence. Tagged references stay visible to V8
+across subsequent safepoints. An escaping result has ordinary heap
+identity and write barriers. No stack object address crosses a call.
+
+Use `--explain` to check `aggregate-call`, input and output classes, and
+`stack-in` and `stack-out` slot counts. These describe the selected
+signature. The assembly test separately checks the relative call,
+stack load and store and absence of the result object's map.
+
 ### Comparing calling conventions
 
 Run `bash benchmarks/milestone1/compare_native.sh` with these options.
@@ -555,9 +593,11 @@ Run `bash benchmarks/milestone1/compare_native.sh` with these options.
 | `--returns-control` | Ordinary object return with inlining disabled |
 | `--returns` | Two Float64 results with inlining disabled |
 | `--returns-inline` | Object return with normal inlining |
+| `--wide-control` | Ordinary nine-field return with inlining disabled |
+| `--wide` | Nine doubles each way, including a stack argument and result |
 
 The options use the corresponding fixture in `benchmarks/escape`,
-`benchmarks/module` or `benchmarks/returns`. Node, Bun and d8 use their
+`benchmarks/module`, `benchmarks/returns` or `benchmarks/wide`. Node, Bun and d8 use their
 normal optimization policies in every run.
 
 ### Inlining linked module functions

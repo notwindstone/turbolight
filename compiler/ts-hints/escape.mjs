@@ -1,6 +1,6 @@
 import ts from "typescript";
 
-import { numericPair } from "./virtual-objects.mjs";
+import { returnLeaf } from "./virtual-objects.mjs";
 
 // Summaries describe uses of an object identity, not of values read from it.
 // Calls are conditional on the lexical target. Only a guarded edge can justify
@@ -150,7 +150,7 @@ export function analyzeEscapes(source, checker, ir, id, numeric, objects) {
 
   const exported = new Set(ir.exports.map(e => e.id));
   // Only parameter reads, literals and arithmetic can run in a leaf.
-  function arithmetic(root, indexOf) {
+  function arithmetic(root, indexOf, wide = false) {
     // Emit a postfix sequence alongside the tagged sibling expression.
     // 0..7 select fields, 8 carries a binary64 constant, 9..12 combine two values.
     const program = [];
@@ -169,7 +169,7 @@ export function analyzeEscapes(source, checker, ir, id, numeric, objects) {
         return operand(bits.toString("hex"), n.getText(source));
       }
       const index = indexOf(n);
-      if (index >= 0) return operand(index, "$" + index);
+      if (index >= 0) return operand(index + (wide ? 16 : 0), "$" + index);
       if (ts.isBinaryExpression(n) && ["+", "-", "*", "/"].includes(n.operatorToken.getText(source))) {
         const left = expression(n.left), right = expression(n.right);
         if (left && right) {
@@ -181,7 +181,7 @@ export function analyzeEscapes(source, checker, ir, id, numeric, objects) {
       }
     }
     const body = expression(root);
-    return { body, peak, program: body && peak <= 6 && program.length <= 128 ? program : undefined };
+    return { body, peak, program: body && (wide ? program.length < 32768 : peak <= 6 && program.length <= 128) ? program : undefined };
   }
 
   function singleReturn(decl) {
@@ -192,17 +192,19 @@ export function analyzeEscapes(source, checker, ir, id, numeric, objects) {
   for (const [decl, fn] of declarations) {
     const params = decl.parameters;
     if (dynamicScope || !exported.has(fn.id) || !singleReturn(decl) ||
-        !params.length || params.length > 8 || !params.every(p =>
+        !params.length || params.length > 252 || !params.every(p =>
           ts.isIdentifier(p.name) && p.name.text !== "this" && !p.initializer &&
-          !p.dotDotDotToken && !p.questionToken && numeric(p.name))) continue;
+          !p.dotDotDotToken && !p.questionToken)) continue;
+    const inputs = params.map(p => numeric(p.name) ? "D" : "T").join("");
     const bindings = params.map(p => symbol(p.name));
     const indexOf = n => ts.isIdentifier(n) ? bindings.indexOf(symbol(n)) : -1;
     const expression = decl.body.statements[0].expression;
     const value = expression && ts.skipParentheses(expression);
     if (value && ts.isObjectLiteralExpression(value)) {
-      const pair = numericPair(ir, objects.lookup(value));
-      if (pair) fn.numericLeaf = { arity: params.length, ...pair };
-    } else {
+      const leaf = returnLeaf(ir, objects.lookup(value), inputs);
+      if (leaf?.inputs) fn.aggregateLeaf = leaf;
+      else if (leaf) fn.numericLeaf = { arity: params.length, ...leaf };
+    } else if (inputs.length <= 8 && !inputs.includes("T")) {
       const { program } = arithmetic(value, indexOf);
       if (program) fn.numericLeaf = { arity: params.length, program };
     }
@@ -226,16 +228,33 @@ export function analyzeEscapes(source, checker, ir, id, numeric, objects) {
       return skip("unsupported-helper");
     if (!object) return skip("unsupported-fields");
     const layout = objects.fields(object);
-    if (!layout.every(f => f.value.type === "number")) return skip("unsupported-fields");
+    const inputs = layout.map(f => f.value.type === "number" ? "D" : "T").join("");
+    const wide = inputs.length > 8 || inputs.includes("T");
     const fields = layout.map(f => f.name);
-    if (!fields.length || fields.length > 8 || [...info.reads].some(k => !fields.includes(k)))
+    if (!fields.length || fields.length > 252 || [...info.reads].some(k => !fields.includes(k)))
       return skip("unsupported-fields");
 
     const parameter = symbol(decl.parameters[0].name);
-    const { body, program } = arithmetic(decl.body.statements[0].expression, n =>
-      ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) &&
-      symbol(n.expression) === parameter && numeric(n) ? fields.indexOf(n.name.text) : -1);
+    const expression = decl.body.statements[0].expression;
+    if (!expression) return skip("unsupported-expression");
+    const field = n => ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) &&
+      symbol(n.expression) === parameter ? fields.indexOf(n.name.text) : -1;
+    const direct = field(ts.skipParentheses(expression));
+    if (inputs[direct] === "T") {
+      return { ...result, caller: caller.id, target: target.id, fields, call: span(call),
+        inputs, outputs: "T", program: [16 + direct, 13] };
+    }
+    const { body, program } = arithmetic(expression, n => {
+      const index = field(n);
+      return inputs[index] === "D" && numeric(n) ? index : -1;
+    }, wide);
     if (!body || !info.reads.size) return skip("unsupported-expression");
+    if (wide) {
+      if (!program) return skip("unsupported-expression");
+      result.inputs = inputs;
+      result.outputs = "D";
+      program.push(13);
+    }
     if (program) result.program = program;
     return { ...result, caller: caller.id, target: target.id, fields, body, call: span(call) };
   });

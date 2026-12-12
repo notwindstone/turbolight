@@ -110,22 +110,26 @@ export function createVirtualObjects(source, checker, ir, id, numeric) {
   return { declare, lookup: node => byNode.get(node), fields, recordUses };
 }
 
-// Compatibility adapter for the existing numeric return ABI. Keep its limits
-// here so the logical shape and the public JS entry do not depend on them.
-export function numericPair(ir, object) {
-  if (!object || object.fields.length !== 2) return;
+// Lower closed return recipes to the compact numeric ABI or typed TLS5.
+// Tagged fields may only forward existing inputs. Computations that could
+// need a JS conversion or a heap reference keep their original JS call.
+export function returnLeaf(ir, object, inputs) {
+  if (!object || !object.fields.length || object.fields.length > 252) return;
   const { values, shapes } = ir.virtualObjects;
+  const outputs = object.fields.map(i => values[i].type === "number" ? "D" : "T").join("");
+  const compact = inputs.length <= 8 && !inputs.includes("T") && outputs === "DD";
   const program = [];
   let depth = 0;
   function emit(index) {
     const value = values[index];
-    if (value.type !== "number") return false;
+    if (value.type !== "number" && value.op !== "parameter") return false;
     if (value.op === "binary") {
       if (!emit(value.left) || !emit(value.right)) return false;
       program.push(9 + "+-*/".indexOf(value.operator));
       --depth;
     } else if (value.op === "parameter") {
-      program.push(value.index);
+      if (inputs[value.index] !== (value.type === "number" ? "D" : "T")) return false;
+      program.push(value.index + (compact ? 0 : 16));
       ++depth;
     } else if (value.op === "number") {
       const bits = Buffer.alloc(8);
@@ -133,8 +137,11 @@ export function numericPair(ir, object) {
       program.push(bits.toString("hex"));
       ++depth;
     } else return false;
-    return depth <= 6 && program.length <= 128;
+    return compact ? depth <= 6 && program.length <= 128 : program.length < 32768;
   }
-  if (!object.fields.every(emit)) return;
-  return { program, result: { object: object.id, fields: shapes[object.shape].keys, span: object.span } };
+  for (const index of object.fields) {
+    if (!emit(index)) return;
+    if (!compact) program.push(13);
+  }
+  return { program, ...(compact ? {} : { inputs, outputs }), result: { object: object.id, fields: shapes[object.shape].keys, span: object.span } };
 }
