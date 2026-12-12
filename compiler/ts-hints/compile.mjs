@@ -7,9 +7,17 @@ import { compileUnit, reachableExports } from "./frontend.mjs";
 import { encodeImage } from "./image.mjs";
 import { generatedSites, encodeSites } from "./sites.mjs";
 
-const [input, factory, member, json, output, ...extra] = process.argv.slice(2);
+const argv = process.argv.slice(2);
+const options = new Set();
+while (["--compat", "--frozen-intrinsics", "--explain"].includes(argv[0])) {
+  options.add(argv.shift());
+}
+const frozen = !options.has("--compat");
+if (!frozen && options.has("--frozen-intrinsics")) throw new Error("Conflicting intrinsics profiles");
+const explain = options.has("--explain");
+const [input, factory, member, json, output, ...extra] = argv;
 if (!factory || !output || extra.length) {
-  console.error("Usage: compile.mjs <input.ts> <exported factory|--module> <entry[,helper...]> <JSON argument array> <new directory>");
+  console.error("Usage: compile.mjs [--compat|--frozen-intrinsics] [--explain] <input.ts> <exported factory|--module> <entry[,helper...]> <JSON argument array> <new directory>");
   process.exit(1);
 }
 const direct = factory === "--module";
@@ -40,10 +48,20 @@ try {
   // Keep the harness separate so all engines execute the exact emitted module.
   fs.writeFileSync(path.join(dir, "load.mjs"),
     'import * as app from "./module.mjs";\nglobalThis.app = app;\n');
-  fs.writeFileSync(path.join(dir, "module.ir.json"), JSON.stringify({ ...ir, nativeEntries: names, generatedSites: sites }, null, 2) + "\n");
+  fs.writeFileSync(path.join(dir, "module.ir.json"), JSON.stringify({ ...ir, frozenIntrinsics: frozen, nativeEntries: names, generatedSites: sites }, null, 2) + "\n");
   fs.writeFileSync(bindings, encodeSites(javascript, sites));
   const env = { ...process.env, TURBOLIGHT_SITES_FILE: bindings };
   delete env.TURBOLIGHT_HINTS_FILE;
+  if (frozen) env.TURBOLIGHT_FROZEN = "1";
+  else delete env.TURBOLIGHT_FROZEN;
+  delete env.TURBOLIGHT_EXPLAIN;
+  if (explain) {
+    env.TURBOLIGHT_EXPLAIN = "1";
+    console.error(`intrinsics=${frozen ? "frozen" : "compatible"} entries=${names.join(",")}`);
+    for (const { target, span, requires } of ir.builtinCalls) {
+      console.error(`candidate=${target} span=${span.join("..")} requires=${requires.join(",")}`);
+    }
+  }
   // V8 validates the runtime flag hash when deserializing. Build the eager
   // cache with the deployment flags, without running module initialization.
   const cache = path.join(dir, "module.cache");
@@ -73,7 +91,7 @@ try {
     `, "--", script, direct ? "" : factory, JSON.stringify(names), json, native,
   ], { stdio: "inherit", env });
   fs.writeFileSync(path.join(dir, "app.tli"), encodeImage({
-    javascript, factory, member: names[0], json, direct,
+    javascript, factory, member: names[0], json, direct, frozen,
     initializer: direct ? fs.readFileSync(native + ".init") : undefined,
     siblings: names.slice(1).map((name, i) => ({
       name, code: fs.readFileSync(native + "." + (i + 1)),

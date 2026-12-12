@@ -3,13 +3,13 @@ import { createHash } from "node:crypto";
 // Images target the pinned little-endian x64 V8 build. The digest catches
 // accidental changes. Images contain executable code and must be trusted.
 export function encodeImage({ javascript, factory, member, json, bytecode, native,
-                              direct = false, initializer, siblings = [] }) {
-  const table = direct || siblings.length;
+                              direct = false, frozen = false, initializer, siblings = [] }) {
+  const table = frozen || direct || siblings.length;
   if (siblings.length > 4095 || direct !== !!initializer ||
       new Set([member, ...siblings.map(s => s.name)]).size !== siblings.length + 1) {
     throw new Error("Invalid Turbolight function table");
   }
-  const chunks = [Buffer.from(table ? "TLIMG002" : "TLIMG001")];
+  const chunks = [Buffer.from(frozen ? "TLIMG003" : table ? "TLIMG002" : "TLIMG001")];
   let total = 8 + 32;
   function write(section) {
     const bytes = Buffer.isBuffer(section) ? section : Buffer.from(section);

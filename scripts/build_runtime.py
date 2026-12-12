@@ -118,6 +118,7 @@ host_overrides = {
         "obj/v8_compiler/pipeline.o",
         "obj/v8_compiler/compilation-dependencies.o",
         "obj/v8_compiler/bytecode-graph-builder.o",
+        "obj/v8_compiler/js-generic-lowering.o",
         "obj/v8_compiler/turbolight-hints.o",
     ]
 }

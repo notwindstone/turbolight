@@ -49,6 +49,7 @@ test("deploy a standalone image, reconstruct state and deopt into cached bytecod
   run([...flags, "--expose-gc", "-e",
     'writeFile("gc.cache", Turbolight.cacheModule(read("build/module.mjs")))']);
   const gcImage = encodeImage({
+    frozen: true,
     javascript: fs.readFileSync(path.join(build, "module.mjs")),
     factory: "makeMilestoneFixture", member: "run", json: "[1]",
     bytecode: fs.readFileSync(path.join(dir, "gc.cache")),
@@ -117,19 +118,20 @@ test("incomplete or asynchronous module graphs are rejected at build time", () =
   }
 });
 
-function compileFixture(t, source, mode, names) {
+function compileFixture(t, source, mode, names, options = []) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-functions-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const input = path.join(dir, "test.ts");
   const output = path.join(dir, "build");
   fs.writeFileSync(input, source);
-  execFileSync(process.execPath, [path.join(here, "compile.mjs"), input,
-    mode, names, "[]", output]);
+  const build = spawnSync(process.execPath, [path.join(here, "compile.mjs"), ...options,
+    input, mode, names, "[]", output], { encoding: "utf8" });
+  assert.equal(build.status, 0, build.stdout + build.stderr);
   const image = path.join(output, "app.tli");
   const ir = JSON.parse(fs.readFileSync(path.join(output, "module.ir.json")));
   const run = (...args) => spawnSync(path.join(root, "scripts/run_image.sh"),
     ["--trace", image, ...args], { encoding: "utf8" });
-  return { image, ir, run };
+  return { image, ir, run, diagnostics: build.stderr };
 }
 
 test("a relocated dispatch handle follows the helper through deoptimization", t => {
@@ -298,4 +300,78 @@ test("inlining checks the live export before entering the helper", t => {
   assert.equal(result.stdout, "8\n6\n9\n");
   assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
     .map(m => m[1]), ["1", "0", "0"]);
+});
+
+test("frozen profile applies before initialization, including eval and Function", t => {
+  const { run, diagnostics, ir, image } = compileFixture(t, `
+    export function run(n: number) { return Math.sqrt(n); }
+    function check(ok: boolean) { if (!ok) throw Error("intrinsics changed"); }
+    check(Object.isFrozen(Array.prototype));
+    check(Object.isFrozen(Array.prototype.map));
+    check(!Reflect.set(globalThis, "Array", null));
+    check(!Reflect.deleteProperty(Object.prototype, "toString"));
+    check(!Function("return Reflect.set(Math, 'sqrt', null)")());
+    check(!eval("Reflect.set(Array.prototype, 'map', null)"));
+    check(Reflect.set(globalThis, "myOwnGlobal", 1));
+  `, "--module", "run", ["--explain"]);
+  assert.equal(ir.frozenIntrinsics, true);
+  assert.match(diagnostics, /frozen-call=Math\.sqrt function=run bytecode=\d+/);
+  const result = run("[16]", '["9"]', "[25]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "4\n3\n5\n");
+  assert.match(result.stderr, /intrinsics=frozen freeze_us=\d+/);
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
+    .map(m => m[1]), ["1", "0", "0"]);
+
+  // A recomputed envelope digest cannot silently downgrade the native contract.
+  const data = fs.readFileSync(image).subarray(0, -32);
+  data.write("TLIMG002", 0);
+  fs.writeFileSync(image, Buffer.concat([data, createHash("sha256").update(data).digest()]));
+  const mismatch = run("[16]");
+  assert.equal(mismatch.status, 1);
+  assert.match(mismatch.stderr, /intrinsics profile mismatch/);
+});
+
+test("factory host and runner use the same frozen profile", t => {
+  const { run } = compileFixture(t, `
+    export function make() {
+      if (!Object.isFrozen(Math) || !Object.isFrozen(Function.prototype) ||
+          Reflect.defineProperty(Array.prototype, "map", { value: null }))
+        throw Error("intrinsics mutable");
+      function run(n: number) { return Math.abs(n); }
+      return { run };
+    }
+  `, "make", "run");
+  const result = run("[-42]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "42\n");
+});
+
+test("strict writes fail in frozen images and remain observable in compatibility mode", t => {
+  const source = `
+    Math.sqrt = () => 55;
+    export function run(n: number) { return Math.sqrt(n); }
+  `;
+  const frozen = compileFixture(t, source, "--module", "run").run("[9]");
+  assert.equal(frozen.status, 1);
+  assert.match(frozen.stderr, /TypeError.*sqrt/);
+  const compat = compileFixture(t, source, "--module", "run", ["--compat", "--explain"]);
+  assert.equal(compat.ir.frozenIntrinsics, false);
+  assert.doesNotMatch(compat.diagnostics, /frozen-call=/);
+  const result = compat.run("[9]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "55\n");
+  assert.match(result.stderr, /intrinsics=compatible freeze_us=0/);
+  assert.match(result.stderr, /native=1 feedback=0 unchanged=1/);
+});
+
+test("Array.isArray handles arrays and lookalikes in native code", t => {
+  const { run, diagnostics } = compileFixture(t,
+    "export function run(x: unknown) { return Array.isArray(x); }",
+    "--module", "run", ["--explain"]);
+  assert.match(diagnostics, /frozen-call=Array\.isArray/);
+  const result = run("[[]]", '[{"length":1}]', "[null]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "true\nfalse\nfalse\n");
+  assert.equal(result.stderr.match(/native=1 feedback=0 unchanged=1/g)?.length, 3);
 });

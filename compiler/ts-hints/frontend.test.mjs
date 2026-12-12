@@ -66,3 +66,21 @@ test("invalid types fail before emission", t => {
   const input = source(t, 'const n: number = "oops";');
   assert.throws(() => compileUnit(input), /TS2322/);
 });
+
+test("builtin summaries distinguish shadowed globals and conditional array effects", t => {
+  const { ir } = compileUnit(source(t, `
+    export function shadow(Math: {sqrt(n: number): number}) { return Math.sqrt(4); }
+    export function run(a: number[]) {
+      a.push(Math.abs(-1));
+      return a.map(x => x);
+    }
+  `));
+  assert.deepEqual(ir.builtinCalls.map(s => s.target),
+    ["Array.prototype.push", "Math.abs", "Array.prototype.map"]);
+  const [push, abs, map] = ir.builtinCalls;
+  assert.ok(push.requires.includes("builtin-identity"));
+  assert.deepEqual(push.retains, ["arguments-in-receiver"]);
+  assert.ok(abs.requires.includes("number-argument"));
+  assert.equal(map.retains, "unknown");
+  assert.ok(map.callbackExposes.includes("receiver"));
+});

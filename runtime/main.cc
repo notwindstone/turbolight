@@ -38,11 +38,18 @@ bool Run(Local<Context> context, int argc, char** argv, bool trace) {
   Local<Object> instance;
   Local<Function> entry;
   int init_native = -1;
+  int64_t freeze_us = -1;
   if (!InstantiateTurbolightImage(context, path, name, origin, &instance, &entry,
-                                   &init_native))
+                                   &init_native, trace ? &freeze_us : nullptr))
     return false;
   auto fn = i::Cast<i::JSFunction>(Utils::OpenHandle(*entry));
   if (trace) {
+    if (freeze_us >= 0) {
+      std::fprintf(stderr, "intrinsics=frozen freeze_us=%lld\n",
+                   static_cast<long long>(freeze_us));
+    } else {
+      std::fprintf(stderr, "intrinsics=compatible freeze_us=0\n");
+    }
     if (init_native >= 0) {
       std::fprintf(stderr, "initializer_native=%d\n", init_native);
     }

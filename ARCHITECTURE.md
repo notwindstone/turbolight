@@ -85,22 +85,106 @@ can occur without changing Map identity. Never serialize a heap address as
 the layout contract. The local `inner` should become two scalar values with
 no heap allocation in the loop.
 
-### Beyond inlining
+## Allocation across function boundaries
 
-Compute summaries to a fixed point across recursive call groups. Track each
-parameter's field reads and writes, return aliases, publication to heap or
-closures, identity observations, exceptions and reentrant calls. Unknown
-targets conservatively escape. Guard specialized call targets and invalidate
-dependent code when assumptions change.
+**Planned design.** The current runtime can reconstruct several inlined
+calls from one optimized frame. Sharing unboxed objects across independently
+compiled native frames requires the additional machinery below.
 
-A non-escaping argument still needs a compatible calling convention. Start
-with a non-inlined, read-only helper taking scalar fields through a specialized
-entry. Retain the normal JS entry. Handle aliases and mutation explicitly
-before extending this to writable arguments. Materialize on paths that publish
-the object. Both caller and callee frame states must reconstruct one shared
-object per virtual identity, including on exceptions and deoptimization.
-Consider stack slots for aggregates only with precise tagged root maps and
-a proof that no heap reference can outlive the frame.
+### Escape, lifetime and placement
+
+Returning a fresh object proves that it can outlive its creator. Its caller
+may consume it locally. Make three decisions separately.
+
+1. **Escape analysis** tracks who can observe each logical object. Compute
+   summaries to a fixed point across recursive call groups. Distinguish a
+   fresh result from an alias of an argument. Track field reads and writes,
+   retention through arguments, closures or globals, identity observations,
+   exceptions, callbacks and conditional publication. Several effects can
+   apply to the same object. Assume unknown calls can retain their arguments.
+2. **Lifetime analysis** follows aliases through those summaries to find
+   the youngest activation that remains live for every use. Include exception
+   paths, reentry and suspension. Each simultaneously live instance needs
+   distinct storage, even when produced at the same site in a loop.
+3. **Allocation placement** chooses the cheapest proven representation.
+   Consider call frequency estimates, copying, register pressure, stack
+   budgets, recursion depth and the cost of materialization. Report the
+   choice and the limiting assumption at the allocation's source span.
+
+Use the following preference order where legal and profitable.
+
+| Representation | When to use it |
+| --- | --- |
+| Scalar replacement | Fields can stay in SSA values and identity can be reconstructed. |
+| Register return | A small result can cross a specialized call as individual fields. |
+| Local stack | A bounded aggregate needs addressable storage only in its creating frame. |
+| Caller stack | The result outlives the creator and all uses fit in the caller's lifetime. |
+| Ancestor stack | Intermediate callers can forward a destination owned by an older activation. |
+| Region | A group has a proven common release point but variable or excessive stack requirements. |
+| GC heap | Lifetime is unbounded, the proof fails, or earlier placement costs more. |
+
+For example, suppose `main` calls `transform`, which calls `createPoint`.
+The creator returns a fresh point, the transform mutates and returns that
+same point, and `main` consumes its coordinates. With no other escape,
+`main` can reserve one slot and pass its address through both calls using
+a hidden result parameter (`sret`). The creator initializes the slot
+directly. Neither call needs to be inlined. A callee returning an existing
+object must preserve its identity instead of copying it into that slot.
+
+Keep the ordinary JS entry alongside guarded specialized entries. Start
+with a read-only helper taking scalar fields. For addressable aggregates,
+use a private layout and calling convention. Never expose a raw stack
+address as a tagged JS reference. Describe live managed fields in precise
+GC maps at every safepoint, including partially initialized destinations.
+Regions need equivalent tracing, a memory budget and cleanup on exceptional
+exits. Move live state to durable storage before its owner unwinds or
+suspends across `await`.
+
+### Deferred materialization
+
+Keep a virtual identity for each dynamic allocation. On the first path
+that publishes it to ordinary JS, materialize one heap object and redirect
+all aliases to it. If two conditional logging calls receive the object,
+neither call executing costs zero heap allocations for that object. Either
+or both executing costs one. The second call sees any mutations made by
+the first. At control-flow joins preserve whether materialization already
+occurred. Invalidate cached field values across calls that may mutate them.
+When publication is unconditional, direct heap allocation may be cheaper.
+
+### Coordinated deoptimization
+
+**Deoptimize all affected native frames together.** If `transform` fails
+a guard while using `main`'s point, letting Ignition update a heap copy
+while `main` resumes with stale stack fields would violate JS semantics.
+
+1. Record ownership, live aliases, field locations and interpreter
+   continuations at guards and suspended call sites. Find the full set of
+   dependent activations transitively, including owners, borrowers and
+   intervening frames needed to rebuild the call chain.
+2. Before any affected frame resumes, reconstruct the chain as one
+   operation. Use one identity table across physical and inlined frames.
+   Reuse existing heap objects. For virtual objects, allocate and root
+   shells before filling fields so cycles and aliases survive GC.
+3. Restore Ignition registers, pending returns and exception handlers at
+   the correct bytecode continuations. Preserve completed effects exactly
+   once. No affected activation may resume against its old representation.
+   Unrelated native callers may remain native.
+
+If a boundary cannot participate in coordinated reconstruction, materialize
+before crossing it or decline the specialization. Apply the same rule to
+unknown callbacks and asynchronous suspension.
+
+### Built-in effects and collection
+
+The [frontend summaries](compiler/ts-hints/builtins.mjs) record conditional
+effects and source spans in `module.ir.json`. These are inputs for future
+escape analysis. A TypeScript library signature identifies a candidate.
+The optimizer must independently prove or guard every precondition.
+Freezing `Array.prototype.map` still leaves receiver overrides, proxies,
+species constructors and callbacks to account for. The callback receives
+the array and can retain it. For an ordinary writable array using the
+original `push`, inserted objects become reachable through the receiver.
+Both summaries remain diagnostic until those receiver checks exist.
 
 Keep moving GC initially. Use stable identity hashes and identity comparison
 for object Map keys, with JS SameValueZero semantics for all keys. An address
@@ -109,6 +193,37 @@ protocol. Evaluate pinning or non-moving spaces separately using Map-heavy
 and allocation-heavy workloads, pause time, throughput, locality, fragmentation
 and peak memory. Scalar replacement needs neither stable addresses nor a
 different collector.
+
+## Intrinsics profiles
+
+**Frozen** is the default for new builds. The compiler host and standalone
+runner execute the same [realm bootstrap](v8/src/compiler/turbolight-intrinsics.h)
+before application initialization. The bootstrap locks the listed standard
+global bindings as non-writable and non-configurable. It recursively freezes
+their constructors, prototypes, methods, getters, setters and symbol-keyed
+properties. It also visits generator and iterator prototypes. The runner
+has one realm. Dynamic `eval` and `Function` code share its restrictions.
+Application globals and ordinary objects remain extensible.
+
+This profile changes observable behavior. Strict writes to frozen properties
+throw, including assignments shadowing inherited non-writable methods.
+Objects may still define their own properties with `Object.defineProperty`.
+Freezing property descriptors does not make internal slots immutable, remove
+accessor side effects or provide a security sandbox. Only load trusted code.
+
+**Compatibility** (`--compat`) keeps mutable intrinsics. Use it for programs
+that replace built-ins. Both profiles use feedback-free operations for
+generic property loads and stores where ordinary IC trampolines require a
+feedback vector.
+
+In frozen mode the graph builder recognizes actual global loads and known
+data properties of `Math` and `Array`. A local parameter named `Math` gives
+no such proof. Direct calls to `sqrt`, `abs`, `ceil`, `floor`, `round` and
+`trunc` on the frozen Math object use a number guard and a TurboFan numeric
+operator. Guard failure resumes at the call so Ignition performs ordinary
+coercion after argument evaluation. `Array.isArray` uses V8's existing
+reducer, preserving proxy behavior. The loader resolves any remaining
+intrinsic references by stable table index in the destination realm.
 
 ## Image and control transfers
 
@@ -165,8 +280,11 @@ compiled module. Preserve scope, module initialization and exception semantics.
 4. **Separate deployment.** The x64 build produces a compiler host and a
    separate runtime. Tests check the link map, dynamic JS, entry tier and
    feedback state across deoptimization.
-5. **Extend escape analysis.** Gate the first scalar call specialization on
-   differential tests for aliasing, side effects, GC and identity after deopt.
+5. **Extend escape analysis.** Propagate conditional built-in effects across
+   calls, then specialize read-only scalar calls. Before enabling shared
+   stack storage, test coordinated deoptimization across separately compiled
+   frames against Ignition. Cover alias identity, repeated publication,
+   mutation, forced GC, exceptions, recursion and suspension.
 
 Run `bash compiler/ts-hints/verify_native_artifact.sh` for the process boundary.
 Use `verify_milestone1.sh` and `verify_outer_value.sh` in the same directory
@@ -180,7 +298,8 @@ multiple independent runs before drawing performance conclusions.
 
 The deployable file is `app.tli`. The [writer](compiler/ts-hints/image.mjs)
 and [reader](v8/src/compiler/turbolight-aot.cc) use the eight ASCII bytes
-`TLIMG001` or `TLIMG002` followed by six common sections in order. Each section starts with a
+`TLIMG001`, `TLIMG002` or `TLIMG003` followed by six common sections.
+Each section starts with a
 little-endian unsigned 32-bit byte length.
 
 | Section | Contents |
@@ -192,11 +311,17 @@ little-endian unsigned 32-bit byte length.
 | Bytecode | V8 eager module code cache including nested functions and constants |
 | Native | Existing TLAOT001 code, dependencies, relocations and deoptimization data |
 
-Single-entry factory images retain v1. Version 2 adds a mode byte (0 for
+Single-entry compatibility factory images retain v1. Version 2 adds a mode byte (0 for
 factory, 1 for direct module), a length-prefixed initializer (empty in
 factory mode), a little-endian uint32 helper count and up to 4095 pairs
 of length-prefixed UTF-8 names and native bodies. Direct images use
 `--module` and `[]` in the factory and arguments sections.
+
+Version 3 has the v2 layout and requires frozen intrinsics. Versions 1 and
+2 retain compatibility behavior. Every native section also carries the
+profile in bit 3 of its feature flags. Validate the initializer, entry and
+helpers against the envelope before application execution. The raw sidecar
+loader accepts compatibility bodies only.
 
 The final 32 bytes are SHA-256 over all preceding bytes. The size limit is
 256 MiB. This detects accidental damage. **Only load trusted images.** The
@@ -319,6 +444,18 @@ entry bytecode to stderr. Results go to stdout.
 
 ```sh
 scripts/run_image.sh --trace build-m1/app.tli '[1000,0.01]' '["5",0.01]' '[10,0.25]'
+```
+
+Use `--explain` for profile selection, candidate source spans and the
+frozen calls recognized during graph construction. The trace reports
+`freeze_us` as part of `load_us`. Compare the profiles on the same input.
+
+```sh
+"$node_bin" compiler/ts-hints/compile.mjs --explain benchmarks/intrinsics/fixture.ts \
+  --module run '[]' build-intrinsics
+scripts/run_image.sh --trace build-intrinsics/app.tli '[1000000,0.01]'
+bash benchmarks/milestone1/compare_native.sh --intrinsics
+bash benchmarks/milestone1/compare_native.sh --intrinsics --compat
 ```
 
 For native module initialization, specify a hoisted function export. This

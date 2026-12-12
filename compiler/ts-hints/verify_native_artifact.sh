@@ -10,7 +10,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 
 unset TURBOLIGHT_HINTS_FILE TURBOLIGHT_TRACE_HINTS
 node="$root/tools/node-v26.15.0-linux-x64/bin/node"
-"$node" "$here/compile.mjs" "$fixture.ts" makeMilestoneFixture run '[1.25]' "$scratch/build"
+"$node" "$here/compile.mjs" --compat "$fixture.ts" makeMilestoneFixture run '[1.25]' "$scratch/build"
 
 exercise='
   const f = app.makeMilestoneFixture(1.25);

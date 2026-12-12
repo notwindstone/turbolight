@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import ts from "typescript";
+import { builtinSummary } from "./builtins.mjs";
 
 const operations = new Map([
   [ts.SyntaxKind.PlusToken, ["binary", "Add"]],
@@ -45,7 +46,7 @@ export function compileUnit(input) {
 
   const moduleId = createHash("sha256")
     .update(JSON.stringify([ts.version, options, source.text])).digest("hex");
-  const ir = { version: 1, moduleId, typescript: ts.version, shapes: [], functions: [] };
+  const ir = { version: 1, moduleId, typescript: ts.version, shapes: [], functions: [], builtinCalls: [] };
   const span = node => [node.getStart(source), node.end];
   const type = node => checker.getTypeAtLocation(node);
   const numeric = node => isNumber(type(node));
@@ -102,6 +103,10 @@ export function compileUnit(input) {
     // including those of unpredicted operations, are the frontend identities.
     function walk(node) {
       if (!node || ts.isFunctionLike(node) || ts.isTypeNode(node)) return;
+      if (ts.isCallExpression(node)) {
+        const summary = builtinSummary(node, program, checker);
+        if (summary) ir.builtinCalls.push({ span: span(node), ...summary });
+      }
       if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
         const decl = checker.getSymbolAtLocation(node.expression)?.valueDeclaration;
         if (decl && ts.isFunctionDeclaration(decl) && decl.body && decl.getSourceFile() === source)

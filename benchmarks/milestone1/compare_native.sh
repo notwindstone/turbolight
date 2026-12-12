@@ -13,8 +13,14 @@ unset TURBOLIGHT_HINTS_FILE TURBOLIGHT_TRACE_HINTS
 case "${1:-}" in
   "") compile=("$here/fixture.ts" makeMilestoneFixture run '[1.25]') ;;
   --module) compile=("$here/../module/fixture.ts" --module run '[]') ;;
-  *) echo "Usage: $0 [--module]" >&2; exit 1 ;;
+  --intrinsics) compile=("$here/../intrinsics/fixture.ts" --module run '[]') ;;
+  *) echo "Usage: $0 [--module|--intrinsics] [--compat]" >&2; exit 1 ;;
 esac
+if [[ $# -gt 2 || ( $# -eq 2 && "$2" != "--compat" ) ]]; then
+  echo "Expected --compat after benchmark selection" >&2
+  exit 1
+fi
+if [[ "${2:-}" == "--compat" ]]; then compile=(--compat "${compile[@]}"); fi
 start_ns=$(date +%s%N)
 "$node" "$root/compiler/ts-hints/compile.mjs" "${compile[@]}" "$scratch/build"
 echo "AOT build $(( ($(date +%s%N) - start_ns) / 1000000 )) ms"

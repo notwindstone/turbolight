@@ -168,7 +168,7 @@ index 3a579c91..33ea8cdd 100644
  
    DirectHandle<JSFunction> function = job->function();
 diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
-index 2e589c6d..7c6677dc 100644
+index 2e589c6d..26318435 100644
 --- a/src/compiler/bytecode-graph-builder.cc
 +++ b/src/compiler/bytecode-graph-builder.cc
 @@ -5,7 +5,10 @@
@@ -182,15 +182,16 @@ index 2e589c6d..7c6677dc 100644
  
  #include "src/ast/ast.h"
  #include "src/codegen/source-position-table.h"
-@@ -28,6 +31,7 @@
+@@ -28,6 +31,8 @@
  #include "src/compiler/operator-properties.h"
  #include "src/compiler/simplified-operator.h"
  #include "src/compiler/state-values-utils.h"
 +#include "src/compiler/turbolight-hints.h"
++#include "src/objects/js-function-inl.h"
  #include "src/interpreter/bytecode-array-iterator.h"
  #include "src/interpreter/bytecode-flags-and-tokens.h"
  #include "src/interpreter/bytecode-register.h"
-@@ -542,6 +546,100 @@ class BytecodeGraphBuilder {
+@@ -542,6 +547,100 @@ class BytecodeGraphBuilder {
  
    ObserveNodeInfo const observe_node_info_;
  
@@ -291,7 +292,42 @@ index 2e589c6d..7c6677dc 100644
    static constexpr int kBinaryOperationHintIndex = 1;
    static constexpr int kCompareOperationHintIndex = 1;
    static constexpr int kCountOperationHintIndex = 0;
-@@ -2109,7 +2207,9 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
+@@ -1629,6 +1728,17 @@ Node* BytecodeGraphBuilder::BuildLoadGlobal(NameRef name,
+ void BytecodeGraphBuilder::VisitLdaGlobal() {
+   PrepareEagerCheckpoint();
+   NameRef name = MakeRefForConstantPoolOperand<Name>(0);
++  if (auto* sites = TurbolightSites::current;
++      sites && sites->frozen && name.IsString()) {
++    for (const auto& intrinsic : sites->intrinsics) {
++      if (intrinsic.parent < 0 &&
++          name.AsString().object()->ToStdString() == intrinsic.name) {
++        environment()->BindAccumulator(
++            jsgraph()->HeapConstantNoHole(intrinsic.value));
++        return;
++      }
++    }
++  }
+   uint32_t feedback_slot_index = bytecode_iterator().GetFeedbackSlotOperand(1);
+   Node* node =
+       BuildLoadGlobal(name, feedback_slot_index, TypeofMode::kNotInside);
+@@ -2105,11 +2215,26 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
+   Node* object =
+       environment()->LookupRegister(bytecode_iterator().GetRegisterOperand(0));
+   NameRef name = MakeRefForConstantPoolOperand<Name>(1);
++  if (auto* sites = TurbolightSites::current;
++      sites && sites->frozen && name.IsString() &&
++      object->opcode() == IrOpcode::kHeapConstant) {
++    for (const auto& intrinsic : sites->intrinsics) {
++      if (intrinsic.parent < 0 ||
++          object != jsgraph()->HeapConstantNoHole(
++                        sites->intrinsics[intrinsic.parent].value) ||
++          name.AsString().object()->ToStdString() != intrinsic.name) continue;
++      environment()->BindAccumulator(
++          jsgraph()->HeapConstantNoHole(intrinsic.value));
++      return;
++    }
++  }
+   FeedbackSource feedback = CreateFeedbackSourceForOperand(2);
    const Operator* op = javascript()->LoadNamed(name, feedback);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -302,7 +338,7 @@ index 2e589c6d..7c6677dc 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2218,7 +2318,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+@@ -2218,7 +2343,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
    }
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -318,7 +354,50 @@ index 2e589c6d..7c6677dc 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2657,7 +2764,26 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+@@ -2650,6 +2782,42 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+ 
+   CallFrequency frequency = ComputeCallFrequency(feedback);
+   SpeculationMode speculation_mode = GetSpeculationMode(feedback);
++  // At this checkpoint all arguments have been evaluated. Guard the
++  // primitive number case before any observable ToNumber conversion.
++  if (auto* sites = TurbolightSites::current;
++      sites && sites->frozen && args[0]->opcode() == IrOpcode::kHeapConstant) {
++    for (const auto& intrinsic : sites->intrinsics) {
++      if (intrinsic.parent < 0 ||
++          args[0] != jsgraph()->HeapConstantNoHole(intrinsic.value)) continue;
++      if (!IsJSFunction(*intrinsic.value)) break;
++      auto shared = Cast<JSFunction>(*intrinsic.value)->shared();
++      if (!shared->HasBuiltinId()) break;
++      const Operator* unary = nullptr;
++      switch (shared->builtin_id()) {
++        case Builtin::kMathSqrt: unary = simplified()->NumberSqrt(); break;
++        case Builtin::kMathAbs: unary = simplified()->NumberAbs(); break;
++        case Builtin::kMathFloor: unary = simplified()->NumberFloor(); break;
++        case Builtin::kMathCeil: unary = simplified()->NumberCeil(); break;
++        case Builtin::kMathRound: unary = simplified()->NumberRound(); break;
++        case Builtin::kMathTrunc: unary = simplified()->NumberTrunc(); break;
++        default: break;  // JSCallReducer handles Array.isArray, including proxies.
++      }
++      if (std::getenv("TURBOLIGHT_EXPLAIN")) {
++        std::cerr << "frozen-call=" << sites->intrinsics[intrinsic.parent].name
++                  << "." << intrinsic.name << " function="
++                  << shared_info_.object()->DebugNameCStr().get()
++                  << " bytecode=" << bytecode_iterator().current_offset()
++                  << std::endl;
++      }
++      if (unary && arg_count >= JSCallNode::ArityForArgc(1)) {
++        Node* number = NewNode(simplified()->CheckNumber(FeedbackSource()),
++                               args[JSCallNode::ArgumentIndex(0)]);
++        environment()->BindAccumulator(NewNode(unary, number));
++        return;
++      }
++      break;
++    }
++  }
+   CallFeedbackRelation call_feedback_relation =
+       ComputeCallFeedbackRelation(feedback);
+   const Operator* op =
+@@ -2657,7 +2825,26 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
                           speculation_mode, call_feedback_relation);
    DCHECK(IrOpcode::IsFeedbackCollectingOpcode(op->opcode()));
  
@@ -345,7 +424,7 @@ index 2e589c6d..7c6677dc 100644
    environment()->BindAccumulator(node, Environment::kAttachFrameState);
  }
  
-@@ -3260,9 +3386,10 @@ void BytecodeGraphBuilder::VisitNegate() {
+@@ -3260,9 +3447,10 @@ void BytecodeGraphBuilder::VisitNegate() {
  }
  
  void BytecodeGraphBuilder::VisitAdd() {
@@ -358,7 +437,7 @@ index 2e589c6d..7c6677dc 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Add(hint));
  }
  
-@@ -3289,23 +3416,26 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
+@@ -3289,23 +3477,26 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
  }
  
  void BytecodeGraphBuilder::VisitSub() {
@@ -391,7 +470,7 @@ index 2e589c6d..7c6677dc 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Divide(hint));
  }
  
-@@ -3389,30 +3519,34 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
+@@ -3389,30 +3580,34 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitAddSmi() {
@@ -434,7 +513,7 @@ index 2e589c6d..7c6677dc 100644
    BuildBinarySmiOpWithEmbeddedFeedback(javascript()->Divide(hint));
  }
  
-@@ -3614,30 +3748,34 @@ void BytecodeGraphBuilder::VisitTestEqualStrict() {
+@@ -3614,30 +3809,34 @@ void BytecodeGraphBuilder::VisitTestEqualStrict() {
  }
  
  void BytecodeGraphBuilder::VisitTestLessThan() {
@@ -661,6 +740,79 @@ index f59eb176..8dae1b85 100644
    return NoChange();
  }
  
+diff --git a/src/compiler/js-generic-lowering.cc b/src/compiler/js-generic-lowering.cc
+index 9c7d7c3a..fbb4aaa1 100644
+--- a/src/compiler/js-generic-lowering.cc
++++ b/src/compiler/js-generic-lowering.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "src/compiler/js-generic-lowering.h"
++#include "src/compiler/turbolight-aot.h"
+ 
+ #include <vector>
+ 
+@@ -261,6 +262,12 @@ void JSGenericLowering::LowerJSLoadProperty(Node* node) {
+   FrameState frame_state = n.frame_state();
+   Node* outer_state = frame_state.outer_frame_state();
+   static_assert(JSLoadPropertyNode::FeedbackVectorIndex() == 2);
++  // Deployed AOT frames have no feedback vector for IC trampolines.
++  if (TurbolightAot::IsEmitting()) {
++    n->RemoveInput(JSLoadPropertyNode::FeedbackVectorIndex());
++    ReplaceWithBuiltinCall(node, Builtin::kGetProperty);
++    return;
++  }
+   if (outer_state->opcode() != IrOpcode::kFrameState) {
+     n->RemoveInput(JSLoadPropertyNode::FeedbackVectorIndex());
+     n->InsertInput(zone(), 2,
+@@ -287,7 +294,7 @@ void JSGenericLowering::LowerJSLoadNamed(Node* node) {
+   FrameState frame_state = n.frame_state();
+   Node* outer_state = frame_state.outer_frame_state();
+   static_assert(JSLoadNamedNode::FeedbackVectorIndex() == 1);
+-  if (!p.feedback().IsValid()) {
++  if (TurbolightAot::IsEmitting() || !p.feedback().IsValid()) {
+     n->RemoveInput(JSLoadNamedNode::FeedbackVectorIndex());
+     node->InsertInput(zone(), 1, jsgraph()->ConstantNoHole(p.name(), broker()));
+     ReplaceWithBuiltinCall(node, Builtin::kGetProperty);
+@@ -348,6 +355,16 @@ void JSGenericLowering::LowerJSLoadGlobal(Node* node) {
+   FrameState frame_state = n.frame_state();
+   Node* outer_state = frame_state.outer_frame_state();
+   static_assert(JSLoadGlobalNode::FeedbackVectorIndex() == 0);
++  // Deployed AOT frames have no feedback vector for IC trampolines.
++  if (TurbolightAot::IsEmitting()) {
++    node->ReplaceInput(0, jsgraph()->ConstantNoHole(p.name(), broker()));
++    auto kind = p.typeof_mode() == TypeofMode::kInside
++                    ? FeedbackSlotKind::kLoadGlobalInsideTypeof
++                    : FeedbackSlotKind::kLoadGlobalNotInsideTypeof;
++    node->InsertInput(zone(), 1, jsgraph()->SmiConstant(static_cast<int>(kind)));
++    ReplaceWithBuiltinCall(node, Builtin::kLoadGlobalIC_NoFeedback);
++    return;
++  }
+   if (outer_state->opcode() != IrOpcode::kFrameState) {
+     n->RemoveInput(JSLoadGlobalNode::FeedbackVectorIndex());
+     node->InsertInput(zone(), 0, jsgraph()->ConstantNoHole(p.name(), broker()));
+@@ -395,6 +412,12 @@ void JSGenericLowering::LowerJSSetKeyedProperty(Node* node) {
+   FrameState frame_state = n.frame_state();
+   Node* outer_state = frame_state.outer_frame_state();
+   static_assert(JSSetKeyedPropertyNode::FeedbackVectorIndex() == 3);
++  // Deployed AOT frames have no feedback vector for IC trampolines.
++  if (TurbolightAot::IsEmitting()) {
++    n->RemoveInput(JSSetKeyedPropertyNode::FeedbackVectorIndex());
++    ReplaceWithRuntimeCall(node, Runtime::kSetKeyedProperty);
++    return;
++  }
+   if (outer_state->opcode() != IrOpcode::kFrameState) {
+     n->RemoveInput(JSSetKeyedPropertyNode::FeedbackVectorIndex());
+     node->InsertInput(zone(), 3,
+@@ -445,7 +468,7 @@ void JSGenericLowering::LowerJSSetNamedProperty(Node* node) {
+   FrameState frame_state = n.frame_state();
+   Node* outer_state = frame_state.outer_frame_state();
+   static_assert(JSSetNamedPropertyNode::FeedbackVectorIndex() == 2);
+-  if (!p.feedback().IsValid()) {
++  if (TurbolightAot::IsEmitting() || !p.feedback().IsValid()) {
+     n->RemoveInput(JSSetNamedPropertyNode::FeedbackVectorIndex());
+     node->InsertInput(zone(), 1, jsgraph()->ConstantNoHole(p.name(), broker()));
+     ReplaceWithRuntimeCall(node, Runtime::kSetNamedProperty);
 diff --git a/src/compiler/js-native-context-specialization.cc b/src/compiler/js-native-context-specialization.cc
 index 8e22134c..377ba9e6 100644
 --- a/src/compiler/js-native-context-specialization.cc
@@ -827,10 +979,10 @@ index 9c2d3510..ce32d667 100644
    }
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..619c5856
+index 00000000..168ca225
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,1956 @@
+@@ -0,0 +1,2018 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -918,8 +1070,8 @@ index 00000000..619c5856
 +  return h;
 +}
 +
-+uint32_t BuildFeatureFlags() {
-+  uint32_t flags = 0;
++uint32_t BuildFeatureFlags(bool frozen) {
++  uint32_t flags = frozen ? (1u << 3) : 0;
 +#ifdef V8_COMPRESS_POINTERS
 +  flags |= 1u << 0;
 +#endif
@@ -1194,7 +1346,37 @@ index 00000000..619c5856
 +  kClosureCell,
 +  kExportFunction,
 +  kExportShared,
++  kFrozenIntrinsic,
++
 +};
++
++// Append only. Indices are symbolic references in frozen native images.
++// Restrict constant folding to data properties of the locked global roots.
++struct IntrinsicSpec {
++  const char* name;
++  int parent;
++};
++constexpr IntrinsicSpec kIntrinsics[] = {
++    {"Math", -1}, {"Array", -1}, {"sqrt", 0}, {"abs", 0},
++    {"ceil", 0}, {"floor", 0}, {"round", 0}, {"trunc", 0},
++    {"isArray", 1}, {"prototype", 1}};
++
++Handle<JSReceiver> ResolveIntrinsic(Isolate* isolate, uint32_t index) {
++  const auto& spec = kIntrinsics[index];
++  if (spec.parent == 1 && std::string_view(spec.name) == "prototype") {
++    return handle(isolate->native_context()->initial_array_prototype(), isolate);
++  }
++  Handle<JSReceiver> parent = spec.parent < 0
++      ? Cast<JSReceiver>(isolate->global_object())
++      : ResolveIntrinsic(isolate, spec.parent);
++  if (parent.is_null()) return {};
++  auto key = isolate->factory()->InternalizeUtf8String(spec.name);
++  auto value = JSReceiver::GetDataProperty(isolate, parent, key);
++  if (!IsJSReceiver(*value) || (spec.parent >= 0 && !IsJSFunction(*value))) {
++    return {};
++  }
++  return Cast<JSReceiver>(value);
++}
 +
 +enum class ProtectedRefKind : uint8_t {
 +  kSharedFunctionInfo = 0,
@@ -1425,11 +1607,18 @@ index 00000000..619c5856
 +}
 +
 +bool SerializeObjectRef(Isolate* isolate, Handle<JSFunction> function,
++                        const TurbolightSites& sites,
 +                        Tagged<Object> obj, BinaryWriter* w,
 +                        std::string* error_out) {
 +  if (IsSmi(obj)) {
 +    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kSmi));
 +    w->WriteI32(Smi::ToInt(obj));
++    return true;
++  }
++  for (uint32_t i = 0; i < sites.intrinsics.size(); ++i) {
++    if (*sites.intrinsics[i].value != obj) continue;
++    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kFrozenIntrinsic));
++    w->WriteU32(i);
 +    return true;
 +  }
 +  // Interpreted frame translations reference the target in the literal array.
@@ -1610,6 +1799,15 @@ index 00000000..619c5856
 +  }
 +  ObjectRefKind kind = static_cast<ObjectRefKind>(kind_raw);
 +  switch (kind) {
++    case ObjectRefKind::kFrozenIntrinsic: {
++      uint32_t index;
++      if (r->ReadU32(&index) && index < std::size(kIntrinsics)) {
++        auto value = ResolveIntrinsic(isolate, index);
++        if (!value.is_null()) return value;
++      }
++      *error_out = "Unknown frozen intrinsic";
++      return {};
++    }
 +    case ObjectRefKind::kSelf:
 +      return function;
 +    case ObjectRefKind::kClosureContext:
@@ -1860,6 +2058,20 @@ index 00000000..619c5856
 +
 +  TurbolightSites sites;
 +  const char* site_path = std::getenv("TURBOLIGHT_SITES_FILE");
++#ifdef TURBOLIGHT_HOST
++  sites.frozen = std::getenv("TURBOLIGHT_FROZEN") != nullptr;
++#endif
++  if (sites.frozen) {
++    for (uint32_t i = 0; i < std::size(kIntrinsics); ++i) {
++      auto value = ResolveIntrinsic(isolate, i);
++      if (value.is_null()) {
++        *error_out = "Missing frozen intrinsic";
++        return false;
++      }
++      sites.intrinsics.push_back({kIntrinsics[i].name, kIntrinsics[i].parent,
++                                  value});
++    }
++  }
 +  SiteTable table;
 +  std::vector<int> module_loads;
 +  auto owner = handle(function->shared(), isolate);
@@ -1940,7 +2152,7 @@ index 00000000..619c5856
 +  w.WriteU32(inlined ? kFormatVersion : 1);
 +  w.WriteU32(kArchX64);
 +  w.WriteString(v8::V8::GetVersion());
-+  w.WriteU32(BuildFeatureFlags());
++  w.WriteU32(BuildFeatureFlags(sites.frozen));
 +  w.WriteU32(static_cast<uint32_t>(sizeof(Code)));
 +  w.WriteU32(static_cast<uint32_t>(sizeof(InstructionStream)));
 +  w.WriteU32(static_cast<uint32_t>(ExternalReferenceTable::kSize));
@@ -1994,7 +2206,7 @@ index 00000000..619c5856
 +    rw.WriteU8(static_cast<uint8_t>(mode));
 +    if (RelocInfo::IsEmbeddedObjectMode(mode)) {
 +      Tagged<HeapObject> target = rinfo->target_object();
-+      if (!SerializeObjectRef(isolate, function, target, &rw, error_out)) {
++      if (!SerializeObjectRef(isolate, function, sites, target, &rw, error_out)) {
 +        return false;
 +      }
 +    } else if (RelocInfo::IsJSDispatchHandle(mode)) {
@@ -2016,7 +2228,7 @@ index 00000000..619c5856
 +        *error_out = "Unknown AOT dispatch target";
 +        return false;
 +      }
-+      if (!SerializeObjectRef(isolate, function, callee, &rw, error_out)) return false;
++      if (!SerializeObjectRef(isolate, function, sites, callee, &rw, error_out)) return false;
 +    } else if (RelocInfo::IsNearBuiltinEntry(mode) ||
 +               RelocInfo::IsOffHeapTarget(mode)) {
 +      Address target_addr = rinfo->target_address();
@@ -2101,7 +2313,7 @@ index 00000000..619c5856
 +    } else {
 +      obj = maybe_obj.GetHeapObjectOrSmi();
 +    }
-+    if (!SerializeObjectRef(isolate, function, obj, &w, error_out)) {
++    if (!SerializeObjectRef(isolate, function, sites, obj, &w, error_out)) {
 +      return false;
 +    }
 +  }
@@ -2141,7 +2353,7 @@ index 00000000..619c5856
 +      *error_out = "Unsupported non-Map dependency in AOT artifact";
 +      return false;
 +    }
-+    if (!SerializeObjectRef(isolate, function, *d.object, &w, error_out)) {
++    if (!SerializeObjectRef(isolate, function, sites, *d.object, &w, error_out)) {
 +      return false;
 +    }
 +    w.WriteU32(d.groups_bits);
@@ -2169,7 +2381,7 @@ index 00000000..619c5856
 +namespace {
 +
 +bool CheckNativeHeader(BinaryReader& r, std::string* error_out,
-+                       uint32_t* format = nullptr) {
++                       bool frozen, uint32_t* format = nullptr) {
 +  // 1. Validate Header & ABI identity
 +  char magic[8];
 +  uint32_t version = 0, arch = 0, feat_flags = 0;
@@ -2193,12 +2405,12 @@ index 00000000..619c5856
 +    *error_out = "V8 version mismatch";
 +    return false;
 +  }
-+  if (!r.ReadU32(&feat_flags) || feat_flags != BuildFeatureFlags() ||
++  if (!r.ReadU32(&feat_flags) || feat_flags != BuildFeatureFlags(frozen) ||
 +      !r.ReadU32(&sz_code) || sz_code != sizeof(Code) ||
 +      !r.ReadU32(&sz_istream) || sz_istream != sizeof(InstructionStream) ||
 +      !r.ReadU32(&sz_ext) || sz_ext != ExternalReferenceTable::kSize ||
 +      !r.ReadU32(&sz_builtins) || sz_builtins != Builtins::kBuiltinCount) {
-+    *error_out = "V8 build/ABI configuration mismatch";
++    *error_out = "V8 build/ABI or intrinsics profile mismatch";
 +    return false;
 +  }
 +
@@ -2231,7 +2443,8 @@ index 00000000..619c5856
 +  BinaryReader reader(bytes.data(), payload);
 +  char magic[8];
 +  if (!reader.ReadBytes(magic, 8)) return false;
-+  const bool table = std::memcmp(magic, "TLIMG002", 8) == 0;
++  frozen = std::memcmp(magic, "TLIMG003", 8) == 0;
++  const bool table = frozen || std::memcmp(magic, "TLIMG002", 8) == 0;
 +  if ((!table && std::memcmp(magic, "TLIMG001", 8)) ||
 +      !reader.ReadString(&source) || !reader.ReadString(&factory) ||
 +      !reader.ReadString(&member) || !reader.ReadString(&arguments) ||
@@ -2253,7 +2466,7 @@ index 00000000..619c5856
 +    direct = mode == 1;
 +    if (!initializer.empty()) {
 +      BinaryReader init(initializer.data(), initializer.size());
-+      if (!CheckNativeHeader(init, error_out)) return false;
++      if (!CheckNativeHeader(init, error_out, frozen)) return false;
 +    }
 +    std::unordered_set<std::string> seen{member};
 +    for (uint32_t i = 0; i < count; ++i) {
@@ -2264,7 +2477,7 @@ index 00000000..619c5856
 +        return false;
 +      }
 +      BinaryReader code(entry.code.data(), entry.code.size());
-+      if (!CheckNativeHeader(code, error_out)) return false;
++      if (!CheckNativeHeader(code, error_out, frozen)) return false;
 +      siblings.push_back(std::move(entry));
 +    }
 +  }
@@ -2273,7 +2486,7 @@ index 00000000..619c5856
 +    return false;
 +  }
 +  BinaryReader header(native.data(), native.size());
-+  return CheckNativeHeader(header, error_out);
++  return CheckNativeHeader(header, error_out, frozen);
 +}
 +
 +#ifndef TURBOLIGHT_RUNTIME
@@ -2307,11 +2520,12 @@ index 00000000..619c5856
 +
 +bool TurbolightAot::Install(Isolate* isolate, Handle<JSFunction> function,
 +                            const std::vector<uint8_t>& bytes,
-+                            bool require_bytecode, std::string* error_out) {
++                            bool require_bytecode, std::string* error_out,
++                            bool frozen) {
 +  HandleScope scope(isolate);
 +  BinaryReader r(bytes.data(), bytes.size());
 +  uint32_t format;
-+  if (!CheckNativeHeader(r, error_out, &format)) return false;
++  if (!CheckNativeHeader(r, error_out, frozen, &format)) return false;
 +
 +  // Ensure target function has Ignition bytecode (no JIT compiler invoked).
 +  IsCompiledScope is_compiled_scope(
@@ -2789,10 +3003,10 @@ index 00000000..619c5856
 +}  // namespace v8
 diff --git a/src/compiler/turbolight-aot.h b/src/compiler/turbolight-aot.h
 new file mode 100644
-index 00000000..19fa74ef
+index 00000000..56f56945
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.h
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,95 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2830,6 +3044,7 @@ index 00000000..19fa74ef
 +  };
 +  std::vector<Entry> siblings;
 +  bool direct = false;
++  bool frozen = false;
 +
 +  bool Read(const std::string& path, std::string* error_out);
 +};
@@ -2874,7 +3089,7 @@ index 00000000..19fa74ef
 +  // bytecode. The legacy file loader can still compile a lazy closure.
 +  static bool Install(Isolate* isolate, Handle<JSFunction> function,
 +                      const std::vector<uint8_t>& bytes, bool require_bytecode,
-+                      std::string* error_out);
++                      std::string* error_out, bool frozen = false);
 +
 +  // Process B: load, validate, relocate, and install binary artifact onto
 +  // `function` without invoking any JIT compiler.
@@ -3266,10 +3481,10 @@ index 00000000..02969c4b
 +}  // namespace v8
 diff --git a/src/compiler/turbolight-hints.h b/src/compiler/turbolight-hints.h
 new file mode 100644
-index 00000000..3fb88120
+index 00000000..a28eeb73
 --- /dev/null
 +++ b/src/compiler/turbolight-hints.h
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,104 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -3291,6 +3506,7 @@ index 00000000..3fb88120
 +class Isolate;
 +class SharedFunctionInfo;
 +class JSFunction;
++class JSReceiver;
 +class Map;
 +class NativeContext;
 +class ObjectBoilerplateDescription;
@@ -3311,6 +3527,13 @@ index 00000000..3fb88120
 +  int cell_index = 0;
 +  Handle<JSFunction> target;
 +  std::vector<TurbolightSites> callees;
++  bool frozen = false;
++  struct Intrinsic {
++    const char* name;
++    int parent;  // -1 for global bindings
++    Handle<JSReceiver> value;
++  };
++  std::vector<Intrinsic> intrinsics;
 +
 +  bool Matches(Tagged<SharedFunctionInfo> shared, int offset,
 +               const std::string& operation) const;
@@ -3366,18 +3589,97 @@ index 00000000..3fb88120
 +}  // namespace v8
 +
 +#endif  // V8_COMPILER_TURBOLIGHT_HINTS_H_
+diff --git a/src/compiler/turbolight-intrinsics.h b/src/compiler/turbolight-intrinsics.h
+new file mode 100644
+index 00000000..fb0f03f6
+--- /dev/null
++++ b/src/compiler/turbolight-intrinsics.h
+@@ -0,0 +1,70 @@
++// Shared realm bootstrap for the compiler host and the deployment runtime.
++#ifndef V8_COMPILER_TURBOLIGHT_INTRINSICS_H_
++#define V8_COMPILER_TURBOLIGHT_INTRINSICS_H_
++
++#include "include/v8.h"
++
++namespace v8 {
++
++// Run before application code in a fresh realm. Walk descriptors without
++// invoking accessors. Leave the global object and user-created objects open.
++inline bool FreezeTurbolightIntrinsics(Local<Context> context) {
++  constexpr char source[] = R"JS(
++    (() => {
++      "use strict";
++      const roots = [
++        "Object", "Function", "Array", "Number", "String", "Boolean",
++        "Symbol", "BigInt", "Date", "RegExp", "Math", "JSON", "Reflect",
++        "Proxy", "Promise", "Map", "Set", "WeakMap", "WeakSet", "WeakRef",
++        "FinalizationRegistry", "ArrayBuffer", "SharedArrayBuffer", "Atomics",
++        "DataView", "Int8Array", "Int16Array", "Int32Array", "Uint8Array",
++        "Uint8ClampedArray", "Uint16Array", "Uint32Array", "Float16Array",
++        "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array",
++        "Error", "AggregateError", "EvalError", "RangeError", "ReferenceError",
++        "SyntaxError", "TypeError", "URIError", "SuppressedError",
++        "DisposableStack", "AsyncDisposableStack", "Iterator", "AsyncIterator",
++        "Intl", "Temporal", "eval", "isFinite", "isNaN", "parseInt",
++        "parseFloat", "decodeURI", "decodeURIComponent", "encodeURI",
++        "encodeURIComponent", "escape", "unescape"
++      ];
++      const seen = new Set();
++      function lock(value) {
++        if (value === null || (typeof value !== "object" &&
++            typeof value !== "function") || seen.has(value)) return;
++        seen.add(value);
++        lock(Object.getPrototypeOf(value));
++        for (const key of Reflect.ownKeys(value)) {
++          const d = Object.getOwnPropertyDescriptor(value, key);
++          if ("value" in d) {
++            lock(d.value);
++          } else {
++            lock(d.get);
++            lock(d.set);
++          }
++        }
++        Object.freeze(value);
++      }
++      for (const key of roots) {
++        const d = Object.getOwnPropertyDescriptor(globalThis, key);
++        if (!d) continue;
++        const value = globalThis[key];
++        lock(value);
++        Object.defineProperty(globalThis, key, {
++          value, writable: false, configurable: false, enumerable: d.enumerable
++        });
++      }
++      for (const sample of [function*(){}, async function(){}, async function*(){},
++           [][Symbol.iterator](), ""[Symbol.iterator](), new Set().values(),
++           new Map().entries(), "".matchAll(/x/g)]) {
++        lock(Object.getPrototypeOf(sample));
++      }
++    })();
++  )JS";
++  auto* isolate = Isolate::GetCurrent();
++  Local<Script> script;
++  return Script::Compile(context, String::NewFromUtf8Literal(isolate, source))
++             .ToLocal(&script) && !script->Run(context).IsEmpty();
++}
++
++}  // namespace v8
++#endif  // V8_COMPILER_TURBOLIGHT_INTRINSICS_H_
 diff --git a/src/compiler/turbolight-module.h b/src/compiler/turbolight-module.h
 new file mode 100644
-index 00000000..310ee0a5
+index 00000000..8919a1d1
 --- /dev/null
 +++ b/src/compiler/turbolight-module.h
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,183 @@
 +// Shared by the build-side d8 test harness and the standalone runner.
 +#ifndef V8_COMPILER_TURBOLIGHT_MODULE_H_
 +#define V8_COMPILER_TURBOLIGHT_MODULE_H_
 +
++#include <chrono>
++
 +#include "src/api/api-inl.h"
 +#include "src/compiler/turbolight-aot.h"
++#include "src/compiler/turbolight-intrinsics.h"
 +#include "src/objects/js-function-inl.h"
 +#include "src/objects/js-generator-inl.h"
 +#include "src/objects/source-text-module-inl.h"
@@ -3397,7 +3699,8 @@ index 00000000..310ee0a5
 +                                       Local<String> name, ScriptOrigin origin,
 +                                       Local<Object>* instance_out,
 +                                       Local<Function>* target_out,
-+                                       int* init_native = nullptr) {
++                                       int* init_native = nullptr,
++                                       int64_t* freeze_us = nullptr) {
 +  Isolate* isolate = Isolate::GetCurrent();
 +  auto* engine = reinterpret_cast<i::Isolate*>(isolate);
 +  i::compiler::TurbolightImage image;
@@ -3406,6 +3709,17 @@ index 00000000..310ee0a5
 +    isolate->ThrowError(
 +        String::NewFromUtf8(isolate, error.c_str()).ToLocalChecked());
 +    return false;
++  }
++  if (image.frozen) {
++    using Clock = std::chrono::steady_clock;
++    const auto start = Clock::now();
++    if (!FreezeTurbolightIntrinsics(context)) return false;
++    if (freeze_us) {
++      *freeze_us = std::chrono::duration_cast<std::chrono::microseconds>(
++          Clock::now() - start).count();
++    }
++  } else if (freeze_us) {
++    *freeze_us = -1;
 +  }
 +  auto decode = [isolate](const std::string& data, Local<String>* out) {
 +    return String::NewFromUtf8(isolate, data.data(), NewStringType::kNormal,
@@ -3472,7 +3786,7 @@ index 00000000..310ee0a5
 +        return false;
 +      }
 +      if (!i::compiler::TurbolightAot::Install(
-+              engine, i::Cast<i::JSFunction>(receiver), code, true, &error)) {
++              engine, i::Cast<i::JSFunction>(receiver), code, true, &error, image.frozen)) {
 +        isolate->ThrowError(
 +            String::NewFromUtf8(isolate, error.c_str()).ToLocalChecked());
 +        return false;
@@ -3493,7 +3807,7 @@ index 00000000..310ee0a5
 +  if (image.direct) {
 +    initializer = TurbolightInitializer(engine, module);
 +    if (!i::compiler::TurbolightAot::Install(
-+            engine, initializer, image.initializer, true, &error)) {
++            engine, initializer, image.initializer, true, &error, image.frozen)) {
 +      isolate->ThrowError(String::NewFromUtf8(isolate, error.c_str()).ToLocalChecked());
 +      return false;
 +    }
@@ -3541,7 +3855,7 @@ index 00000000..310ee0a5
 +}  // namespace v8
 +#endif  // V8_COMPILER_TURBOLIGHT_MODULE_H_
 diff --git a/src/d8/d8.cc b/src/d8/d8.cc
-index 330a6381..f8919766 100644
+index 330a6381..11b86129 100644
 --- a/src/d8/d8.cc
 +++ b/src/d8/d8.cc
 @@ -59,6 +59,11 @@
@@ -3572,7 +3886,23 @@ index 330a6381..f8919766 100644
    }
  
    Local<Module> GetModule(
-@@ -5168,6 +5178,180 @@ Local<FunctionTemplate> Shell::CreateNodeTemplates(
+@@ -3044,6 +3054,15 @@ MaybeLocal<Context> Shell::CreateRealm(
+                    DeserializeInternalFieldsCallback(), microtask_queue);
+   if (context.IsEmpty()) return MaybeLocal<Context>();
+   DCHECK(!try_catch.HasCaught());
++#ifdef TURBOLIGHT_HOST
++  if (std::getenv("TURBOLIGHT_FROZEN")) {
++    Context::Scope entered(context);
++    if (!FreezeTurbolightIntrinsics(context)) {
++      try_catch.ReThrow();
++      return {};
++    }
++  }
++#endif
+   InitializeModuleEmbedderData(context);
+ #ifdef V8_ENABLE_EXPERIMENTAL_MOCK_DOM
+   if (UseMockDOM()) mock_dom::InitializeContext(isolate, context);
+@@ -5168,6 +5187,180 @@ Local<FunctionTemplate> Shell::CreateNodeTemplates(
    return div_element;
  }
  
@@ -3753,7 +4083,7 @@ index 330a6381..f8919766 100644
  // Note: the result is cached per isolate (see GetOrCreateGlobalTemplate), so
  // it must not depend on the context or on state that changes after startup.
  Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
-@@ -5238,6 +5422,27 @@ Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
+@@ -5238,6 +5431,27 @@ Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
    }
    global_template->Set(isolate, "d8", Shell::CreateD8Template(isolate));
  
@@ -3781,7 +4111,18 @@ index 330a6381..f8919766 100644
    if (i::v8_flags.expose_async_hooks) {
      global_template->Set(isolate, "async_hooks",
                           Shell::CreateAsyncHookTemplate(isolate));
-@@ -7450,7 +7655,9 @@ void ReportFlagWarning(const char* format, ...) {
+@@ -5766,6 +5980,10 @@ MaybeLocal<Context> Shell::CreateEvaluationContext(Isolate* isolate) {
+   }
+   InitializeModuleEmbedderData(context);
+   Context::Scope scope(context);
++#ifdef TURBOLIGHT_HOST
++  if (std::getenv("TURBOLIGHT_FROZEN") &&
++      !FreezeTurbolightIntrinsics(context)) return {};
++#endif
+   if (options.include_arguments) {
+     const std::vector<const char*>& args = options.arguments;
+     int size = static_cast<int>(args.size());
+@@ -7450,7 +7668,9 @@ void ReportFlagWarning(const char* format, ...) {
  }  // namespace
  
  bool Shell::SetOptions(int argc, char* argv[]) {
@@ -3791,7 +4132,7 @@ index 330a6381..f8919766 100644
    options.d8_path = argv[0];
    bool disallow_unsafe_flags = false;
    bool disallow_developer_only_features = false;
-@@ -7755,7 +7962,9 @@ bool Shell::SetOptions(int argc, char* argv[]) {
+@@ -7755,7 +7975,9 @@ bool Shell::SetOptions(int argc, char* argv[]) {
        "  -C        set the current working directory before executing "
        "subsequent files\n";
    using HelpOptions = i::FlagList::HelpOptions;
