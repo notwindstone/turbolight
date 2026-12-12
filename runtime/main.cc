@@ -1,0 +1,131 @@
+// Standalone image runner. No shell, flags from argv, or compiler entrypoints.
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "include/libplatform/libplatform.h"
+#include "include/v8.h"
+#include "src/compiler/turbolight-module.h"
+#include "src/objects/bytecode-array-inl.h"
+
+namespace {
+using namespace v8;
+using Clock = std::chrono::steady_clock;
+
+void ImportMeta(Local<Context> context, Local<Module> module, Local<Object> meta) {
+  auto* isolate = Isolate::GetCurrent();
+  auto source = i::Cast<i::SourceTextModule>(*Utils::OpenHandle(*module));
+  auto name = i::handle(source->GetScript()->name(),
+                        reinterpret_cast<i::Isolate*>(isolate));
+  meta->CreateDataProperty(context, String::NewFromUtf8Literal(isolate, "url"),
+                           Utils::ToLocal(name)).Check();
+}
+
+bool Run(Local<Context> context, int argc, char** argv, bool trace) {
+  auto* isolate = Isolate::GetCurrent();
+  auto* engine = reinterpret_cast<i::Isolate*>(isolate);
+  if (trace) std::fprintf(stderr, "flags=%08x\n", i::FlagList::Hash());
+  const auto start = Clock::now();
+  std::string path = std::filesystem::absolute(argv[0]).lexically_normal();
+  Local<String> name;
+  if (!String::NewFromUtf8(isolate, path.c_str()).ToLocal(&name)) return false;
+  ScriptOrigin origin(name, 0, 0, false, -1, Local<Value>(), false, false, true,
+                      PrimitiveArray::New(isolate, 0));
+  Local<Object> instance;
+  Local<Function> entry;
+  if (!InstantiateTurbolightImage(context, path, name, origin, &instance, &entry))
+    return false;
+  auto fn = i::Cast<i::JSFunction>(Utils::OpenHandle(*entry));
+  if (trace) {
+    std::fprintf(stderr, "load_us=%lld native=%d\n",
+                 static_cast<long long>(std::chrono::duration_cast<
+                     std::chrono::microseconds>(Clock::now() - start).count()),
+                 fn->HasAttachedOptimizedCode(engine));
+  }
+  std::vector<uint8_t> original;
+  if (trace) {
+    auto code = fn->shared()->GetBytecodeArray(engine);
+    for (int j = 0; j < code->length(); ++j) original.push_back(code->get(j));
+  }
+  // Each JSON argument array is another call on the same module instance.
+  for (int n = 1; n < argc || n == 1; ++n) {
+    HandleScope call_scope(isolate);
+    Local<String> json;
+    Local<Value> args;
+    if (!String::NewFromUtf8(isolate, n < argc ? argv[n] : "[]").ToLocal(&json) ||
+        !JSON::Parse(context, json).ToLocal(&args)) return false;
+    if (!args->IsArray() || args.As<Array>()->Length() > 65535) {
+      isolate->ThrowError("Expected a JSON array of entry arguments");
+      return false;
+    }
+    std::vector<Local<Value>> values(args.As<Array>()->Length());
+    for (uint32_t j = 0; j < values.size(); ++j) {
+      if (!args.As<Array>()->Get(context, j).ToLocal(&values[j])) return false;
+    }
+    Local<Value> result;
+    auto before = Clock::now();
+    if (!entry->Call(context, instance, static_cast<int>(values.size()),
+                     values.data()).ToLocal(&result)) return false;
+    if (trace) {
+      auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+          Clock::now() - before).count();
+      auto code = fn->shared()->GetBytecodeArray(engine);
+      bool same = original.size() == static_cast<size_t>(code->length());
+      for (int j = 0; same && j < code->length(); ++j) {
+        same = original[j] == code->get(j);
+      }
+      std::fprintf(stderr, "call_ns=%lld native=%d feedback=%d unchanged=%d\n",
+                   static_cast<long long>(elapsed),
+                   fn->HasAttachedOptimizedCode(engine), fn->has_feedback_vector(),
+                   same);
+    }
+    String::Utf8Value text(isolate, result);
+    if (!*text) return false;
+    std::puts(*text);
+  }
+  return true;
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  const bool trace = argc > 1 && std::string_view(argv[1]) == "--trace";
+  const int first = trace ? 2 : 1;
+  if (argc <= first) {
+    std::fprintf(stderr, "usage: tlrun [--trace] app.tli [JSON-array ...]\n");
+    return 2;
+  }
+  v8::V8::SetFlagsFromString("--no-sparkplug --no-maglev --no-turbofan "
+                             "--no-use-ic --no-concurrent-recompilation "
+                             "--regexp-interpret-all --sandbox-prohibit-insecure-mode");
+  if (!v8::V8::InitializeICUDefaultLocation(argv[0])) return 1;
+  v8::V8::InitializeExternalStartupData(argv[0]);
+  auto platform = v8::platform::NewDefaultPlatform();
+  v8::V8::InitializePlatform(platform.get());
+  v8::V8::Initialize();
+  std::unique_ptr<v8::ArrayBuffer::Allocator> allocator(
+      v8::ArrayBuffer::Allocator::NewDefaultAllocator());
+  v8::Isolate::CreateParams params;
+  params.array_buffer_allocator = allocator.get();
+  auto* isolate = v8::Isolate::New(params);
+  bool ok;
+  {
+    v8::Isolate::Scope scope(isolate);
+    v8::HandleScope handles(isolate);
+    isolate->SetHostInitializeImportMetaObjectCallback(ImportMeta);
+    auto context = v8::Context::New(isolate);
+    v8::Context::Scope entered(context);
+    v8::TryCatch caught(isolate);
+    ok = Run(context, argc - first, argv + first, trace);
+    if (!ok && caught.HasCaught()) {
+      v8::String::Utf8Value error(isolate, caught.Exception());
+      std::fprintf(stderr, "%s\n", *error ? *error : "Application failed");
+    }
+  }
+  isolate->Dispose();
+  v8::V8::Dispose();
+  v8::V8::DisposePlatform();
+  return ok ? 0 : 1;
+}

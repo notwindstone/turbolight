@@ -133,9 +133,7 @@ compiled module. Preserve scope, module initialization and exception semantics.
 1. **Current prototype.** [The frontend](compiler/ts-hints/frontend.mjs)
    generates JS and a versioned source-level prediction table from one
    checked TS program. [The driver](compiler/ts-hints/compile.mjs) instantiates
-   a trusted factory in d8 and emits one cold closure. The runtime still
-   contains JIT and feedback machinery. The image runner disables all three
-   optimizing and baseline compilation tiers.
+   a trusted factory in the compiler host and emits one cold closure.
 2. **Bytecode binding in the prototype.** [The site mapper](compiler/ts-hints/sites.mjs)
    matches exact TypeScript source-map segments to the emitted JS syntax tree.
    The end of a binary expression's left operand identifies its operator even
@@ -162,8 +160,9 @@ compiled module. Preserve scope, module initialization and exception semantics.
    Tests cover relocation, independent instances, GC, changed shapes and
    deopt after visible writes. Multiple native functions sharing a module,
    static dependencies and inlined frame translations remain future work.
-4. **Separate deployment.** Split host and runtime builds, remove tiering
-   and profiling, then test dynamic code and native/interpreter transitions.
+4. **Separate deployment.** The x64 build produces a compiler host and a
+   separate runtime. Tests check the link map, dynamic JS, entry tier and
+   feedback state across deoptimization.
 5. **Extend escape analysis.** Gate the first scalar call specialization on
    differential tests for aliasing, side effects, GC and identity after deopt.
 
@@ -199,7 +198,7 @@ readable in the image.
 A separate build process creates the cache with the deployment flags because
 V8 checks them during deserialization. It never evaluates the module. The
 native emitter still executes the module and factory to discover the closure.
-The [d8 loader](v8/src/d8/d8.cc) validates the envelope and native header,
+The [shared loader](v8/src/compiler/turbolight-module.h) validates the envelope and native header,
 calls V8's deserializer directly, then evaluates the fresh module and invokes
 the factory with its saved arguments. Module, factory and target must already
 have bytecode. Incompatible caches fail without a source compilation retry.
@@ -215,6 +214,42 @@ The image test generates a separate cache for that case. Static imports and
 top-level await are currently rejected. No external JS, TS, source map,
 native sidecar or temporary extraction directory is required to run an image.
 
+## Deployment build
+
+[build_runtime.py](scripts/build_runtime.py) generates a second Ninja graph
+from the pinned Linux x64 release build. It reuses V8's generated headers,
+link inputs and compile options to preserve object layout and external
+reference indices. It recompiles the sources that need different behavior
+into a private build directory. Rebuild the base d8 target after changing
+shared engine sources or GN settings, then rerun the runtime build.
+
+* A build-only mksnapshot generates the deployment startup snapshot and
+  embedded builtins. The Ignition handlers omit embedded feedback writes.
+* `tlcompile` is a d8-based host with the optimizer, emitter and hint reader.
+  It uses the deployment builtins and snapshot so cached modules and native
+  references agree with the runner. Using the regular d8 snapshot or different
+  flags can invalidate an image. Recompile images from earlier milestones.
+* [tlrun](runtime/main.cc) is a standalone V8 embedder. Its link omits the
+  shell, TurboFan/Turboshaft compiler objects, Maglev, Sparkplug, the native
+  regexp backend, Liftoff, the optimizer dispatcher and the tiering manager.
+  [Compatibility functions](runtime/disabled.cc) retain the V8 interfaces
+  required by shared engine objects. Interrupts continue to service GC and
+  termination without scheduling optimization. Regular expressions run in
+  the interpreter. WebAssembly is unavailable.
+* The runner keeps closure cells and suppresses normal feedback-vector
+  allocation on initialization and tiering ticks. It supports dynamic eval
+  and Function through Ignition. Some ABI structures, IC handlers, compiler
+  interface stubs and V8 diagnostic code remain. The tests observe feedback
+  on the selected entry. They do not prove that every internal builtin or
+  exceptional path is free of feedback-related state.
+
+Deploy only `v8/out/x64.release/runtime/dist/` and the application image.
+Keep `tlrun`, `snapshot_blob.bin` and `icudtl.dat` together. The executable
+does not accept arbitrary V8 flags. The distribution currently targets
+Linux x64 with the same system library and CPU requirements as the build.
+It supports synchronous calls. It does not provide a module resolver or an
+asynchronous host event loop.
+
 ## Running the current compiler
 
 From the repository root with the patched d8 built, TypeScript installed
@@ -222,21 +257,20 @@ under `compiler/ts-hints` and the local Node toolchain available, choose a new
 output directory and run the following.
 
 ```sh
+python3 scripts/build_runtime.py
 node_bin=tools/node-v26.15.0-linux-x64/bin/node
 "$node_bin" compiler/ts-hints/compile.mjs benchmarks/milestone1/fixture.ts \
   makeMilestoneFixture run '[1.25]' build-m1
 scripts/run_image.sh build-m1/app.tli '[1000,0.01]'
 ```
 
-The runner invokes the stored entry once with the supplied JSON argument
-array. For repeated calls on the same state use the loader directly.
+Each JSON array specifies one call on the same instance. With no array,
+the runner calls the entry once without arguments. `--trace` writes timing,
+native tier, feedback-vector presence and a byte-for-byte comparison of the
+entry bytecode to stderr. Results go to stdout.
 
 ```sh
-v8/out/x64.release/d8 --no-sparkplug --no-maglev --no-turbofan -e '
-  const f = Turbolight.loadImage(arguments[0]);
-  print(f.run(1000, 0.01), f.outer.value, Turbolight.isOptimized(f.run));
-  print(f.run("5", 0.01), f.outer.value, Turbolight.isOptimized(f.run));
-' -- build-m1/app.tli
+scripts/run_image.sh --trace build-m1/app.tli '[1000,0.01]' '["5",0.01]' '[10,0.25]'
 ```
 
 The driver accepts a standalone TS module, exported factory name, own
@@ -263,7 +297,7 @@ collection, binding, image loading and deoptimization. Run `bash benchmarks/mile
 to compare the same emitted module in three fresh processes per engine.
 First-call timing covers one million loop iterations after loading. Each
 process then reports the median of seven ten-million-iteration calls. The
-script checks results and final state across engines and verifies the native
+script checks results and a final state-dependent call across engines and verifies the native
 tier after each AOT call. Execution timings exclude startup, build and load.
 The benchmark separately reports build wall time and image load time including
 initialization, relocation and native installation.

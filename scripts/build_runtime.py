@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Build a deployment executable from the pinned x64 release object graph.
+
+Use the host's exact ABI, GN compiler options and generated headers. Ninja
+tracks the runtime-specific objects separately. Never replace host objects.
+"""
+from pathlib import Path
+import os
+import shlex
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "v8/out/x64.release"
+os.chdir(OUT)
+dest = Path("runtime")
+dest.mkdir(exist_ok=True)
+base = "obj/v8_base_without_compiler/"
+lines = ["builddir = runtime", "rule compile", "  command = $cmd", "  description = CXX $out",
+         "  depfile = $out.d", "  deps = gcc", "rule run", "  command = $cmd",
+         "  description = BUILD $out"]
+
+
+def command(target):
+    return shlex.split(subprocess.check_output(
+        ["ninja", "-t", "commands", "-s", target], text=True))
+
+
+def edge(output, inputs, args, rule="run"):
+    lines.extend([f"build {output}: {rule} {' '.join(inputs)}",
+                  "  cmd = " + shlex.join(args).replace("$", "$$")])
+
+
+def compile_object(template, name, source=None):
+    args = command(template)
+    output = "runtime/" + name + ".o"
+    i = args.index("-c") + 1
+    args[i] = source or args[i]
+    args = [a.replace(template, output) for a in args]
+    args.append("-DTURBOLIGHT_HOST" if name == "host" else "-DTURBOLIGHT_RUNTIME")
+    edge(output, [args[i]], args, "compile")
+    return output
+
+
+overrides = {}
+for name in ("isolate", "compiler", "runtime-test", "baseline", "stack-guard",
+             "code-serializer", "js-function", "deoptimizer", "regexp", "wasm-js"):
+    obj = base + name + ".o"
+    overrides[obj] = compile_object(obj, name)
+csa = "obj/v8_initializers/code-stub-assembler.o"
+generator = compile_object(csa, "code-stub-assembler")
+
+
+def finish():
+    (dest / "build.ninja").write_text("\n".join(lines) + "\n")
+    result = subprocess.run(["ninja", "-f", "runtime/build.ninja", "-j", "2",
+                             *sys.argv[1:]])
+    sys.exit(result.returncode)
+
+
+def link(original, target, replace, extra=()):
+    # Read the explicit linker inputs, excluding GN's order-only dependencies.
+    rules = Path(f"obj/{original}.ninja").read_text().splitlines()
+    rule = next(l for l in rules if l.startswith(f"build ./{original}: link "))
+    inputs = rule.split(" |")[0].split()[3:]
+    inputs = [new for old in inputs if (new := replace(old))] + list(extra)
+    args = [a.replace("./" + original, target) for a in command(original)
+            if original != "d8" or a != "-rdynamic"]
+    rsp = Path(target + ".rsp")
+    content = " ".join(inputs)
+    if not rsp.exists() or rsp.read_text() != content:
+        rsp.write_text(content)
+    if target == "runtime/tlrun":
+        args += ["-Wl,--error-limit=0", "-Wl,-Map=runtime/tlrun.map"]
+    edge(target, inputs + [str(rsp)], args)
+
+
+# Embedded bytecode handlers are generated at build time. Use a separate
+# generator so the compiler host keeps its original profiling behavior.
+link("mksnapshot", "runtime/mksnapshot", lambda obj: generator if obj == csa else obj)
+snapshot = command("gen/embedded.S")
+snapshot = [{"./mksnapshot": "./runtime/mksnapshot", "gen/embedded.S": "runtime/embedded.S",
+             "snapshot_blob.bin": "runtime/snapshot_blob.bin"}.get(a, a) for a in snapshot]
+edge("runtime/icudtl.dat", ["icudtl.dat"], ["cp", "icudtl.dat", "runtime/icudtl.dat"])
+edge("runtime/embedded.S runtime/snapshot_blob.bin",
+     ["runtime/mksnapshot", "runtime/icudtl.dat"], snapshot)
+embedded = "obj/v8_snapshot/embedded.o"
+overrides[embedded] = compile_object(embedded, "embedded", "runtime/embedded.S")
+
+loader = compile_object("obj/v8_compiler/turbolight-aot.o", "loader")
+disabled = compile_object(base + "compiler.o", "disabled", "../../../runtime/disabled.cc")
+stub = compile_object(base + "compiler.o", "turbofan-disabled",
+                      "../../src/compiler/turbofan-disabled.cc")
+main = compile_object("obj/d8/d8.o", "main", "../../../runtime/main.cc")
+
+
+def deployment(obj):
+    if obj.startswith(("obj/d8/", "obj/v8_compiler/")):
+        return None
+    if obj.startswith(base):
+        name = Path(obj).stem
+        if name.startswith(("maglev-", "turbolev-", "baseline-", "liftoff-")):
+            if name != "maglev-safepoint-table":
+                return None
+        if name in {"maglev", "optimizing-compile-dispatcher", "tiering-manager", "regexp-macro-assembler-x64"}:
+            return None
+    return overrides.get(obj, obj)
+
+
+# The cache and native code must see the deployment read-only heap layout.
+# Build a full host against those same builtins. Do not ship this binary.
+host = compile_object("obj/d8/d8.o", "host")
+
+
+def host_object(obj):
+    if obj == "obj/d8/d8.o":
+        return host
+    if obj == embedded:
+        return overrides[embedded]
+    return obj
+
+
+link("d8", "runtime/tlcompile", host_object)
+link("d8", "runtime/tlrun", deployment, [loader, disabled, stub, main])
+# Only these files belong in the distribution directory.
+(dest / "dist").mkdir(exist_ok=True)
+for name in ("tlrun", "snapshot_blob.bin", "icudtl.dat"):
+    edge("runtime/dist/" + name, ["runtime/" + name],
+         ["cp", "runtime/" + name, "runtime/dist/" + name])
+finish()

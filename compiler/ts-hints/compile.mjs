@@ -17,7 +17,7 @@ if (!Array.isArray(args) || args.length > 65535) {
   throw new Error("Expected an array of up to 65535 factory arguments");
 }
 
-const d8 = fileURLToPath(new URL("../../v8/out/x64.release/d8", import.meta.url));
+const host = fileURLToPath(new URL("../../v8/out/x64.release/runtime/tlcompile", import.meta.url));
 const unit = compileUnit(input);
 const { javascript, sourceMap, ir } = unit;
 const sites = generatedSites(unit);
@@ -39,12 +39,13 @@ try {
   // V8 validates the runtime flag hash when deserializing. Build the eager
   // cache with the deployment flags, without running module initialization.
   const cache = path.join(dir, "module.cache");
-  execFileSync(d8, [
-    "--no-sparkplug", "--no-maglev", "--no-turbofan", "-e",
+  execFileSync(host, [
+    "--no-sparkplug", "--no-maglev", "--no-turbofan",
+    "--no-use-ic", "--no-concurrent-recompilation", "--regexp-interpret-all", "-e",
     "writeFile(arguments[1], Turbolight.cacheModule(read(arguments[0])));",
     "--", script, cache,
   ], { stdio: "inherit", env });
-  execFileSync(d8, [
+  execFileSync(host, [
     "--no-enable-lazy-source-positions", "--minimum-invocations-before-optimization=0", "--no-concurrent-recompilation",
     "--module", path.join(dir, "load.mjs"), "-e", `
       const [factory, member, args, output] = globalThis.arguments;

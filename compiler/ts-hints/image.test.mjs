@@ -10,8 +10,9 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "../..");
-const d8 = path.join(root, "v8/out/x64.release/d8");
-const flags = ["--no-sparkplug", "--no-maglev", "--no-turbofan"];
+const host = path.join(root, "v8/out/x64.release/runtime/tlcompile");
+const flags = ["--no-sparkplug", "--no-maglev", "--no-turbofan",
+    "--no-use-ic", "--no-concurrent-recompilation", "--regexp-interpret-all"];
 
 test("deploy a standalone image, reconstruct state and deopt into cached bytecode", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-image-"));
@@ -41,7 +42,7 @@ test("deploy a standalone image, reconstruct state and deopt into cached bytecod
     print(f.run(10, 0.25), f.outer.value);
     tier(false);
   `;
-  const run = args => execFileSync(d8, args, { cwd: dir, encoding: "utf8" });
+  const run = args => execFileSync(host, args, { cwd: dir, encoding: "utf8" });
   const expected = run(["--jitless", "--module", "build/load.mjs", "-e", exercise]);
   // Exposing gc changes the V8 cache tag. Produce matching test-only
   // bytecode while reusing exactly the same native section.
@@ -81,7 +82,7 @@ test("deploy a standalone image, reconstruct state and deopt into cached bytecod
 
   function reject(data, pattern, options = flags) {
     fs.writeFileSync(image, data);
-    const result = spawnSync(d8, [...options, "-e", "Turbolight.loadImage(arguments[0])",
+    const result = spawnSync(host, [...options, "-e", "Turbolight.loadImage(arguments[0])",
       "--", image], { cwd: dir, encoding: "utf8" });
     assert.equal(result.signal, null);
     assert.notEqual(result.status, 0);
@@ -108,7 +109,7 @@ test("incomplete or asynchronous module graphs are rejected at build time", () =
     ["import './missing.mjs';", /standalone module/],
     ["await 0;", /Top-level await/],
   ]) {
-    const result = spawnSync(d8, [...flags, "-e", "Turbolight.cacheModule(arguments[0])",
+    const result = spawnSync(host, [...flags, "-e", "Turbolight.cacheModule(arguments[0])",
       "--", source], { encoding: "utf8" });
     assert.equal(result.signal, null);
     assert.notEqual(result.status, 0);

@@ -6,6 +6,7 @@ root="$(cd -- "$here/../.." && pwd)"
 node="$root/tools/node-v26.15.0-linux-x64/bin/node"
 bun="$root/tools/bun-linux-x64/bun"
 d8="$root/v8/out/x64.release/d8"
+runner="$root/v8/out/x64.release/runtime/dist/tlrun"
 scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
 unset TURBOLIGHT_HINTS_FILE TURBOLIGHT_TRACE_HINTS
@@ -14,28 +15,19 @@ start_ns=$(date +%s%N)
 echo "AOT build $(( ($(date +%s%N) - start_ns) / 1000000 )) ms"
 cd "$scratch/build"
 cat > measure.js <<'JS'
-const native = globalThis.arguments?.[0];
-const beforeLoad = performance.now();
-const f = native ? Turbolight.loadImage(native) : globalThis.app.makeMilestoneFixture(1.25);
-const imageLoad = native ? (performance.now() - beforeLoad).toFixed(3) : "-";
-function checkTier() {
-  if (native && !Turbolight.isOptimized(f.run)) throw new Error("Lost native entry");
-}
-checkTier();
+const f = globalThis.app.makeMilestoneFixture(1.25);
 const start = performance.now();
 const first = f.run(1_000_000, 0.01);
 const cold = performance.now() - start;
-checkTier();
 let result;
 const times = [];
 for (let sample = 0; sample < 7; sample++) {
   const t = performance.now();
   result = f.run(10_000_000, 0.01);
   times.push(performance.now() - t);
-  checkTier();
 }
 times.sort((a, b) => a - b);
-console.log(imageLoad, cold.toFixed(3), times[3].toFixed(3), first, result, f.outer.value);
+console.log("-", cold.toFixed(3), times[3].toFixed(3), first, result, f.run(1, 0.25));
 JS
 
 cat > measure.mjs <<'JS'
@@ -43,8 +35,31 @@ import "./load.mjs";
 import "./measure.js";
 JS
 
+# Measure the real deployment executable. The last untimed call probes the
+# state carried across invocations, including a change in delta.
+cat > measure_runner.py <<'PYTHON'
+import re
+import statistics
+import subprocess
+import sys
+
+run = subprocess.run([sys.argv[1], "--trace", "app.tli", "[1000000,0.01]",
+                      *(["[10000000,0.01]"] * 7), "[1,0.25]"],
+                     capture_output=True, text=True)
+if run.returncode:
+    sys.exit(run.stderr)
+load = re.search(r"load_us=(\d+) native=1", run.stderr)
+times = [int(n) / 1e6 for n in re.findall(
+    r"call_ns=(\d+) native=1 feedback=0 unchanged=1", run.stderr)]
+values = run.stdout.splitlines()
+if not load or len(times) != 9 or len(values) != 9:
+    sys.exit("Unexpected runtime state: " + run.stderr)
+print(f"{int(load[1])/1000:.3f} {times[0]:.3f} {statistics.median(times[1:8]):.3f}",
+      values[0], values[7], values[8])
+PYTHON
+
 echo "Node $("$node" -v), Bun $("$bun" -v), $("$d8" --version)"
-echo "engine image_load_ms first_ms_1M median_ms_10M first_sum last_sum final_value"
+echo "engine image_load_ms first_ms_1M median_ms_10M first_sum last_sum state_probe"
 measure() {
   local label="$1" row
   shift
@@ -57,7 +72,7 @@ measure() {
   [[ "$values" == "$reference" ]] || { echo "Result mismatch" >&2; exit 1; }
 }
 for round in 1 2 3; do
-  measure AOT "$d8" --no-sparkplug --no-maglev --no-turbofan measure.js -- app.tli
+  measure AOT python3 measure_runner.py "$runner"
   measure d8 "$d8" --module measure.mjs
   measure Node "$node" measure.mjs
   measure Bun "$bun" measure.mjs

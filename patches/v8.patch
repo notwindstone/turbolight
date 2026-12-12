@@ -1,17 +1,18 @@
 diff --git a/BUILD.gn b/BUILD.gn
-index 066e2b89..d0d00845 100644
+index 066e2b89..b456461d 100644
 --- a/BUILD.gn
 +++ b/BUILD.gn
-@@ -4367,6 +4367,8 @@ v8_header_set("v8_internal_headers") {
+@@ -4367,6 +4367,9 @@ v8_header_set("v8_internal_headers") {
      "src/compiler/branch-elimination.h",
      "src/compiler/bytecode-analysis.h",
      "src/compiler/bytecode-graph-builder.h",
 +    "src/compiler/turbolight-aot.h",
 +    "src/compiler/turbolight-hints.h",
++    "src/compiler/turbolight-module.h",
      "src/compiler/bytecode-liveness-map.h",
      "src/compiler/checkpoint-elimination.h",
      "src/compiler/code-assembler-compilation-job.h",
-@@ -6030,6 +6032,8 @@ v8_compiler_sources = [
+@@ -6030,6 +6033,8 @@ v8_compiler_sources = [
    "src/compiler/branch-elimination.cc",
    "src/compiler/bytecode-analysis.cc",
    "src/compiler/bytecode-graph-builder.cc",
@@ -20,6 +21,19 @@ index 066e2b89..d0d00845 100644
    "src/compiler/bytecode-liveness-map.cc",
    "src/compiler/c-linkage.cc",
    "src/compiler/checkpoint-elimination.cc",
+diff --git a/src/baseline/baseline.cc b/src/baseline/baseline.cc
+index 3a88961d..31530fa8 100644
+--- a/src/baseline/baseline.cc
++++ b/src/baseline/baseline.cc
+@@ -7,7 +7,7 @@
+ #include "src/handles/maybe-handles.h"
+ #include "src/objects/shared-function-info-inl.h"
+ 
+-#ifdef V8_ENABLE_SPARKPLUG
++#if defined(V8_ENABLE_SPARKPLUG) && !defined(TURBOLIGHT_RUNTIME)
+ 
+ #include "src/baseline/baseline-assembler-inl.h"
+ #include "src/baseline/baseline-compiler.h"
 diff --git a/src/codegen/assembler.cc b/src/codegen/assembler.cc
 index 68debaf4..fed962aa 100644
 --- a/src/codegen/assembler.cc
@@ -42,6 +56,117 @@ index 68debaf4..fed962aa 100644
    options.enable_root_relative_access =
        !serializer && !generating_embedded_builtin;
    options.generating_embedded_builtin = generating_embedded_builtin;
+diff --git a/src/codegen/code-stub-assembler.cc b/src/codegen/code-stub-assembler.cc
+index 05f97d12..ae98f11b 100644
+--- a/src/codegen/code-stub-assembler.cc
++++ b/src/codegen/code-stub-assembler.cc
+@@ -13925,6 +13925,9 @@ template <typename Feedback>
+ void CodeStubAssembler::UpdateEmbeddedFeedback(
+     TNode<Smi> feedback, TNode<BytecodeArray> bytecode_array,
+     TNode<IntPtrT> feedback_offset) {
++#ifdef TURBOLIGHT_RUNTIME
++  return;  // Ignition bytecode is immutable in the deployment runtime.
++#else
+   Label end(this);
+ 
+   TNode<Uint8T> previous_feedback =
+@@ -13950,6 +13953,7 @@ void CodeStubAssembler::UpdateEmbeddedFeedback(
+   }
+ 
+   BIND(&end);
++#endif  // TURBOLIGHT_RUNTIME
+ }
+ 
+ template void CodeStubAssembler::UpdateEmbeddedFeedback<
+diff --git a/src/codegen/compiler.cc b/src/codegen/compiler.cc
+index 3a579c91..33ea8cdd 100644
+--- a/src/codegen/compiler.cc
++++ b/src/codegen/compiler.cc
+@@ -991,6 +991,7 @@ class OptimizedOSRCodeCache : public AllStatic {
+   }
+ };
+ 
++#ifndef TURBOLIGHT_RUNTIME
+ // Runs PrepareJob in the proper compilation scopes. Handles will be allocated
+ // in a persistent handle scope that is detached and handed off to the
+ // {compilation_info} after PrepareJob.
+@@ -1126,6 +1127,8 @@ bool CompileTurbofan_Concurrent(Isolate* isolate,
+   return true;
+ }
+ 
++#endif  // TURBOLIGHT_RUNTIME
++
+ enum class CompileResultBehavior {
+   // Default behavior, i.e. install the result, insert into caches, etc.
+   kDefault,
+@@ -1133,6 +1136,7 @@ enum class CompileResultBehavior {
+   kDiscardForTesting,
+ };
+ 
++#ifndef TURBOLIGHT_RUNTIME
+ bool ShouldOptimize(CodeKind code_kind,
+                     DirectHandle<SharedFunctionInfo> shared) {
+   DCHECK(CodeKindIsOptimizedJSFunction(code_kind));
+@@ -1191,7 +1195,7 @@ MaybeHandle<Code> CompileTurbofan(Isolate* isolate, Handle<JSFunction> function,
+   return {};
+ }
+ 
+-#ifdef V8_ENABLE_MAGLEV
++#if defined(V8_ENABLE_MAGLEV) && !defined(TURBOLIGHT_RUNTIME)
+ // TODO(v8:7700): Record maglev compilations better.
+ void RecordMaglevFunctionCompilation(Isolate* isolate,
+                                      DirectHandle<JSFunction> function,
+@@ -1242,7 +1246,7 @@ void AbortMaglevCompilationJob(Isolate* isolate,
+ MaybeHandle<Code> CompileMaglev(Isolate* isolate, Handle<JSFunction> function,
+                                 ConcurrencyMode mode, BytecodeOffset osr_offset,
+                                 CompileResultBehavior result_behavior) {
+-#ifdef V8_ENABLE_MAGLEV
++#if defined(V8_ENABLE_MAGLEV) && !defined(TURBOLIGHT_RUNTIME)
+   DCHECK(maglev::IsMaglevEnabled());
+   CHECK(result_behavior == CompileResultBehavior::kDefault);
+ 
+@@ -1319,10 +1323,15 @@ MaybeHandle<Code> CompileMaglev(Isolate* isolate, Handle<JSFunction> function,
+ #endif  // V8_ENABLE_MAGLEV
+ }
+ 
++#endif  // TURBOLIGHT_RUNTIME
++
+ MaybeHandle<Code> GetOrCompileOptimized(
+     Isolate* isolate, DirectHandle<JSFunction> function, ConcurrencyMode mode,
+     CodeKind code_kind, BytecodeOffset osr_offset = BytecodeOffset::None(),
+     CompileResultBehavior result_behavior = CompileResultBehavior::kDefault) {
++#ifdef TURBOLIGHT_RUNTIME
++  return {};
++#else
+   if (IsOSR(osr_offset)) {
+     function->TraceOptimizationStatus(
+         "^%s (osr %i)", CodeKindToString(code_kind), osr_offset.ToInt());
+@@ -1402,6 +1411,7 @@ MaybeHandle<Code> GetOrCompileOptimized(
+     return CompileMaglev(isolate, indirect_handle(function, isolate), mode,
+                          osr_offset, result_behavior);
+   }
++#endif  // TURBOLIGHT_RUNTIME
+ }
+ 
+ // When --stress-concurrent-inlining is enabled, spawn concurrent jobs in
+@@ -5162,7 +5172,7 @@ void Compiler::FinalizeTurbofanCompilationJob(TurbofanCompilationJob* job,
+ // static
+ void Compiler::DisposeMaglevCompilationJob(maglev::MaglevCompilationJob* job,
+                                            Isolate* isolate) {
+-#ifdef V8_ENABLE_MAGLEV
++#if defined(V8_ENABLE_MAGLEV) && !defined(TURBOLIGHT_RUNTIME)
+   DirectHandle<JSFunction> function = job->function();
+   CompilerTracer::TraceFlushedMaglevCompile(isolate, function, job->is_osr());
+   function->SetTieringInProgress(isolate, false, job->osr_offset());
+@@ -5172,7 +5182,7 @@ void Compiler::DisposeMaglevCompilationJob(maglev::MaglevCompilationJob* job,
+ // static
+ void Compiler::FinalizeMaglevCompilationJob(maglev::MaglevCompilationJob* job,
+                                             Isolate* isolate) {
+-#ifdef V8_ENABLE_MAGLEV
++#if defined(V8_ENABLE_MAGLEV) && !defined(TURBOLIGHT_RUNTIME)
+   VMState<COMPILER> state(isolate);
+ 
+   DirectHandle<JSFunction> function = job->function();
 diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
 index 2e589c6d..94038d93 100644
 --- a/src/compiler/bytecode-graph-builder.cc
@@ -632,10 +757,10 @@ index 8e22134c..377ba9e6 100644
      case ProcessedFeedback::kNamedAccess:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..53e36148
+index 00000000..0c632e0a
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,1538 @@
+@@ -0,0 +1,1564 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -699,6 +824,7 @@ index 00000000..53e36148
 +constexpr uint32_t kFormatVersion = 1;
 +constexpr uint32_t kArchX64 = 0x78363400u;
 +
++#ifndef TURBOLIGHT_RUNTIME
 +struct RecordedDependency {
 +  Address code_ptr;
 +  Handle<HeapObject> object;
@@ -707,6 +833,8 @@ index 00000000..53e36148
 +
 +thread_local bool g_is_emitting = false;
 +thread_local std::vector<RecordedDependency>* g_recorded_deps = nullptr;
++
++#endif  // TURBOLIGHT_RUNTIME
 +
 +uint64_t Fnv1a64(const uint8_t* data, size_t len) {
 +  uint64_t h = 14695981039346656037ULL;
@@ -731,6 +859,7 @@ index 00000000..53e36148
 +  return flags;
 +}
 +
++#ifndef TURBOLIGHT_RUNTIME
 +class BinaryWriter {
 + public:
 +  void WriteBytes(const void* data, size_t len) {
@@ -755,6 +884,8 @@ index 00000000..53e36148
 + private:
 +  std::vector<uint8_t> buf_;
 +};
++
++#endif  // TURBOLIGHT_RUNTIME
 +
 +class BinaryReader {
 + public:
@@ -794,6 +925,7 @@ index 00000000..53e36148
 +  size_t pos_;
 +};
 +
++#ifndef TURBOLIGHT_RUNTIME
 +// Bind only against the exact script and live function being compiled.
 +// A missing source position is a missed optimization, never an ordinal match.
 +bool BindSites(Isolate* isolate, Handle<SharedFunctionInfo> shared,
@@ -955,6 +1087,8 @@ index 00000000..53e36148
 +}
 +
 +
++#endif  // TURBOLIGHT_RUNTIME
++
 +enum class ObjectRefKind : uint8_t {
 +  kNativeContext = 0,
 +  kContextSlot = 1,
@@ -987,6 +1121,7 @@ index 00000000..53e36148
 +  std::vector<PropShapeDesc> props;
 +};
 +
++#ifndef TURBOLIGHT_RUNTIME
 +bool ExtractMapShape(Isolate* isolate, Tagged<Map> map, MapShapeDesc* out,
 +                     std::string* error_out) {
 +  if (map->is_dictionary_map() || map->is_deprecated()) {
@@ -1035,6 +1170,8 @@ index 00000000..53e36148
 +    w->WriteI32(p.field_index);
 +  }
 +}
++
++#endif  // TURBOLIGHT_RUNTIME
 +
 +bool ReadMapShape(BinaryReader* r, MapShapeDesc* s) {
 +  uint32_t count = 0;
@@ -1157,6 +1294,7 @@ index 00000000..53e36148
 +  return map;
 +}
 +
++#ifndef TURBOLIGHT_RUNTIME
 +bool TryFindReadOnlyRootIndex(Isolate* isolate, Tagged<Object> obj,
 +                              uint32_t* out_index) {
 +  for (RootIndex idx = RootIndex::kFirstReadOnlyRoot;
@@ -1247,6 +1385,8 @@ index 00000000..53e36148
 +  *error_out = "Unsupported HeapObject in AOT artifact";
 +  return false;
 +}
++
++#endif  // TURBOLIGHT_RUNTIME
 +
 +MaybeHandle<Object> DeserializeObjectRef(Isolate* isolate,
 +                                         Handle<JSFunction> function,
@@ -1380,6 +1520,7 @@ index 00000000..53e36148
 +                 static_cast<size_t>(end - start));
 +}
 +
++#ifndef TURBOLIGHT_RUNTIME
 +bool FindExternalReferenceIndex(Isolate* isolate, Address addr,
 +                                uint32_t* out_index) {
 +  ExternalReferenceTable* table = isolate->external_reference_table();
@@ -1392,8 +1533,11 @@ index 00000000..53e36148
 +  return false;
 +}
 +
++#endif  // TURBOLIGHT_RUNTIME
++
 +}  // namespace
 +
++#ifndef TURBOLIGHT_RUNTIME
 +bool TurbolightAot::IsEmitting() { return g_is_emitting; }
 +
 +void TurbolightAot::RecordEmittedDependency(Isolate* isolate, Handle<Code> code,
@@ -1649,6 +1793,10 @@ index 00000000..53e36148
 +  return true;
 +}
 +
++#else
++bool TurbolightAot::IsEmitting() { return false; }
++#endif  // TURBOLIGHT_RUNTIME
++
 +namespace {
 +
 +bool CheckNativeHeader(BinaryReader& r, std::string* error_out) {
@@ -1724,6 +1872,7 @@ index 00000000..53e36148
 +  return CheckNativeHeader(header, error_out);
 +}
 +
++#ifndef TURBOLIGHT_RUNTIME
 +bool TurbolightAot::LoadAotArtifact(Isolate* isolate,
 +                                    Handle<JSFunction> function,
 +                                    const std::string& path,
@@ -1749,6 +1898,8 @@ index 00000000..53e36148
 +
 +  return Install(isolate, function, bytes, false, error_out);
 +}
++
++#endif  // TURBOLIGHT_RUNTIME
 +
 +bool TurbolightAot::Install(Isolate* isolate, Handle<JSFunction> function,
 +                            const std::vector<uint8_t>& bytes,
@@ -2727,22 +2878,155 @@ index 00000000..4fc2a0ec
 +}  // namespace v8
 +
 +#endif  // V8_COMPILER_TURBOLIGHT_HINTS_H_
+diff --git a/src/compiler/turbolight-module.h b/src/compiler/turbolight-module.h
+new file mode 100644
+index 00000000..78a61de8
+--- /dev/null
++++ b/src/compiler/turbolight-module.h
+@@ -0,0 +1,126 @@
++// Shared by the build-side d8 test harness and the standalone runner.
++#ifndef V8_COMPILER_TURBOLIGHT_MODULE_H_
++#define V8_COMPILER_TURBOLIGHT_MODULE_H_
++
++#include "src/api/api-inl.h"
++#include "src/compiler/turbolight-aot.h"
++#include "src/objects/js-function-inl.h"
++#include "src/objects/source-text-module-inl.h"
++#include "src/snapshot/code-serializer.h"
++
++namespace v8 {
++
++inline bool InstantiateTurbolightImage(Local<Context> context,
++                                       const std::string& specifier,
++                                       Local<String> name, ScriptOrigin origin,
++                                       Local<Object>* instance_out,
++                                       Local<Function>* target_out) {
++  Isolate* isolate = Isolate::GetCurrent();
++  auto* engine = reinterpret_cast<i::Isolate*>(isolate);
++  i::compiler::TurbolightImage image;
++  std::string error;
++  if (!image.Read(specifier, &error)) {
++    isolate->ThrowError(
++        String::NewFromUtf8(isolate, error.c_str()).ToLocalChecked());
++    return false;
++  }
++  auto decode = [isolate](const std::string& data, Local<String>* out) {
++    return String::NewFromUtf8(isolate, data.data(), NewStringType::kNormal,
++                               static_cast<int>(data.size())).ToLocal(out);
++  };
++  Local<String> source, factory, member, json;
++  if (!decode(image.source, &source) || !decode(image.factory, &factory) ||
++      !decode(image.member, &member) || !decode(image.arguments, &json)) return false;
++  Local<Value> args;
++  if (!JSON::Parse(context, json).ToLocal(&args)) return false;
++  if (!args->IsArray() || args.As<Array>()->Length() > 65535) {
++    isolate->ThrowError("Invalid Turbolight factory arguments");
++    return false;
++  }
++
++  // Deserialize directly. CompileModule with kConsumeCodeCache can silently
++  // reparse rejected images, which would mask a broken deployment artifact.
++  i::ScriptDetails details(Utils::OpenHandle(*name), origin.Options());
++  details.host_defined_options = Utils::OpenHandle(*origin.GetHostDefinedOptions());
++  i::AlignedCachedData cache(image.bytecode.data(),
++                             static_cast<int>(image.bytecode.size()));
++  i::DirectHandle<i::SharedFunctionInfo> shared;
++  if (!i::CodeSerializer::Deserialize(engine, &cache,
++                                      Utils::OpenDirectHandle(*source), details)
++           .ToHandle(&shared) || !shared->HasBytecodeArray()) {
++    isolate->ThrowError("Incompatible Turbolight module bytecode");
++    return false;
++  }
++  Local<Module> module = Utils::ToLocal(
++      i::DirectHandle<i::Module>(engine->factory()->NewSourceTextModule(shared)));
++  if (module->GetModuleRequests()->Length() != 0) {
++    isolate->ThrowError("Unresolved dependencies in Turbolight image");
++    return false;
++  }
++  auto no_imports = [](Local<Context>, Local<String>, Local<FixedArray>,
++                       Local<Module>) -> MaybeLocal<Module> { return {}; };
++  if (!module->InstantiateModule(context, no_imports).FromMaybe(false)) return false;
++  if (module->IsGraphAsync()) {
++    isolate->ThrowError("Top-level await is unsupported in Turbolight images");
++    return false;
++  }
++  Local<Value> evaluation;
++  if (!module->Evaluate(context).ToLocal(&evaluation)) return false;
++  auto promise = evaluation.As<Promise>();
++  if (promise->State() == Promise::kRejected) {
++    promise->MarkAsHandled();
++    isolate->ThrowException(promise->Result());
++    return false;
++  }
++
++  Local<Object> exports = module->GetModuleNamespace().As<Object>();
++  Local<Value> make;
++  if (!exports->Get(context, factory).ToLocal(&make)) return false;
++  if (!make->IsFunction()) {
++    isolate->ThrowError("Missing Turbolight factory export");
++    return false;
++  }
++  auto factory_function = Utils::OpenHandle(*make.As<Function>());
++  if (!i::IsJSFunction(*factory_function) ||
++      !i::Cast<i::JSFunction>(*factory_function)->shared()->HasBytecodeArray()) {
++    isolate->ThrowError("Missing compiled Turbolight factory");
++    return false;
++  }
++  std::vector<Local<Value>> argv(args.As<Array>()->Length());
++  for (uint32_t j = 0; j < argv.size(); ++j) {
++    if (!args.As<Array>()->Get(context, j).ToLocal(&argv[j])) return false;
++  }
++  Local<Value> instance;
++  if (!make.As<Function>()->Call(context, exports, static_cast<int>(argv.size()),
++                                 argv.data()).ToLocal(&instance)) return false;
++  Local<Value> descriptor, target;
++  if (!instance->IsObject()) {
++    isolate->ThrowError("Turbolight factory must return an object");
++    return false;
++  }
++  if (!instance.As<Object>()->GetOwnPropertyDescriptor(context, member)
++           .ToLocal(&descriptor)) return false;
++  if (!descriptor->IsObject() ||
++      !descriptor.As<Object>()->Get(context, String::NewFromUtf8Literal(isolate, "value"))
++           .ToLocal(&target) || !target->IsFunction()) {
++    isolate->ThrowError("Missing Turbolight entry");
++    return false;
++  }
++  auto receiver = Utils::OpenHandle(*target.As<Function>());
++  if (!i::IsJSFunction(*receiver)) {
++    isolate->ThrowError("Invalid Turbolight entry");
++    return false;
++  }
++  if (!i::compiler::TurbolightAot::Install(
++          engine, i::Cast<i::JSFunction>(receiver), image.native, true, &error)) {
++    isolate->ThrowError(
++        String::NewFromUtf8(isolate, error.c_str()).ToLocalChecked());
++    return false;
++  }
++  *instance_out = instance.As<Object>();
++  *target_out = target.As<Function>();
++  return true;
++}
++
++}  // namespace v8
++#endif  // V8_COMPILER_TURBOLIGHT_MODULE_H_
 diff --git a/src/d8/d8.cc b/src/d8/d8.cc
-index 330a6381..8b93186f 100644
+index 330a6381..7572a55e 100644
 --- a/src/d8/d8.cc
 +++ b/src/d8/d8.cc
-@@ -59,6 +59,10 @@
+@@ -59,6 +59,11 @@
  #include "src/base/utils/random-number-generator.h"
  #include "src/codegen/compilation-cache.h"
  #include "src/codegen/compiler.h"
 +#include "src/compiler/turbolight-aot.h"
++#include "src/compiler/turbolight-module.h"
 +#include "src/objects/source-text-module-inl.h"
 +#include "src/objects/script-inl.h"
 +#include "src/objects/js-function-inl.h"
  #include "src/compiler-dispatcher/optimizing-compile-dispatcher.h"
  #include "src/d8/d8-console.h"
  #include "src/d8/d8-platforms.h"
-@@ -1022,8 +1026,13 @@ class ModuleEmbedderData {
+@@ -1022,8 +1027,13 @@ class ModuleEmbedderData {
    std::string GetModuleSpecifier(Local<Module> module) {
      Global<Module> global_module(isolate_, module);
      auto specifier_it = module_to_specifier_map.find(global_module);
@@ -2758,7 +3042,7 @@ index 330a6381..8b93186f 100644
    }
  
    Local<Module> GetModule(
-@@ -5168,6 +5177,259 @@ Local<FunctionTemplate> Shell::CreateNodeTemplates(
+@@ -5168,6 +5178,162 @@ Local<FunctionTemplate> Shell::CreateNodeTemplates(
    return div_element;
  }
  
@@ -2799,7 +3083,6 @@ index 330a6381..8b93186f 100644
 +
 +void TurbolightLoadImage(const FunctionCallbackInfo<Value>& info) {
 +  Isolate* isolate = info.GetIsolate();
-+  auto* engine = reinterpret_cast<i::Isolate*>(isolate);
 +  Local<Context> context = isolate->GetCurrentContext();
 +  const bool invoke = info.Data().As<Value>()->IsTrue();
 +  if (!info.Length() || !info[0]->IsString() || (!invoke && info.Length() != 1)) {
@@ -2808,115 +3091,19 @@ index 330a6381..8b93186f 100644
 +  }
 +  String::Utf8Value path(isolate, info[0]);
 +  if (!*path) return;
-+  i::compiler::TurbolightImage image;
-+  std::string error;
-+  if (!image.Read(*path, &error)) {
-+    isolate->ThrowError(
-+        String::NewFromUtf8(isolate, error.c_str()).ToLocalChecked());
-+    return;
-+  }
-+  auto decode = [isolate](const std::string& data, Local<String>* out) {
-+    return String::NewFromUtf8(isolate, data.data(), NewStringType::kNormal,
-+                               static_cast<int>(data.size())).ToLocal(out);
-+  };
-+  Local<String> source, factory, member, json;
-+  if (!decode(image.source, &source) || !decode(image.factory, &factory) ||
-+      !decode(image.member, &member) || !decode(image.arguments, &json)) return;
-+  Local<Value> args;
-+  if (!JSON::Parse(context, json).ToLocal(&args)) return;
-+  if (!args->IsArray() || args.As<Array>()->Length() > 65535) {
-+    isolate->ThrowError("Invalid Turbolight factory arguments");
-+    return;
-+  }
-+
-+  // Deserialize directly. CompileModule with kConsumeCodeCache can silently
-+  // reparse rejected images, which would mask a broken deployment artifact.
 +  const std::string specifier = NormalizePath(*path, GetWorkingDirectory());
 +  Local<String> name;
-+  if (!decode(specifier, &name)) return;
++  if (!String::NewFromUtf8(isolate, specifier.c_str()).ToLocal(&name)) return;
 +  auto origin = CreateScriptOrigin(isolate, name, ScriptType::kModule);
-+  i::ScriptDetails details(Utils::OpenHandle(*name), origin.Options());
-+  details.host_defined_options = Utils::OpenHandle(*origin.GetHostDefinedOptions());
-+  i::AlignedCachedData cache(image.bytecode.data(),
-+                             static_cast<int>(image.bytecode.size()));
-+  i::DirectHandle<i::SharedFunctionInfo> shared;
-+  if (!i::CodeSerializer::Deserialize(engine, &cache,
-+                                      Utils::OpenDirectHandle(*source), details)
-+           .ToHandle(&shared) || !shared->HasBytecodeArray()) {
-+    isolate->ThrowError("Incompatible Turbolight module bytecode");
-+    return;
-+  }
-+  Local<Module> module = Utils::ToLocal(
-+      i::DirectHandle<i::Module>(engine->factory()->NewSourceTextModule(shared)));
-+  if (module->GetModuleRequests()->Length() != 0) {
-+    isolate->ThrowError("Unresolved dependencies in Turbolight image");
-+    return;
-+  }
-+  auto no_imports = [](Local<Context>, Local<String>, Local<FixedArray>,
-+                       Local<Module>) -> MaybeLocal<Module> { return {}; };
-+  if (!module->InstantiateModule(context, no_imports).FromMaybe(false)) return;
-+  if (module->IsGraphAsync()) {
-+    isolate->ThrowError("Top-level await is unsupported in Turbolight images");
-+    return;
-+  }
-+  Local<Value> evaluation;
-+  if (!module->Evaluate(context).ToLocal(&evaluation)) return;
-+  auto promise = evaluation.As<Promise>();
-+  if (promise->State() == Promise::kRejected) {
-+    promise->MarkAsHandled();
-+    isolate->ThrowException(promise->Result());
-+    return;
-+  }
-+
-+  Local<Object> exports = module->GetModuleNamespace().As<Object>();
-+  Local<Value> make;
-+  if (!exports->Get(context, factory).ToLocal(&make)) return;
-+  if (!make->IsFunction()) {
-+    isolate->ThrowError("Missing Turbolight factory export");
-+    return;
-+  }
-+  auto factory_function = Utils::OpenHandle(*make.As<Function>());
-+  if (!i::IsJSFunction(*factory_function) ||
-+      !i::Cast<i::JSFunction>(*factory_function)->shared()->HasBytecodeArray()) {
-+    isolate->ThrowError("Missing compiled Turbolight factory");
-+    return;
-+  }
-+  std::vector<Local<Value>> argv(args.As<Array>()->Length());
-+  for (uint32_t j = 0; j < argv.size(); ++j) {
-+    if (!args.As<Array>()->Get(context, j).ToLocal(&argv[j])) return;
-+  }
-+  Local<Value> instance;
-+  if (!make.As<Function>()->Call(context, exports, static_cast<int>(argv.size()),
-+                                 argv.data()).ToLocal(&instance)) return;
-+  Local<Value> descriptor, target;
-+  if (!instance->IsObject()) {
-+    isolate->ThrowError("Turbolight factory must return an object");
-+    return;
-+  }
-+  if (!instance.As<Object>()->GetOwnPropertyDescriptor(context, member)
-+           .ToLocal(&descriptor)) return;
-+  if (!descriptor->IsObject() ||
-+      !descriptor.As<Object>()->Get(context, String::NewFromUtf8Literal(isolate, "value"))
-+           .ToLocal(&target) || !target->IsFunction()) {
-+    isolate->ThrowError("Missing Turbolight entry");
-+    return;
-+  }
-+  auto receiver = Utils::OpenHandle(*target.As<Function>());
-+  if (!i::IsJSFunction(*receiver)) {
-+    isolate->ThrowError("Invalid Turbolight entry");
-+    return;
-+  }
-+  if (!i::compiler::TurbolightAot::Install(
-+          engine, i::Cast<i::JSFunction>(receiver), image.native, true, &error)) {
-+    isolate->ThrowError(
-+        String::NewFromUtf8(isolate, error.c_str()).ToLocalChecked());
-+    return;
-+  }
++  Local<Object> instance;
++  Local<Function> target;
++  if (!InstantiateTurbolightImage(context, specifier, name, origin, &instance,
++                                   &target)) return;
 +  if (!invoke) {
 +    info.GetReturnValue().Set(instance);
 +    return;
 +  }
-+  argv.clear();
++  std::vector<Local<Value>> argv;
 +  for (int j = 1; j < info.Length(); ++j) argv.push_back(info[j]);
 +  Local<Value> result;
 +  if (target.As<Function>()->Call(context, instance, info.Length() - 1,
@@ -3018,7 +3205,7 @@ index 330a6381..8b93186f 100644
  // Note: the result is cached per isolate (see GetOrCreateGlobalTemplate), so
  // it must not depend on the context or on state that changes after startup.
  Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
-@@ -5238,6 +5500,27 @@ Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
+@@ -5238,6 +5404,27 @@ Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
    }
    global_template->Set(isolate, "d8", Shell::CreateD8Template(isolate));
  
@@ -3046,10 +3233,39 @@ index 330a6381..8b93186f 100644
    if (i::v8_flags.expose_async_hooks) {
      global_template->Set(isolate, "async_hooks",
                           Shell::CreateAsyncHookTemplate(isolate));
+@@ -7450,7 +7637,9 @@ void ReportFlagWarning(const char* format, ...) {
+ }  // namespace
+ 
+ bool Shell::SetOptions(int argc, char* argv[]) {
++#ifndef TURBOLIGHT_HOST
+   i::v8_flags.flag_processing_mode.Overwrite("abort-on-error");
++#endif
+   options.d8_path = argv[0];
+   bool disallow_unsafe_flags = false;
+   bool disallow_developer_only_features = false;
+@@ -7755,7 +7944,9 @@ bool Shell::SetOptions(int argc, char* argv[]) {
+       "  -C        set the current working directory before executing "
+       "subsequent files\n";
+   using HelpOptions = i::FlagList::HelpOptions;
++#ifndef TURBOLIGHT_HOST
+   i::v8_flags.is_standalone_d8_shell.Set(true);
++#endif
+   i::FlagList::SetFlagsFromCommandLine(&argc, argv, true,
+                                        HelpOptions(HelpOptions::kExit, usage));
+   i::FlagList::ResolveContradictionsWhenFuzzing();
 diff --git a/src/deoptimizer/deoptimizer.cc b/src/deoptimizer/deoptimizer.cc
-index 7f1e5b6d..fd7a1043 100644
+index 7f1e5b6d..093e71ad 100644
 --- a/src/deoptimizer/deoptimizer.cc
 +++ b/src/deoptimizer/deoptimizer.cc
+@@ -577,7 +577,7 @@ void DeoptimizeAllOptimizedCodeSatisfying(Isolate* isolate,
+     isolate->optimizing_compile_dispatcher()->WaitUntilCompilationJobsDone();
+     isolate->optimizing_compile_dispatcher()->InstallOptimizedFunctions();
+ 
+-#if V8_ENABLE_MAGLEV
++#if defined(V8_ENABLE_MAGLEV) && !defined(TURBOLIGHT_RUNTIME)
+     if (isolate->maglev_concurrent_dispatcher()->is_enabled()) {
+       isolate->maglev_concurrent_dispatcher()->AwaitCompileJobs();
+       isolate->maglev_concurrent_dispatcher()->FinalizeFinishedJobs();
 @@ -2021,9 +2021,12 @@ void Deoptimizer::DoComputeOutputFrames() {
          function_->SetTieringInProgress(isolate_, false);
          function_->SetInterruptBudget(isolate_, BudgetModification::kReset,
@@ -3082,6 +3298,135 @@ index 7f1e5b6d..fd7a1043 100644
  
    if (verbose_tracing_enabled()) {
      PrintF(trace_scope()->file(), "    -------------------------\n");
+diff --git a/src/execution/isolate.cc b/src/execution/isolate.cc
+index ca7ed67c..71cd77cf 100644
+--- a/src/execution/isolate.cc
++++ b/src/execution/isolate.cc
+@@ -5179,12 +5179,12 @@ void Isolate::Deinit() {
+   active_dynamic_regexp_result_vectors_.clear();
+ 
+   // Cancel all compiler tasks.
+-#ifdef V8_ENABLE_SPARKPLUG
++#if defined(V8_ENABLE_SPARKPLUG) && !defined(TURBOLIGHT_RUNTIME)
+   delete baseline_batch_compiler_;
+   baseline_batch_compiler_ = nullptr;
+ #endif  // V8_ENABLE_SPARKPLUG
+ 
+-#ifdef V8_ENABLE_MAGLEV
++#if defined(V8_ENABLE_MAGLEV) && !defined(TURBOLIGHT_RUNTIME)
+   delete maglev_concurrent_dispatcher_;
+   maglev_concurrent_dispatcher_ = nullptr;
+ #endif  // V8_ENABLE_MAGLEV
+@@ -6226,10 +6226,10 @@ bool Isolate::Init(SnapshotData* startup_snapshot_data,
+     lazy_compile_dispatcher_ = std::make_unique<LazyCompileDispatcher>(
+         this, V8::GetCurrentPlatform(), v8_flags.stack_size);
+   }
+-#ifdef V8_ENABLE_SPARKPLUG
++#if defined(V8_ENABLE_SPARKPLUG) && !defined(TURBOLIGHT_RUNTIME)
+   baseline_batch_compiler_ = new baseline::BaselineBatchCompiler(this);
+ #endif  // V8_ENABLE_SPARKPLUG
+-#ifdef V8_ENABLE_MAGLEV
++#if defined(V8_ENABLE_MAGLEV) && !defined(TURBOLIGHT_RUNTIME)
+   maglev_concurrent_dispatcher_ = new maglev::MaglevConcurrentDispatcher(this);
+ #endif  // V8_ENABLE_MAGLEV
+ 
+@@ -6836,7 +6836,7 @@ void Isolate::AbortConcurrentOptimization(BlockingBehavior behavior) {
+     DisallowGarbageCollection no_recursive_gc;
+     optimizing_compile_dispatcher()->Flush(behavior);
+   }
+-#ifdef V8_ENABLE_MAGLEV
++#if defined(V8_ENABLE_MAGLEV) && !defined(TURBOLIGHT_RUNTIME)
+   if (maglev_concurrent_dispatcher()->is_enabled()) {
+     DisallowGarbageCollection no_recursive_gc;
+     maglev_concurrent_dispatcher()->Flush(behavior);
+@@ -6848,7 +6848,7 @@ void Isolate::WaitForConcurrentOptimizationJobs() {
+   if (concurrent_recompilation_enabled()) {
+     optimizing_compile_dispatcher()->WaitUntilCompilationJobsDone();
+   }
+-#ifdef V8_ENABLE_MAGLEV
++#if defined(V8_ENABLE_MAGLEV) && !defined(TURBOLIGHT_RUNTIME)
+   if (maglev_concurrent_dispatcher()->is_enabled()) {
+     maglev_concurrent_dispatcher()->AwaitCompileJobs();
+   }
+diff --git a/src/execution/stack-guard.cc b/src/execution/stack-guard.cc
+index b0b9e9bd..d643cfad 100644
+--- a/src/execution/stack-guard.cc
++++ b/src/execution/stack-guard.cc
+@@ -379,7 +379,7 @@ Tagged<Object> StackGuard::HandleInterrupts(InterruptLevel level) {
+     isolate_->optimizing_compile_dispatcher()->InstallOptimizedFunctions();
+   }
+ 
+-#ifdef V8_ENABLE_SPARKPLUG
++#if defined(V8_ENABLE_SPARKPLUG) && !defined(TURBOLIGHT_RUNTIME)
+   if (TestAndClear(&interrupt_flags, INSTALL_BASELINE_CODE)) {
+     TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.compile"),
+                 "V8.FinalizeBaselineConcurrentCompilation");
+@@ -387,7 +387,7 @@ Tagged<Object> StackGuard::HandleInterrupts(InterruptLevel level) {
+   }
+ #endif  // V8_ENABLE_SPARKPLUG
+ 
+-#ifdef V8_ENABLE_MAGLEV
++#if defined(V8_ENABLE_MAGLEV) && !defined(TURBOLIGHT_RUNTIME)
+   if (TestAndClear(&interrupt_flags, INSTALL_MAGLEV_CODE)) {
+     TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.compile"),
+                 "V8.FinalizeMaglevConcurrentCompilation");
+diff --git a/src/objects/js-function.cc b/src/objects/js-function.cc
+index ccd150eb..bc553dca 100644
+--- a/src/objects/js-function.cc
++++ b/src/objects/js-function.cc
+@@ -739,6 +739,13 @@ void JSFunction::InitializeFeedbackCell(
+     Isolate* isolate, DirectHandle<JSFunction> function,
+     IsCompiledScope* is_compiled_scope,
+     bool reset_budget_for_feedback_allocation) {
++#ifdef TURBOLIGHT_RUNTIME
++  // Nested closures still need their cells, but never a profiling vector.
++  if (!function->has_closure_feedback_cell_array()) {
++    EnsureClosureFeedbackCellArray(isolate, function);
++  }
++  return;
++#else
+   if (function->has_feedback_vector()) {
+     CHECK_EQ(function->feedback_vector()->shared_function_info(),
+              function->shared());
+@@ -778,7 +785,7 @@ void JSFunction::InitializeFeedbackCell(
+   } else {
+     EnsureClosureFeedbackCellArray(isolate, function);
+   }
+-#ifdef V8_ENABLE_SPARKPLUG
++#if defined(V8_ENABLE_SPARKPLUG) && !defined(TURBOLIGHT_RUNTIME)
+   // TODO(jgruber): Unduplicate these conditions from tiering-manager.cc.
+   if (function->shared()->cached_tiering_decision() !=
+           CachedTieringDecision::kPending &&
+@@ -794,6 +801,7 @@ void JSFunction::InitializeFeedbackCell(
+     }
+   }
+ #endif  // V8_ENABLE_SPARKPLUG
++#endif  // TURBOLIGHT_RUNTIME
+ }
+ 
+ namespace {
+diff --git a/src/regexp/regexp.cc b/src/regexp/regexp.cc
+index 468ece55..bccc4208 100644
+--- a/src/regexp/regexp.cc
++++ b/src/regexp/regexp.cc
+@@ -1189,6 +1189,9 @@ namespace {
+ // Create the correct assembler for the architecture.
+ std::unique_ptr<regexp::RegExpMacroAssembler> CreateNativeMacroAssembler(
+     Isolate* isolate, Zone* zone, bool is_one_byte, int output_register_count) {
++#ifdef TURBOLIGHT_RUNTIME
++  UNREACHABLE();  // Runtime always uses the regexp interpreter.
++#else
+   std::unique_ptr<regexp::RegExpMacroAssembler> macro_assembler;
+   regexp::RegExpMacroAssembler::Mode mode =
+       is_one_byte ? regexp::RegExpMacroAssembler::LATIN1
+@@ -1236,6 +1239,7 @@ std::unique_ptr<regexp::RegExpMacroAssembler> CreateNativeMacroAssembler(
+ #endif  // V8_ENABLE_REGEXP_DIAGNOSTICS
+ 
+   return macro_assembler;
++#endif  // TURBOLIGHT_RUNTIME
+ }
+ 
+ void SetBacktrackAndExperimentalFallback(
 diff --git a/src/runtime/runtime-compiler.cc b/src/runtime/runtime-compiler.cc
 index 708d966f..0fc0a574 100644
 --- a/src/runtime/runtime-compiler.cc
@@ -3095,3 +3440,61 @@ index 708d966f..0fc0a574 100644
        !function->feedback_vector()->maybe_has_optimized_osr_code()) {
      return false;
    }
+diff --git a/src/runtime/runtime-test.cc b/src/runtime/runtime-test.cc
+index ec73e1f4..2bcfaa95 100644
+--- a/src/runtime/runtime-test.cc
++++ b/src/runtime/runtime-test.cc
+@@ -498,7 +498,7 @@ RUNTIME_FUNCTION(Runtime_CompileBaseline) {
+ // TODO(v8:7700): Remove this function once we no longer need it to measure
+ // maglev compile times. For normal tierup, OptimizeMaglevOnNextCall should be
+ // used instead.
+-#ifdef V8_ENABLE_MAGLEV
++#if defined(V8_ENABLE_MAGLEV) && !defined(TURBOLIGHT_RUNTIME)
+ RUNTIME_FUNCTION(Runtime_BenchMaglev) {
+   HandleScope scope(isolate);
+   DCHECK_EQ(args.length(), 2);
+@@ -598,7 +598,7 @@ RUNTIME_FUNCTION(Runtime_CurrentFrameIsTurbofan) {
+   return isolate->heap()->ToBoolean(it.frame()->is_turbofan());
+ }
+ 
+-#ifdef V8_ENABLE_MAGLEV
++#if defined(V8_ENABLE_MAGLEV) && !defined(TURBOLIGHT_RUNTIME)
+ RUNTIME_FUNCTION(Runtime_OptimizeMaglevOnNextCall) {
+   HandleScope scope(isolate);
+   return OptimizeFunctionOnNextCall(
+@@ -690,7 +690,7 @@ void FinalizeOptimization(Isolate* isolate) {
+   isolate->optimizing_compile_dispatcher()->InstallOptimizedFunctions();
+   isolate->optimizing_compile_dispatcher()->set_finalize(true);
+ 
+-#if V8_ENABLE_MAGLEV
++#if defined(V8_ENABLE_MAGLEV) && !defined(TURBOLIGHT_RUNTIME)
+   if (isolate->maglev_concurrent_dispatcher()->is_enabled()) {
+     isolate->maglev_concurrent_dispatcher()->FinalizeFinishedJobs();
+   }
+diff --git a/src/snapshot/code-serializer.cc b/src/snapshot/code-serializer.cc
+index 2fcbe5d2..f5045b5f 100644
+--- a/src/snapshot/code-serializer.cc
++++ b/src/snapshot/code-serializer.cc
+@@ -480,7 +480,7 @@ void FinalizeDeserialization(Isolate* isolate,
+   }
+ }
+ 
+-#ifdef V8_ENABLE_SPARKPLUG
++#if defined(V8_ENABLE_SPARKPLUG) && !defined(TURBOLIGHT_RUNTIME)
+ void BaselineBatchCompileIfSparkplugCompiled(Isolate* isolate,
+                                              Tagged<Script> script) {
+   // Here is main thread, we trigger early baseline compilation only in
+diff --git a/src/wasm/wasm-js.cc b/src/wasm/wasm-js.cc
+index d4173150..bb0388cb 100644
+--- a/src/wasm/wasm-js.cc
++++ b/src/wasm/wasm-js.cc
+@@ -3341,6 +3341,9 @@ void WasmJs::Install(Isolate* isolate) {
+   bool expose_wasm = !v8_flags.jitless ||
+                      v8_flags.correctness_fuzzer_suppressions ||
+                      v8_flags.wasm_jitless;
++#ifdef TURBOLIGHT_RUNTIME
++  expose_wasm = false;
++#endif
+   if (expose_wasm) {
+     DirectHandle<String> WebAssembly_string = v8_str(isolate, "WebAssembly");
+     JSObject::AddProperty(isolate, global, WebAssembly_string, webassembly,
