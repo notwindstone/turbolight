@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import ts from "typescript";
+import { analyzeEscapes } from "./escape.mjs";
 import { builtinSummary } from "./builtins.mjs";
 
 const operations = new Map([
@@ -165,6 +166,7 @@ export function compileUnit(input) {
   }
   analyze(source);
   findFunctions(source);
+  analyzeEscapes(source, checker, ir, id, numeric);
   // Preserve generated positions when publishing under the driver's fixed name.
   javascript = javascript.replace(/\/\/# sourceMappingURL=.*$/, "//# sourceMappingURL=module.mjs.map");
   sourceMap.file = "module.mjs";

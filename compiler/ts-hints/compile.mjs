@@ -5,11 +5,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { compileUnit, reachableExports } from "./frontend.mjs";
 import { encodeImage } from "./image.mjs";
-import { generatedSites, encodeSites } from "./sites.mjs";
+import { prepareSites, encodeSites } from "./sites.mjs";
 
 const argv = process.argv.slice(2);
 const options = new Set();
-while (["--compat", "--frozen-intrinsics", "--explain"].includes(argv[0])) {
+while (["--compat", "--frozen-intrinsics", "--explain", "--no-inline", "--no-scalar-calls"].includes(argv[0])) {
   options.add(argv.shift());
 }
 const frozen = !options.has("--compat");
@@ -17,7 +17,7 @@ if (!frozen && options.has("--frozen-intrinsics")) throw new Error("Conflicting 
 const explain = options.has("--explain");
 const [input, factory, member, json, output, ...extra] = argv;
 if (!factory || !output || extra.length) {
-  console.error("Usage: compile.mjs [--compat|--frozen-intrinsics] [--explain] <input.ts> <exported factory|--module> <entry[,helper...]> <JSON argument array> <new directory>");
+  console.error("Usage: compile.mjs [--compat|--frozen-intrinsics] [--explain] [--no-inline] [--no-scalar-calls] <input.ts> <exported factory|--module> <entry[,helper...]> <JSON argument array> <new directory>");
   process.exit(1);
 }
 const direct = factory === "--module";
@@ -33,10 +33,11 @@ if (direct && args.length) throw new Error("Module mode requires []");
 
 const host = fileURLToPath(new URL("../../v8/out/x64.release/runtime/tlcompile", import.meta.url));
 const unit = compileUnit(input);
-const { javascript, sourceMap, ir } = unit;
+const { sourceMap, ir } = unit;
 if (direct) names = reachableExports(ir, names);
+const { sites, calls } = prepareSites(unit, names, direct && !options.has("--no-scalar-calls"));
+const { javascript } = unit;
 if (names.length > 4096) throw new Error("Too many native functions");
-const sites = generatedSites(unit);
 const dir = path.resolve(output);
 fs.mkdirSync(dir);
 const script = path.join(dir, "module.mjs");
@@ -48,8 +49,8 @@ try {
   // Keep the harness separate so all engines execute the exact emitted module.
   fs.writeFileSync(path.join(dir, "load.mjs"),
     'import * as app from "./module.mjs";\nglobalThis.app = app;\n');
-  fs.writeFileSync(path.join(dir, "module.ir.json"), JSON.stringify({ ...ir, frozenIntrinsics: frozen, nativeEntries: names, generatedSites: sites }, null, 2) + "\n");
-  fs.writeFileSync(bindings, encodeSites(javascript, sites));
+  fs.writeFileSync(path.join(dir, "module.ir.json"), JSON.stringify({ ...ir, frozenIntrinsics: frozen, nativeEntries: names, generatedSites: sites, generatedScalarCalls: calls }, null, 2) + "\n");
+  fs.writeFileSync(bindings, encodeSites(javascript, sites, calls));
   const env = { ...process.env, TURBOLIGHT_SITES_FILE: bindings };
   delete env.TURBOLIGHT_HINTS_FILE;
   if (frozen) env.TURBOLIGHT_FROZEN = "1";
@@ -58,6 +59,9 @@ try {
   if (explain) {
     env.TURBOLIGHT_EXPLAIN = "1";
     console.error(`intrinsics=${frozen ? "frozen" : "compatible"} entries=${names.join(",")}`);
+    for (const a of ir.allocations) {
+      console.error(`allocation=${a.span.join("..")} scalar=${a.reason ?? a.entry ?? "disabled"}`);
+    }
     for (const { target, span, requires } of ir.builtinCalls) {
       console.error(`candidate=${target} span=${span.join("..")} requires=${requires.join(",")}`);
     }
@@ -73,7 +77,7 @@ try {
   ], { stdio: "inherit", env });
   execFileSync(host, [
     "--no-enable-lazy-source-positions", "--minimum-invocations-before-optimization=0", "--no-concurrent-recompilation",
-    ...(direct ? [] : ["--no-turbo-inlining"]),
+    ...(direct && !options.has("--no-inline") ? [] : ["--no-turbo-inlining"]),
     ...(direct ? [] : ["--module", path.join(dir, "load.mjs")]), "-e", `
       const [source, factory, names, args, output] = globalThis.arguments;
       if (factory && !Object.hasOwn(app, factory)) throw new Error("Missing factory export");

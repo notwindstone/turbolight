@@ -84,3 +84,54 @@ test("builtin summaries distinguish shadowed globals and conditional array effec
   assert.equal(map.retains, "unknown");
   assert.ok(map.callbackExposes.includes("receiver"));
 });
+
+test("escape summaries propagate through aliases and recursive calls", t => {
+  const { ir } = compileUnit(source(t, `
+    type P = { x: number };
+    let saved: P;
+    export function first(p: P, n: number): number {
+      const q = p;
+      return n ? second(q, n - 1) : q.x;
+    }
+    function second(p: P, n: number): number {
+      saved = p;
+      p.x++;
+      return first(p, n);
+    }
+    export function run(n: number) { return first({x: n}, n); }
+    function capture(p: P) { return () => p.x; }
+    function identity(p: P) { return p === saved; }
+    function forward(p: P) { return p; }
+    function fail(p: P) { throw p; }
+    function opaque(p: P, f: (p: P) => void) { f(p); }
+  `));
+  const summary = name => ir.functions.find(f => f.name === name).parameters[0];
+  for (const info of [summary("first"), summary("second"), ir.allocations[0]]) {
+    assert.deepEqual(info.reads, ["x"]);
+    assert.deepEqual(info.writes, ["x"]);
+    assert.deepEqual(info.effects, ["publish"]);
+  }
+  assert.equal(ir.allocations[0].reason, "publish");
+  for (const [fn, effect] of Object.entries({ capture: "capture", identity: "identity",
+    forward: "return", fail: "throw", opaque: "unknown-call" }))
+    assert.deepEqual(summary(fn).effects, [effect]);
+});
+
+test("observable objects and open helper expressions keep ordinary calls", t => {
+  const { ir } = compileUnit(source(t, `
+    type P = { x: number };
+    let bias = 1;
+    export function mutate(p: P) { return p.x++; }
+    export function read(p: P) { return p.x; }
+    export function open(p: P) { return p.x + bias; }
+    export function run(x: number) {
+      const p = { x: x };
+      const a = read(p) + read(p);
+      const q = { x: x };
+      const b = { q };
+      return mutate({x: x}) + open({x: x}) + read(q) + a + b.q.x;
+    }
+  `));
+  assert.deepEqual(ir.allocations.map(a => a.reason),
+    ["not-single-call", "unknown", "not-single-call", "mutation", "unsupported-expression"]);
+});

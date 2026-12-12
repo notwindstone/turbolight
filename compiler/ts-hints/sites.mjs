@@ -3,7 +3,7 @@ import ts from "typescript";
 
 // Match exact source-map segments. Operators usually have no segment of
 // their own, but the end of their left operand does, even without whitespace.
-export function generatedSites({ ir, javascript, sourceMap }) {
+export function generatedSites({ ir, javascript, sourceMap }, ends = new Map(), synthetic = new Set()) {
   if (ir.version !== 1) throw new Error("Unsupported frontend IR version");
   const map = new SourceMap(sourceMap);
   const js = ts.createSourceFile("module.mjs", javascript, ts.ScriptTarget.ESNext, true, ts.ScriptKind.JS);
@@ -31,11 +31,20 @@ export function generatedSites({ ir, javascript, sourceMap }) {
       if (ts.isFunctionDeclaration(node) && node.body) {
         const fn = functions.get(original(node.end));
         if (fn && node.name?.text === fn.name) {
+          ends.set(fn.id, node.end);
           scope = makeScope(node.end, fn.sites);
+        } else if (synthetic.has(node.name?.text)) {
+          ends.set(node.name.text, node.end);
+          scope = { end: node.end, scalar: true };
         }
       }
     }
     function bind(kind, anchor, pos, key) {
+      if (scope.scalar) {
+        const operation = { "+": "Add", "-": "Sub", "*": "Mul", "/": "Div" }[javascript[pos]];
+        if (kind === "binary" && operation) result.push({ end: scope.end, pos, operation });
+        return;
+      }
       const site = scope.sites.get(kind + ":" + original(anchor));
       if (!site || (site.key && site.key !== key)) return;
       let operation;
@@ -70,8 +79,8 @@ export function generatedSites({ ir, javascript, sourceMap }) {
 
 // Little-endian, length-prefixed build input. The exact module text prevents
 // accidentally applying positions to a different script in the same isolate.
-export function encodeSites(javascript, sites) {
-  const chunks = [Buffer.from("TLS1")];
+export function encodeSites(javascript, sites, calls = []) {
+  const chunks = [Buffer.from(calls.length ? "TLS2" : "TLS1")];
   function u32(n) {
     const bytes = Buffer.alloc(4);
     bytes.writeUInt32LE(n);
@@ -89,5 +98,61 @@ export function encodeSites(javascript, sites) {
     u32(pos);
     string(operation);
   }
+  if (calls.length) {
+    u32(calls.length);
+    for (const { end, pos, target, entry } of calls) {
+      u32(end);
+      u32(pos);
+      u32(target);
+      u32(entry);
+    }
+  }
   return Buffer.concat(chunks);
+}
+
+// Append sibling functions without shifting the original source-map segments.
+// Each field order has its own signature. Keep the public object-taking entry
+// and its bytecode intact for ordinary calls and deoptimization.
+export function prepareSites(unit, names, enabled) {
+  const { ir, javascript } = unit;
+  const selected = new Set(ir.exports.filter(e => names.includes(e.name)).map(e => e.id));
+  const entries = new Map();
+  const reserved = new Set(names);
+  function reserve(node) {
+    if (ts.isIdentifier(node) || ts.isStringLiteral(node)) reserved.add(node.text);
+    ts.forEachChild(node, reserve);
+  }
+  let code = "";
+  let serial = 0;
+  for (const a of ir.allocations) {
+    if (!enabled || !selected.has(a.caller)) continue;
+    const key = JSON.stringify([a.target, a.fields]);
+    if (!entries.has(key)) {
+      if (names.length >= 4096) {
+        a.reason = "entry-limit";
+        continue;
+      }
+      if (!entries.size) reserve(ts.createSourceFile("module.mjs", javascript, ts.ScriptTarget.ESNext));
+      let name;
+      do { name = "__tl_scalar_" + serial++; } while (reserved.has(name));
+      const params = a.fields.map((_, i) => "$" + i);
+      code += `export function ${name}(${params.join(", ")}) { return ${a.body}; }\n`;
+      entries.set(key, name);
+      names.push(name);
+    }
+    a.entry = entries.get(key);
+  }
+  if (code) unit.javascript = javascript.replace(/\/\/# sourceMappingURL=.*$/, match => code + match);
+  const ends = new Map();
+  const sites = generatedSites(unit, ends, new Set(entries.values()));
+  const calls = [];
+  for (const a of ir.allocations) {
+    if (!a.entry) continue;
+    const literal = sites.find(s => s.end === ends.get(a.caller) && s.span?.[0] === a.span[0] &&
+      s.operation === "literal:" + a.fields.join(","));
+    const target = ends.get(a.target), entry = ends.get(a.entry);
+    if (literal && target && entry) calls.push({ end: literal.end, pos: literal.pos, target, entry });
+    else a.reason = "unbound-site";
+  }
+  return { sites, calls };
 }

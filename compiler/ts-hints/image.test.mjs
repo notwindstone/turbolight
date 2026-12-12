@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { encodeImage } from "./image.mjs";
+import { encodeSites } from "./sites.mjs";
 import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -399,4 +400,78 @@ test("frozen startup contexts preserve late builtins and fresh realms", () => {
     const result = execFileSync(host, ["-e", script], { env: profile, encoding: "utf8" });
     assert.equal(result, expected + "\n" + expected + "\n");
   }
+});
+
+test("non-inlined scalar calls preserve field order, original entry and deopt state", t => {
+  const { run, diagnostics, ir, image } = compileFixture(t, `
+    let count = 0;
+    function next() { return ++count; }
+    export function score(p: {x: number, y: number}) { return p.x * 10 + p.y; }
+    export function run(x: number) {
+      const p = {y: next(), x: x};
+      const alias = p;
+      return score(alias);
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /scalar-call=score fields=2/);
+  assert.equal(ir.generatedScalarCalls.length, 1);
+  const result = run("[3]", '["4"]', "[5]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "31\n42\n53\n");
+  assert.match(result.stderr, /inlinees=0/);
+  assert.match(result.stderr, /call_ns=\d+ native=1 feedback=0 unchanged=1/);
+  assert.match(result.stderr, /call_ns=\d+ native=0 feedback=0 unchanged=1/);
+  const original = execFileSync(host, [...flags, "-e",
+    "print(Turbolight.loadImage(arguments[0]).score({x: 2, y: 1}))", "--", image],
+    { encoding: "utf8", env: frozenEnv });
+  assert.equal(original, "21\n");
+});
+
+test("replacing a scalar call target materializes the object for Ignition", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    type P = { x: number, y: number };
+    export function score(p: P) { return p.x + p.y; }
+    export function other(p: P) { return Object.keys(p).join() + p.x + p.y; }
+    export function run(x: number) {
+      const p = {x: x, y: 2};
+      if (x === 3) {
+        // @ts-expect-error Reassign the live JS binding.
+        score = other;
+      }
+      return score(p);
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /scalar-call=score fields=2/);
+  const result = run("[1]", "[3]", "[4]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "3\nx,y32\nx,y42\n");
+  assert.match(result.stderr, /native=0 feedback=0 unchanged=1/);
+});
+
+test("the non-inlined loop calls the scalar entry without allocating the pair", t => {
+  const fixture = fs.readFileSync(path.join(root, "benchmarks/escape/fixture.ts"), "utf8");
+  const { ir, image, run } = compileFixture(t, fixture, "--module", "run", ["--no-inline"]);
+  const dir = path.dirname(image);
+  const input = path.join(dir, "module.mjs");
+  const sites = path.join(dir, "sites");
+  fs.writeFileSync(sites, encodeSites(fs.readFileSync(input, "utf8"),
+    ir.generatedSites, ir.generatedScalarCalls));
+  // Check the final x64 caller. A redirect in the graph alone does not
+  // prove that TurboFan removed the allocation and its field stores.
+  const dump = execFileSync(host, ["--print-opt-code", "--no-turbo-inlining",
+    "--no-enable-lazy-source-positions", "--minimum-invocations-before-optimization=0",
+    "--no-concurrent-recompilation", "-e", `
+      const app = Turbolight.cacheModule(read(arguments[0]), arguments[1]);
+      Turbolight.emitAot(app.run, arguments[2]);
+    `, "--", input, path.join(dir, "init"), path.join(dir, "check")],
+    { encoding: "utf8", env: { ...frozenEnv, TURBOLIGHT_SITES_FILE: sites } });
+  const caller = dump.split("name = run\n")[1]?.split("--- End code ---")[0];
+  assert.ok(caller);
+  assert.match(caller, /JSFunction __tl_scalar_/);
+  assert.match(caller, /Inlined functions \(count = 0\)/);
+  assert.doesNotMatch(caller, /AllocateInYoungGeneration|CreateObjectLiteral|Map\[20\]/);
+  const result = run("[1000000,0.01]", '[5,"4"]');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "999.9566452385321\n44.997754044839584\n");
+  assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
 });

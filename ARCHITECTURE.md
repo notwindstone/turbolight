@@ -258,7 +258,10 @@ compiled module. Preserve scope, module initialization and exception semantics.
    little-endian binary table through `TURBOLIGHT_SITES_FILE`. Its TLS1 format
    contains the exact UTF-8 module text, record count, and records of function
    end, JS position and operation with optional property names. Integers and
-   string byte lengths are unsigned 32-bit values. The table is build input
+   string byte lengths are unsigned 32-bit values. TLS2 adds a count and
+   four u32s per scalar call plan (caller end, literal position, original
+   target end, scalar entry end). Positions use UTF-16 code units in the
+   generated module. The table is build input
    only. The driver deletes it after emission.
 
    V8 compiles Ignition bytecode with source positions before any call to the
@@ -281,8 +284,9 @@ compiled module. Preserve scope, module initialization and exception semantics.
 4. **Separate deployment.** The x64 build produces a compiler host and a
    separate runtime. Tests check the link map, dynamic JS, entry tier and
    feedback state across deoptimization.
-5. **Extend escape analysis.** Propagate conditional built-in effects across
-   calls, then specialize read-only scalar calls. Before enabling shared
+5. **Extend escape analysis.** The first implementation specializes read-only
+   numeric calls across a module function boundary. Next propagate conditional
+   built-in effects and handle more than one consumer. Before enabling shared
    stack storage, test coordinated deoptimization across separately compiled
    frames against Ignition. Cover alias identity, repeated publication,
    mutation, forced GC, exceptions, recursion and suspension.
@@ -357,6 +361,54 @@ creates a fresh instance with the image path as its runtime module origin.
   using its slot and source extent. A failed helper guard can retire the
   helper while its caller stays native. Build-time protector assumptions
   are declined so async code can use V8's Promise builtins in the new isolate.
+
+### Scalar calls across module functions
+
+The frontend records parameter summaries and literal uses in `module.ir.json`.
+It follows immutable local aliases and propagates reads, writes and possible
+escapes backwards along direct calls until the sets stop changing. A returned
+argument can expose the caller's object. A literal returned directly has its
+own allocation site. Summaries assume the declared target and describe uses
+of the object itself. They do not prove the absence of getters, nested aliases
+or effects from arbitrary JavaScript. Only the restricted case below changes
+code generation.
+
+In direct module mode the first specialization accepts one fresh literal
+with one to eight distinct named numeric fields and one use as the sole
+argument to an exported helper. The helper must return a closed expression
+over parameter fields, numeric constants and basic arithmetic. Mutation,
+identity tests, capture, publication, unknown callees and dynamic scope
+prevent this specialization. Use `--explain` to distinguish frontend plans
+and rejection reasons from actual `scalar-call` redirects in V8.
+
+The compiler appends an exported sibling per helper and field order. These
+extra names are currently visible on the generated module namespace. The
+original function and caller bytecode remain available. V8 verifies the
+literal and its ordered keys, tracks initialization values in the graph,
+checks the live target and guards the fields as numbers. The call checkpoint
+still describes the original argument. A failed target guard can reconstruct
+that object and resume the original call without repeating field initializers.
+The map used when allocating the literal and the map used for its field
+checks must share the same canonical broker reference for TurboFan to
+eliminate the allocation.
+
+This path uses ordinary tagged JS calls. Numbers can still be boxed. It
+requires neither shared stack objects nor a new GC protocol. The compiler
+can still inline the scalar entry. The x64 regression test disables inlining
+and inspects the final caller for both the separate call and the absence of
+the pair allocation.
+
+Run `bash benchmarks/milestone1/compare_native.sh` with these options on the
+same loop in `benchmarks/escape/fixture.ts`.
+
+| Option | AOT configuration |
+| --- | --- |
+| `--escape-control` | Ordinary object argument with inlining disabled |
+| `--escape` | Scalar arguments with inlining disabled |
+| `--escape-inline` | Scalar arguments with normal inlining |
+
+Node, Bun and d8 use their normal optimization policies in every run.
+Only the first two AOT rows isolate the effect of scalar calls.
 
 ### Inlining linked module functions
 

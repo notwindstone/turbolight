@@ -132,6 +132,8 @@ host_overrides = {
         base + "deoptimizer.o",
         "obj/v8_compiler/turbolight-aot.o",
         "obj/v8_compiler/pipeline.o",
+        "obj/v8_compiler/js-create-lowering.o",
+        "obj/v8_compiler/js-native-context-specialization.o",
         "obj/v8_compiler/compilation-dependencies.o",
         "obj/v8_compiler/bytecode-graph-builder.o",
         "obj/v8_compiler/js-generic-lowering.o",
