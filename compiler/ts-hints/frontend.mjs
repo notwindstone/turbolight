@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import ts from "typescript";
-import { analyzeEscapes } from "./escape.mjs";
+import { analyzeEscapes, numericField } from "./escape.mjs";
 import { builtinSummary } from "./builtins.mjs";
 
 const operations = new Map([
@@ -122,9 +122,7 @@ export function compileUnit(input) {
       }
       if (ts.isObjectLiteralExpression(node)) {
         ts.forEachChild(node, walk);
-        if (node.properties.length && node.properties.every(p =>
-          ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) &&
-          p.name.text !== "__proto__" && numeric(p.initializer))) {
+        if (node.properties.length && node.properties.every(p => numericField(p, numeric))) {
           sites.push({ kind: "allocation", anchor: node.getStart(source), span: span(node), fields: node.properties.map(p =>
             ({ name: p.name.text, span: span(p), prediction: "Double" })) });
         }

@@ -68,7 +68,12 @@ export function generatedSites({ ir, javascript, sourceMap }, ends = new Map(), 
       } else if (ts.isPropertyAccessExpression(node)) {
         bind("load", node.name.getStart(js), node.name.getStart(js), node.name.text);
       } else if (ts.isObjectLiteralExpression(node)) {
-        bind("allocation", node.getStart(js), node.getStart(js));
+        // Ignition attributes a directly returned literal to the return
+        // statement. Keep the literal anchor for the TypeScript source map.
+        let parent = node.parent;
+        while (ts.isParenthesizedExpression(parent)) parent = parent.parent;
+        const position = ts.isReturnStatement(parent) ? parent : node;
+        bind("allocation", node.getStart(js), position.getStart(js));
       }
     }
     ts.forEachChild(node, child => visit(child, scope));
@@ -80,7 +85,9 @@ export function generatedSites({ ir, javascript, sourceMap }, ends = new Map(), 
 // Little-endian, length-prefixed build input. The exact module text prevents
 // accidentally applying positions to a different script in the same isolate.
 export function encodeSites(javascript, sites, calls = []) {
-  const chunks = [Buffer.from(calls.some(c => c.program) ? "TLS3" : calls.length ? "TLS2" : "TLS1")];
+  const version = calls.some(c => c.result) ? "TLS4" :
+    calls.some(c => c.program) ? "TLS3" : calls.length ? "TLS2" : "TLS1";
+  const chunks = [Buffer.from(version)];
   function u32(n) {
     const bytes = Buffer.alloc(4);
     bytes.writeUInt32LE(n);
@@ -163,7 +170,16 @@ export function prepareSites(unit, names, enabled, unboxed = false) {
   if (enabled && unboxed) {
     for (const fn of ir.functions) {
       if (fn.numericLeaf && selected.has(fn.id) && ends.has(fn.id)) {
-        calls.push({ end: 0, pos: 0, target: ends.get(fn.id), entry: 0, ...fn.numericLeaf });
+        const target = ends.get(fn.id);
+        const { result } = fn.numericLeaf;
+        let pos = 0;
+        if (result) {
+          const literal = sites.find(s => s.end === target && s.span?.[0] === result.span[0] &&
+            s.operation === "literal:" + result.fields.join(","));
+          if (!literal) continue;
+          pos = literal.pos;
+        }
+        calls.push({ end: 0, pos, target, entry: 0, ...fn.numericLeaf });
       }
     }
   }

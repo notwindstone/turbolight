@@ -1,5 +1,13 @@
 import ts from "typescript";
 
+// Only own, statically named data properties have an ordered numeric layout.
+export function numericField(p, numeric) {
+  if (!ts.isPropertyAssignment(p) && !ts.isShorthandPropertyAssignment(p)) return;
+  if (!ts.isIdentifier(p.name) || p.name.text === "__proto__") return;
+  const value = ts.isPropertyAssignment(p) ? p.initializer : p.name;
+  if (numeric(value)) return value;
+}
+
 // Summaries describe uses of an object identity, not of values read from it.
 // Calls are conditional on the lexical target. Only a guarded edge can justify
 // changing generated code. Unsupported uses keep the original object.
@@ -147,7 +155,7 @@ export function analyzeEscapes(source, checker, ir, id, numeric) {
 
   const exported = new Set(ir.exports.map(e => e.id));
   // Only parameter reads, literals and arithmetic can run in a leaf.
-  function arithmetic(decl, indexOf) {
+  function arithmetic(root, indexOf) {
     // Emit a postfix sequence alongside the tagged sibling expression.
     // 0..7 select fields, 8 carries a binary64 constant, 9..12 combine two values.
     const program = [];
@@ -177,8 +185,8 @@ export function analyzeEscapes(source, checker, ir, id, numeric) {
         }
       }
     }
-    const body = expression(decl.body.statements[0].expression);
-    return { body, program: body && peak <= 6 && program.length <= 128 ? program : undefined };
+    const body = expression(root);
+    return { body, peak, program: body && peak <= 6 && program.length <= 128 ? program : undefined };
   }
 
   function singleReturn(decl) {
@@ -193,8 +201,26 @@ export function analyzeEscapes(source, checker, ir, id, numeric) {
           ts.isIdentifier(p.name) && p.name.text !== "this" && !p.initializer &&
           !p.dotDotDotToken && !p.questionToken && numeric(p.name))) continue;
     const bindings = params.map(p => symbol(p.name));
-    const { program } = arithmetic(decl, n => ts.isIdentifier(n) ? bindings.indexOf(symbol(n)) : -1);
-    if (program) fn.numericLeaf = { arity: params.length, program };
+    const indexOf = n => ts.isIdentifier(n) ? bindings.indexOf(symbol(n)) : -1;
+    const expression = decl.body.statements[0].expression;
+    const value = expression && ts.skipParentheses(expression);
+    if (value && ts.isObjectLiteralExpression(value)) {
+      if (value.properties.length !== 2) continue;
+      const initializers = value.properties.map(p => numericField(p, numeric));
+      if (initializers.some(v => !v)) continue;
+      const fields = value.properties.map(p => p.name.text);
+      if (fields[0] === fields[1]) continue;
+      // Leave the first value on the expression stack until both results
+      // are ready. The second expression can still read every input.
+      const [a, b] = initializers.map(v => arithmetic(v, indexOf));
+      if (!a.program || !b.program || b.peak + 1 > 6 ||
+          a.program.length + b.program.length > 128) continue;
+      fn.numericLeaf = { arity: params.length, program: [...a.program, ...b.program],
+        result: { fields, span: span(value) } };
+    } else {
+      const { program } = arithmetic(value, indexOf);
+      if (program) fn.numericLeaf = { arity: params.length, program };
+    }
   }
 
   ir.allocations = allocations.map(({ node, fn, info }) => {
@@ -213,8 +239,7 @@ export function analyzeEscapes(source, checker, ir, id, numeric) {
       return skip("unsupported-helper");
     const fields = [];
     for (const p of node.properties) {
-      if (!ts.isPropertyAssignment(p) || !ts.isIdentifier(p.name) ||
-          p.name.text === "__proto__" || fields.includes(p.name.text) || !numeric(p.initializer))
+      if (!numericField(p, numeric) || fields.includes(p.name.text))
         return skip("unsupported-fields");
       fields.push(p.name.text);
     }
@@ -222,7 +247,7 @@ export function analyzeEscapes(source, checker, ir, id, numeric) {
       return skip("unsupported-fields");
 
     const parameter = symbol(decl.parameters[0].name);
-    const { body, program } = arithmetic(decl, n =>
+    const { body, program } = arithmetic(decl.body.statements[0].expression, n =>
       ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) &&
       symbol(n.expression) === parameter && numeric(n) ? fields.indexOf(n.name.text) : -1);
     if (!body || !info.reads.size) return skip("unsupported-expression");

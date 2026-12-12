@@ -154,3 +154,20 @@ test("the private numeric ABI excludes JS effects and unbounded expressions", t 
   assert.deepEqual(program.map(op => typeof op === "string" ?
     Buffer.from(op, "hex").readDoubleLE() : op), [0, 1000, 11, 0.125, 9]);
 });
+
+test("return plans require a closed pair of own numeric data properties", t => {
+  const { ir } = compileUnit(source(t, `
+    let captured = 1;
+    export function direct(x: number, y: number) { return {y, x}; }
+    export function state(x: number) { return {a: x, b: captured}; }
+    export function getter(x: number) { return {a: x, get b() { return x; }}; }
+    export function key(x: number) { return {a: x, ["b"]: x}; }
+    export function triple(x: number) { return {a: x, b: x, c: x}; }
+    export function alias(x: number) { const p = {a: x, b: x}; return p; }
+    export function effect(x: number) { return {a: x, b: ++captured}; }
+  `));
+  const eligible = ir.functions.filter(f => f.numericLeaf?.result);
+  assert.deepEqual(eligible.map(f => f.name), ["direct"]);
+  assert.deepEqual(eligible[0].numericLeaf.program, [1, 0]);
+  assert.deepEqual(eligible[0].numericLeaf.result.fields, ["y", "x"]);
+});

@@ -132,6 +132,7 @@ host_overrides = {
         base + "deoptimizer.o",
         "obj/v8_compiler/turbolight-aot.o",
         "obj/v8_compiler/pipeline.o",
+        "obj/v8_compiler/simplified-lowering.o",
         "obj/v8_compiler/instruction-selector.o",
         "obj/v8_compiler/code-generator.o",
         "obj/v8_compiler/code-generator-x64.o",

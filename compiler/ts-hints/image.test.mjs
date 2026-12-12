@@ -244,20 +244,7 @@ test("the image writer rejects duplicate entries and mismatched initializers", (
     /function table/);
 });
 
-test("nested inline frames resume after the last visible effect", t => {
-  const { run, image } = compileFixture(t, `
-    let count = 0;
-    export function twice(n: number) { count++; return n * 2; }
-    export function middle(n: number) { return twice(n) + count; }
-    export function run(n: number) { return middle(n) + 10; }
-  `, "--module", "run");
-  const result = run("[4]", '["5"]', "[8]");
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stderr, /inlinees=2\b/);
-  assert.equal(result.stdout, "19\n22\n29\n");
-  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
-    .map(m => m[1]), ["1", "0", "0"]);
-
+function enableGcForImage(image) {
   // Change only the bytecode cache for the GC-enabled host. Retain the
   // original native bodies, positions and linked module recipe.
   const bytes = fs.readFileSync(image);
@@ -273,6 +260,23 @@ test("nested inline frames resume after the last visible effect", t => {
   const payload = Buffer.concat([bytes.subarray(0, offset), length, replacement,
     bytes.subarray(offset + 4 + bytes.readUInt32LE(offset), -32)]);
   fs.writeFileSync(image, Buffer.concat([payload, createHash("sha256").update(payload).digest()]));
+}
+
+test("nested inline frames resume after the last visible effect", t => {
+  const { run, image } = compileFixture(t, `
+    let count = 0;
+    export function twice(n: number) { count++; return n * 2; }
+    export function middle(n: number) { return twice(n) + count; }
+    export function run(n: number) { return middle(n) + 10; }
+  `, "--module", "run");
+  const result = run("[4]", '["5"]', "[8]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /inlinees=2\b/);
+  assert.equal(result.stdout, "19\n22\n29\n");
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
+    .map(m => m[1]), ["1", "0", "0"]);
+
+  enableGcForImage(image);
 
   // Only the caller's copy of the helper failed its guard.
   const tiers = execFileSync(host, [...flags, "--expose-gc", "-e", `
@@ -448,9 +452,10 @@ test("replacing a scalar call target materializes the object for Ignition", t =>
   assert.match(result.stderr, /native=0 feedback=0 unchanged=1/);
 });
 
-for (const abi of ["tagged", "unboxed"]) {
+for (const abi of ["tagged", "unboxed", "pair-return"]) {
   test(`non-inlined ${abi} calls eliminate the pair in machine code`, t => {
-    const fixture = fs.readFileSync(path.join(root, "benchmarks/escape/fixture.ts"), "utf8");
+    const dirName = abi === "pair-return" ? "returns" : "escape";
+    const fixture = fs.readFileSync(path.join(root, "benchmarks", dirName, "fixture.ts"), "utf8");
     const options = ["--no-inline"];
     if (abi === "tagged") options.push("--no-unboxed-calls");
     const { ir, image, run } = compileFixture(t, fixture, "--module", "run", options);
@@ -474,7 +479,7 @@ for (const abi of ["tagged", "unboxed"]) {
       assert.match(caller, /JSFunction __tl_scalar_/);
       assert.doesNotMatch(caller, /AllocateInYoungGeneration/);
     } else {
-      assert.deepEqual(ir.nativeEntries, ["run", "score"]);
+      assert.deepEqual(ir.nativeEntries, ["run", abi === "pair-return" ? "step" : "score"]);
       assert.doesNotMatch(caller, /JSFunction __tl_scalar_/);
       // Follow the relative call. The private callee reads xmm0 and xmm1,
       // performs double arithmetic and returns a double without a JS frame.
@@ -484,7 +489,13 @@ for (const abi of ["tagged", "unboxed"]) {
       const [dest] = destinations;
       const leaf = caller.split("\n" + dest + " ")[1]?.split("retl")[0];
       assert.ok(leaf);
-      assert.match(leaf, /xmm8,xmm0[\s\S]*mulsd[\s\S]*xmm9,xmm1[\s\S]*addsd[\s\S]*xmm0,xmm8/);
+      if (abi === "pair-return") {
+        assert.match(leaf, /mulsd[\s\S]*xmm0,xmm8[\s\S]*xmm1,xmm9/);
+        assert.doesNotMatch(leaf, /addsd/);
+        assert.match(caller, /addsd .*xmm[01],xmm[01]/);
+      } else {
+        assert.match(leaf, /xmm8,xmm0[\s\S]*mulsd[\s\S]*xmm9,xmm1[\s\S]*addsd[\s\S]*xmm0,xmm8/);
+      }
       assert.doesNotMatch(leaf, /call |push |Allocate/);
     }
     assert.match(caller, /Inlined functions \(count = 0\)/);
@@ -562,4 +573,88 @@ test("a numeric target is captured before arguments change its export", t => {
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "5\n1\n");
   assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
+});
+
+test("pair returns reconstruct both fields at a later deopt without replaying effects", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    let calls = 0;
+    export function split(x: number, y: number) {
+      return {b: y - x, a: x * 2 + y};
+    }
+    export function run(x: number, y: number, z: number) {
+      const pair = split(x, y);
+      ++calls;
+      const offset = z + 1;
+      return (pair.a * 100 + pair.b + calls) + offset;
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /unboxed-call=split f64=2 result=f64,f64/);
+  const result = run("[2,5,3]", '[4,7,"s"]', "[3,6,2]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "908\n1505s1\n1209\n");
+  assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
+});
+
+test("escaping pair results keep identity, order, freshness and mutable fields", t => {
+  const { run, diagnostics, image } = compileFixture(t, `
+    export function split(x: number) { return {z: x + 1, a: x / 2}; }
+    let saved: {z: number, a: number} | undefined;
+    export function run(x: number) {
+      const p = split(x);
+      const old = saved;
+      saved = p;
+      p.z = x + 2;
+      return Object.keys(saved).join() + ":" + saved.z + ":" + p.a + ":" +
+        (old === p) + ":" + old?.z;
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /unboxed-call=split f64=1 result=f64,f64/);
+  const result = run("[3]", "[6]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "z,a:5:1.5:false:undefined\nz,a:8:3:false:5\n");
+  assert.equal(result.stderr.match(/call_ns=\d+ native=1 feedback=0 unchanged=1/g)?.length, 2);
+  const original = execFileSync(host, [...flags, "-e",
+    "print(JSON.stringify(Turbolight.loadImage(arguments[0]).split(5)))", "--", image],
+    { encoding: "utf8", env: frozenEnv });
+  assert.equal(original, '{"z":6,"a":2.5}\n');
+  enableGcForImage(image);
+  const collected = execFileSync(host, [...flags, "--expose-gc", "-e", `
+    const app = Turbolight.loadImage(arguments[0]);
+    print(app.run(3));
+    gc();
+    print(app.run(6));
+    print(Turbolight.isOptimized(app.run));
+  `, "--", image], { env: frozenEnv, encoding: "utf8" });
+  assert.equal(collected, result.stdout + "true\n");
+});
+
+test("a dead return register is still clobbered across repeated calls", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    export function split(x: number, y: number) { return {a: y - x, b: x + y}; }
+    export function run(x: number, y: number) {
+      const first = split(x, y);
+      const second = split(y, x);
+      return first.a * 100 + second.b;
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.equal(diagnostics.match(/unboxed-call=split/g)?.length, 2);
+  const result = run("[2,5]", "[5,2]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "307\n-293\n");
+  assert.equal(result.stderr.match(/call_ns=\d+ native=1 feedback=0 unchanged=1/g)?.length, 2);
+});
+
+test("shorthand pair returns preserve signed zero and nonfinite numbers", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    export function point(x: number, y: number) { return ({y, x}); }
+    export function run(x: number, y: number) {
+      const pair = point(x, y / 0);
+      return String(1 / pair.x) + "," + pair.y;
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /unboxed-call=point f64=2 result=f64,f64/);
+  const result = run("[-0,1]", "[0,0]", "[4,-1]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "-Infinity,Infinity\nInfinity,NaN\n0.25,-Infinity\n");
+  assert.equal(result.stderr.match(/call_ns=\d+ native=1 feedback=0 unchanged=1/g)?.length, 3);
 });

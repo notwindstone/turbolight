@@ -64,8 +64,11 @@ try {
   if (explain) {
     env.TURBOLIGHT_EXPLAIN = "1";
     console.error(`intrinsics=${frozen ? "frozen" : "compatible"} entries=${names.join(",")}`);
+    const pairReturns = new Set(calls.filter(c => c.result).map(c => c.result.span[0]));
     for (const a of ir.allocations) {
-      console.error(`allocation=${a.span.join("..")} scalar=${a.reason ?? a.entry ?? (a.unboxed ? "f64" : "disabled")}`);
+      const mode = pairReturns.has(a.span[0]) ? "return-f64-pair" :
+        a.reason ?? a.entry ?? (a.unboxed ? "f64" : "disabled");
+      console.error(`allocation=${a.span.join("..")} scalar=${mode}`);
     }
     for (const { target, span, requires } of ir.builtinCalls) {
       console.error(`candidate=${target} span=${span.join("..")} requires=${requires.join(",")}`);

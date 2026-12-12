@@ -264,11 +264,15 @@ compiled module. Preserve scope, module initialization and exception semantics.
    generated module. TLS3 also permits an entry end of zero, followed by
    arity, instruction count and a bounded postfix arithmetic program. A zero
    caller end and position identify a numeric declaration by target end.
-   Otherwise the program applies to the validated literal at that position.
+   A nonzero caller end associates the program with an argument literal.
+   TLS4 reserves zero caller end with a positive position for a pair result.
+   The position identifies the return statement in the callee. Ignition
+   attributes its directly returned literal to that statement. V8 verifies
+   the literal opcode, field order and slot against the original bytecode.
    Opcodes 0 through 7 read arguments, 8 carries eight little-endian bytes
    of IEEE 754 binary64, and 9 through 12 add, subtract, multiply and divide.
-   The compiler checks argument indices, stack depth and the single result
-   before graph construction. The driver deletes this build input after
+   The compiler checks argument indices, stack depth and the expected
+   result count before graph construction. The driver deletes this build input after
    emission. The runtime image format is unchanged.
 
    V8 compiles Ignition bytecode with source positions before any call to the
@@ -426,8 +430,8 @@ result and scratch registers to the register allocator.
 
 The x64 backend emits a direct relative call to an out-of-line arithmetic
 function inside the caller's instruction stream. Arguments occupy xmm0
-through xmm7 in order, the result returns in xmm0, and xmm8 through xmm13
-provide temporary storage as needed. V8's reserved scratch register can
+through xmm7 in order. A scalar returns in xmm0 and a pair returns in xmm0
+and xmm1. Registers xmm8 through xmm13 provide temporary storage as needed. V8's reserved scratch register can
 load constants. The helper uses only a return address on the stack. It
 cannot allocate, throw, call JS, reach a safepoint or deoptimize. All guards
 and deoptimization metadata belong to the caller. A value returned to JS can
@@ -440,6 +444,34 @@ contain a copy of the helper. Relocating the caller preserves the relative
 offset. The assembly test follows that offset and checks for double arithmetic
 and a register return with zero inlinees.
 
+### Returning fresh objects in registers
+
+A numeric helper can directly return a fresh object with two distinct
+named numeric data properties. Both initializers must be closed arithmetic
+expressions over the numeric parameters or constants. Shorthand properties
+are supported. Returning an existing object, invoking a getter or reading
+captured state would require a different proof.
+
+For example, `step(x, delta)` can return
+`{ scaled: x * 0.99999, increment: delta }`. The private body evaluates both
+expressions before writing either return register, since both expressions
+may depend on the original arguments. The selector marks both registers as
+clobbered even when the caller uses only one field. The public JS entry
+continues to return a fresh object. Use `--explain` to check for
+`unboxed-call=step f64=2 result=f64,f64`.
+
+The caller projects the two doubles from the call. The graph builder
+models a normal JS object with the callee's validated literal map and
+mutable double fields. Field access specialization guards that map.
+TurboFan can then eliminate the object and its two boxes when they are
+only needed for local computation. Deoptimization after the call can
+reconstruct the fields from frame state without repeating earlier effects.
+If the object escapes, ordinary heap allocation in the caller preserves
+identity, key order and mutation across garbage collection. This path
+needs no stack-object pointers or shared frame storage.
+
+### Comparing calling conventions
+
 Run `bash benchmarks/milestone1/compare_native.sh` with these options.
 
 | Option | AOT configuration |
@@ -449,10 +481,13 @@ Run `bash benchmarks/milestone1/compare_native.sh` with these options.
 | `--escape` | Unboxed scalar arguments with inlining disabled |
 | `--escape-inline` | Scalar arguments with normal inlining |
 | `--module-unboxed` | Direct numeric arguments with inlining disabled |
+| `--returns-control` | Ordinary object return with inlining disabled |
+| `--returns` | Two Float64 results with inlining disabled |
+| `--returns-inline` | Object return with normal inlining |
 
-The first four options use `benchmarks/escape/fixture.ts`. The last uses
-`benchmarks/module/fixture.ts`. Node, Bun and d8 use their normal optimization
-policies in every run.
+The options use the corresponding fixture in `benchmarks/escape`,
+`benchmarks/module` or `benchmarks/returns`. Node, Bun and d8 use their
+normal optimization policies in every run.
 
 ### Inlining linked module functions
 
