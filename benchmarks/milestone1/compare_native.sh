@@ -39,7 +39,7 @@ start_ns=$(date +%s%N)
 "$node" "$root/compiler/ts-hints/compile.mjs" "${compile[@]}" "$scratch/build" 2>"$scratch/log" || { cat "$scratch/log" >&2; exit 1; }
 cat "$scratch/log" >&2
 case "${1:-}" in
-  --wide) grep -q '^aggregate-call=step .* stack-in=1 stack-out=1$' "$scratch/log" ;;
+  --wide) grep -q '^field-demand=100000001 parameters=2 results=2$' "$scratch/log" ;;
   --returns) grep -q '^unboxed-call=step f64=2 result=f64,f64$' "$scratch/log" ;;
   --escape) grep -q '^unboxed-call=score f64=2 ' "$scratch/log" ;;
   --escape-tagged) grep -q '^scalar-call=score fields=2 ' "$scratch/log" ;;

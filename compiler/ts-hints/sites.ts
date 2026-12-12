@@ -4,7 +4,7 @@ import type { AggregateLeaf, NumericLeaf, Site, Span, Unit } from "./ir.ts";
 
 type Scope = { end: number; sites: Map<string, Site | null> } | { end: number; scalar: true };
 type GeneratedSite = { end: number; pos: number; operation: string; span?: Span };
-type CallPlan = { end: number; pos: number; target: number; entry: number } & (
+type CallPlan = { demands?: { caller: number; mask: string }[]; end: number; pos: number; target: number; entry: number } & (
   | { program?: never; result?: never; inputs?: never }
   | NumericLeaf
   | (Omit<AggregateLeaf, "result"> & { result?: AggregateLeaf["result"]; arity?: number })
@@ -102,7 +102,7 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
 // Little-endian, length-prefixed build input. The exact module text prevents
 // accidentally applying positions to a different script in the same isolate.
 export function encodeSites(javascript: string, sites: GeneratedSite[], calls: CallPlan[] = []) {
-  const version = calls.some(c => c.inputs) ? "TLS5" : calls.some(c => c.result) ? "TLS4" :
+  const version = calls.some(c => c.demands?.length) ? "TLS6" : calls.some(c => c.inputs) ? "TLS5" : calls.some(c => c.result) ? "TLS4" :
     calls.some(c => c.program) ? "TLS3" : calls.length ? "TLS2" : "TLS1";
   const chunks = [Buffer.from(version)];
   function u32(n: number) {
@@ -145,6 +145,13 @@ export function encodeSites(javascript: string, sites: GeneratedSite[], calls: C
             chunks.push(Buffer.from(op, "hex"));
           } else u32(op);
         }
+        if (version === "TLS6" && call.inputs !== undefined) {
+          u32(call.demands?.length ?? 0);
+          for (const { caller, mask } of call.demands ?? []) {
+            u32(caller);
+            string(mask);
+          }
+        }
       }
     }
   }
@@ -154,7 +161,7 @@ export function encodeSites(javascript: string, sites: GeneratedSite[], calls: C
 // Append sibling functions without shifting the original source-map segments.
 // Each field order has its own signature. Keep the public object-taking entry
 // and its bytecode intact for ordinary calls and deoptimization.
-export function prepareSites(unit: Unit, names: string[], enabled: boolean, unboxed = false) {
+export function prepareSites(unit: Unit, names: string[], enabled: boolean, unboxed = false, prune = true) {
   const { ir, javascript } = unit;
   const selected = new Set(ir.exports.filter(e => names.includes(e.name)).map(e => e.id));
   const entries = new Map<string, string>();
@@ -205,7 +212,11 @@ export function prepareSites(unit: Unit, names: string[], enabled: boolean, unbo
           if (!literal) continue;
           pos = literal.pos;
         }
-        calls.push({ end: 0, pos, target, entry: 0, ...leaf });
+        const demands = prune && fn.resultDemand?.flatMap(({ caller, mask }) => {
+          const end = ends.get(caller);
+          return end && selected.has(caller) ? [{ caller: end, mask }] : [];
+        });
+        calls.push({ end: 0, pos, target, entry: 0, ...leaf, ...(demands && { demands }) });
       }
     }
   }

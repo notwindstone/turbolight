@@ -66,6 +66,7 @@ export interface FunctionIR extends Located {
   parameters: Summary[];
   numericLeaf?: NumericLeaf;
   aggregateLeaf?: AggregateLeaf;
+  resultDemand?: { caller: string; mask: string }[];
 }
 
 export type Allocation = Located & Summary & {

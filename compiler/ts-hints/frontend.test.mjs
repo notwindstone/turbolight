@@ -225,3 +225,17 @@ test("unknown values keep bytecode evaluation and dynamic shapes have no recipe"
   assert.equal(values[objects[0].fields[0]].op, "evaluate");
   assert.deepEqual(ir.allocations.map(a => a.object), [0, undefined, undefined, undefined]);
 });
+
+test("result demand joins reads within a caller and isolates escapes", t => {
+  const { ir } = compileUnit(source(t, `
+    export function pack(x: number) { return { a:x, b:x+1, c:x+2 }; }
+    export function one(x: number) { return pack(x).a + pack(x).c; }
+    export function two(x: number) { return pack(x).b; }
+    export function all(x: number) { return pack(x); }
+    export function effect(x: number) { return {a:x, b:Math.random()}; }
+    export function use(x: number) { return effect(x).a; }
+  `));
+  const [pack, one, two, , effect] = ir.functions;
+  assert.deepEqual(pack.resultDemand, [{ caller: one.id, mask: "101" }, { caller: two.id, mask: "010" }]);
+  assert.equal(effect.aggregateLeaf, undefined);
+});

@@ -10,7 +10,7 @@ import { prepareSites, encodeSites } from "./sites.ts";
 
 const argv = process.argv.slice(2);
 const options = new Set<string>();
-while (argv[0] && ["--compat", "--frozen-intrinsics", "--explain", "--no-inline", "--no-scalar-calls", "--unboxed-calls", "--no-unboxed-calls"].includes(argv[0])) {
+while (argv[0] && ["--no-field-pruning", "--compat", "--frozen-intrinsics", "--explain", "--no-inline", "--no-scalar-calls", "--unboxed-calls", "--no-unboxed-calls"].includes(argv[0])) {
   options.add(argv[0]);
   argv.shift();
 }
@@ -19,7 +19,7 @@ if (!frozen && options.has("--frozen-intrinsics")) throw new Error("Conflicting 
 const explain = options.has("--explain");
 const [input, factory, member, json, output, ...extra] = argv;
 if (!input || !factory || !member || !json || !output || extra.length) {
-  console.error("Usage: compile.mjs [--compat|--frozen-intrinsics] [--explain] [--no-inline] [--no-scalar-calls] [--unboxed-calls|--no-unboxed-calls] <input.ts> <exported factory|--module> <entry[,helper...]> <JSON argument array> <new directory>");
+  console.error("Usage: compile.mjs [--no-field-pruning] [--compat|--frozen-intrinsics] [--explain] [--no-inline] [--no-scalar-calls] [--unboxed-calls|--no-unboxed-calls] <input.ts> <exported factory|--module> <entry[,helper...]> <JSON argument array> <new directory>");
   process.exit(1);
 }
 const direct = factory === "--module";
@@ -42,7 +42,8 @@ if (options.has("--unboxed-calls") &&
   throw new Error("Conflicting scalar call options");
 const unboxed = options.has("--unboxed-calls") ||
   (options.has("--no-inline") && !options.has("--no-unboxed-calls"));
-const { sites, calls } = prepareSites(unit, names, direct && !options.has("--no-scalar-calls"), unboxed);
+const { sites, calls } = prepareSites(unit, names, direct && !options.has("--no-scalar-calls"),
+  unboxed, !options.has("--no-field-pruning"));
 const { javascript } = unit;
 if (names.length > 4096) throw new Error("Too many native functions");
 const dir = path.resolve(output);

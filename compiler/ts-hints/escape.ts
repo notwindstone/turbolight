@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { merge, SummaryGraph } from "./summaries.ts";
 
 import { hasBody, unwrap, type FunctionBody, type FunctionId, type Numeric } from "./ast.ts";
 import { at, type Allocation, type FunctionIR, type ModuleIR, type Program, type Span, type Summary } from "./ir.ts";
@@ -41,6 +42,7 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
   const functions = new Map(ir.functions.map(f => [f.id, f]));
   const declarations = new Map<FunctionBody, FunctionIR>();
   const references = new Map<ts.Symbol, ts.Identifier[]>();
+  const calls: ts.CallExpression[] = [];
   const literals: ts.ObjectLiteralExpression[] = [];
   const span = (n: ts.Node): Span => [n.getStart(source), n.end];
   const owner = (n: ts.Node) => ts.findAncestor(n, ts.isFunctionLike);
@@ -55,6 +57,7 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
       if (fn) declarations.set(node, fn);
     }
     if (ts.isObjectLiteralExpression(node)) literals.push(node);
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) calls.push(node);
     if (ts.isIdentifier(node)) {
       if (node.text === "eval") dynamicScope = true;
       const s = symbol(node);
@@ -69,7 +72,7 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
   collect(source);
 
   const all: UseInfo[] = [];
-  function describe(root: ts.ParameterDeclaration | ts.ObjectLiteralExpression, fn: ts.Node | undefined) {
+  function describe(root: ts.ParameterDeclaration | ts.ObjectLiteralExpression | ts.CallExpression, fn: ts.Node | undefined) {
     const info: UseInfo = {
       reads: new Set(), writes: new Set(), effects: new Set(), edges: [], uses: [], aliases: [],
     };
@@ -149,41 +152,53 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
   }
   const allocations = literals.map(node => ({ node, fn: owner(node), info: describe(node, owner(node)) }));
   // Propagate effects across direct calls to a fixed point, including cycles.
-  const reverse = new Map<UseInfo, { info: UseInfo; call: ts.CallExpression }[]>();
+  const graph = new SummaryGraph<UseInfo, ts.CallExpression>();
   for (const info of all) {
     for (const edge of info.edges) {
-      const callee = at(params.get(edge.target) ?? [], edge.index);
-      const callers = reverse.get(callee);
-      const caller = { info, call: edge.call };
-      if (callers) callers.push(caller);
-      else reverse.set(callee, [caller]);
+      graph.depend(info, at(params.get(edge.target) ?? [], edge.index), edge.call);
     }
   }
-  const queue = [...all];
-  for (const from of queue) {
-    for (const { info, call } of reverse.get(from) ?? []) {
-      let changed = false;
-      for (const kind of ["reads", "writes", "effects"] as const) {
-        for (let value of from[kind]) {
-          if (kind === "effects" && value === "return") {
-            if (ts.isExpressionStatement(call.parent)) continue;
-            if (!ts.isReturnStatement(call.parent)) value = "returned-alias";
-          }
-          if (!info[kind].has(value)) {
-            info[kind].add(value);
-            changed = true;
-          }
-        }
+  graph.solve((info, from, call) => {
+    const reads = merge(info.reads, from.reads);
+    const writes = merge(info.writes, from.writes);
+    const before = info.effects.size;
+    for (let value of from.effects) {
+      if (value === "return") {
+        if (ts.isExpressionStatement(call.parent)) continue;
+        if (!ts.isReturnStatement(call.parent)) value = "returned-alias";
       }
-      if (changed) queue.push(info);
+      info.effects.add(value);
     }
-  }
+    return reads || writes || before !== info.effects.size;
+  });
   const report = (info: UseInfo): Summary => ({
     reads: [...info.reads].sort(), writes: [...info.writes].sort(),
     effects: [...info.effects].sort(),
     targets: info.edges.map(({ target, index }) => ({ id: target.id, parameter: index })),
   });
   for (const [fn, summaries] of params) fn.parameters = summaries.map(report);
+
+  // Combine all calls from one compiled body. Another caller can request a
+  // different subset. Unresolved uses retain the entire public result.
+  const demands = new Map<FunctionIR, Map<string, Set<string> | null>>();
+  for (const call of calls) {
+    const decl = symbol(call.expression)?.valueDeclaration;
+    const fn = owner(call);
+    if (!hasBody(decl) || !hasBody(fn)) continue;
+    const target = declarations.get(decl), caller = declarations.get(fn);
+    if (!target || !caller) continue;
+    const uses = demands.get(target) ?? new Map<string, Set<string> | null>();
+    demands.set(target, uses);
+    if (uses.get(caller.id) === null) continue;
+    const info = describe(call, fn);
+    if (info.effects.size || info.writes.size || info.edges.length || !info.reads.size) {
+      uses.set(caller.id, null);
+    } else {
+      const fields = uses.get(caller.id) ?? new Set<string>();
+      merge(fields, info.reads);
+      uses.set(caller.id, fields);
+    }
+  }
 
   const exported = new Set(ir.exports.map(e => e.id));
   // Only parameter reads, literals and arithmetic can run in a leaf.
@@ -234,7 +249,16 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
     const indexOf = (n: ts.Expression) => ts.isIdentifier(n) ? bindings.indexOf(symbol(n)) : -1;
     const value = unwrap(expression);
     if (ts.isObjectLiteralExpression(value)) {
-      const leaf = returnLeaf(ir, objects.lookup(value), inputs);
+      const object = objects.lookup(value);
+      if (!object) continue;
+      const keys = at(ir.virtualObjects.shapes, object.shape).keys;
+      for (const [caller, fields] of demands.get(fn) ?? []) {
+        if (!fields) continue;
+        const mask = keys.map(k => fields.has(k) ? "1" : "0").join("");
+        if (mask.includes("0") && mask.includes("1"))
+          (fn.resultDemand ??= []).push({ caller, mask });
+      }
+      const leaf = returnLeaf(ir, object, inputs, !!fn.resultDemand);
       if (leaf?.inputs !== undefined) fn.aggregateLeaf = leaf;
       else if (leaf) fn.numericLeaf = { arity: params.length, ...leaf };
     } else if (inputs.length <= 8 && !inputs.includes("T")) {

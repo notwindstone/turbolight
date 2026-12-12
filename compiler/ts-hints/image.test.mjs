@@ -452,11 +452,12 @@ test("replacing a scalar call target materializes the object for Ignition", t =>
   assert.match(result.stderr, /native=0 feedback=0 unchanged=1/);
 });
 
-for (const abi of ["tagged", "unboxed", "pair-return", "wide"]) {
+for (const abi of ["tagged", "unboxed", "pair-return", "wide", "wide-pruned"]) {
   test(`non-inlined ${abi} calls eliminate the object in machine code`, t => {
-    const dirName = abi === "wide" ? "wide" : abi === "pair-return" ? "returns" : "escape";
+    const dirName = abi.startsWith("wide") ? "wide" : abi === "pair-return" ? "returns" : "escape";
     const fixture = fs.readFileSync(path.join(root, "benchmarks", dirName, "fixture.ts"), "utf8");
     const options = ["--no-inline"];
+    if (abi === "wide") options.push("--no-field-pruning");
     if (abi === "tagged") options.push("--no-unboxed-calls");
     const { ir, image, run } = compileFixture(t, fixture, "--module", "run", options);
     const dir = path.dirname(image);
@@ -492,6 +493,10 @@ for (const abi of ["tagged", "unboxed", "pair-return", "wide"]) {
         assert.match(leaf, /movsd xmm\d+,\[rsp\+0x8\]/);
         assert.match(leaf, /mulsd[\s\S]*movsd \[rsp\+0x10\],xmm\d+/);
         assert.doesNotMatch(caller, /Map\[48\]/);
+      } else if (abi === "wide-pruned") {
+        assert.match(leaf, /mulsd xmm1,[\s\S]*mulsd xmm0,/);
+        assert.doesNotMatch(leaf, /rsp|rbp/);
+        assert.doesNotMatch(caller, /Map\[48\]/);
       } else if (abi === "pair-return") {
         assert.match(leaf, /mulsd[\s\S]*xmm0,xmm8[\s\S]*xmm1,xmm9/);
         assert.doesNotMatch(leaf, /addsd/);
@@ -505,7 +510,7 @@ for (const abi of ["tagged", "unboxed", "pair-return", "wide"]) {
     assert.doesNotMatch(caller, /CreateObjectLiteral|Map\[20\]/);
     const result = run("[1000000,0.01]", '[5,"4"]');
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout, abi === "wide" ? "1999.9112475823833\n84.99695005299954\n"
+    assert.equal(result.stdout, dirName === "wide" ? "1999.9112475823833\n84.99695005299954\n"
       : "999.9566452385321\n44.997754044839584\n");
     assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
   });
@@ -763,7 +768,7 @@ test("wide numeric calls consume stack results and deopt before a failed argumen
       const p = pack(1,2,3,4,5,6,7,8,9,x);
       return p.a + p.v + p.w;
     }
-  `, "--module", "run", ["--explain", "--no-inline"]);
+  `, "--module", "run", ["--no-field-pruning", "--explain", "--no-inline"]);
   assert.match(diagnostics, /aggregate-call=pack .*stack-in=2 stack-out=2/);
   const result = run("[7]", '["7"]');
   assert.equal(result.status, 0, result.stderr);
@@ -818,7 +823,7 @@ test("the largest in-object return preserves the last stack slot", t => {
       const p = pack(x);
       return p.p0 + p.p251;
     }
-  `, "--module", "run", ["--explain", "--no-inline"]);
+  `, "--module", "run", ["--no-field-pruning", "--explain", "--no-inline"]);
   assert.match(diagnostics, /aggregate-call=pack .*stack-in=0 stack-out=244/);
   const result = run("[3]", "[6]");
   assert.equal(result.status, 0, result.stderr);
@@ -830,7 +835,7 @@ test("the compiler rejects ill-typed and incomplete aggregate recipes", t => {
   const { image, ir } = compileFixture(t, `
     export function pack(x: number, tag: string) { return {x, tag}; }
     export function run(x: number) { return pack(x, "ok").x; }
-  `, "--module", "run", ["--no-inline"]);
+  `, "--module", "run", ["--no-field-pruning", "--no-inline"]);
   const dir = path.dirname(image);
   const input = path.join(dir, "module.mjs");
   const source = fs.readFileSync(input, "utf8");
@@ -853,4 +858,26 @@ test("the compiler rejects ill-typed and incomplete aggregate recipes", t => {
     assert.notEqual(child.status, 0);
     assert.match(child.stdout + child.stderr, /Invalid Turbolight sites/);
   }
+});
+
+test("pruned private results preserve argument effects, guards and public fields", t => {
+  const { image, diagnostics, run } = compileFixture(t, `
+    let count = 0;
+    export function pack(x: number, tag: string, y: number) {
+      return { extra: x * 7, tag, value: y + 1 };
+    }
+    export function run(x: number) {
+      const p = pack(x, String(++count), 3);
+      const alias = p;
+      return alias.value + count;
+    }
+  `, "--module", "run", ["--no-inline", "--explain"]);
+  assert.match(diagnostics, /field-demand=001 parameters=1 results=1/);
+  const result = run("[2]", '["5"]');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "5\n6\n");
+  assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
+  assert.equal(execFileSync(host, [...flags, "-e", `
+    print(JSON.stringify(Turbolight.loadImage(arguments[0]).pack(4, "name", 3)));
+  `, "--", image], { env: frozenEnv, encoding: "utf8" }), '{"extra":28,"tag":"name","value":4}\n');
 });

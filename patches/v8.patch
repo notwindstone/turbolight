@@ -189,7 +189,7 @@ index cd400e25..4ab67dda 100644
    auto call_descriptor = linkage()->GetIncomingDescriptor();
    DCHECK_IMPLIES(call_descriptor->IsCFunctionCall() &&
 diff --git a/src/compiler/backend/instruction-selector.cc b/src/compiler/backend/instruction-selector.cc
-index bffa4a30..e3ba7cc2 100644
+index bffa4a30..d24c3856 100644
 --- a/src/compiler/backend/instruction-selector.cc
 +++ b/src/compiler/backend/instruction-selector.cc
 @@ -24,6 +24,7 @@
@@ -210,7 +210,7 @@ index bffa4a30..e3ba7cc2 100644
 +    for (size_t i = 0; i < sites->leaves.size(); ++i) {
 +      const auto& [descriptor, plan] = sites->leaves[i];
 +      if (descriptor != call_descriptor) continue;
-+      CHECK_EQ(call_op.arguments().size(), plan->arity);
++      CHECK_EQ(call_op.arguments().size(), plan->parameters());
 +      if (!plan->code.empty()) {
 +        aggregate = static_cast<int>(i);
 +        break;
@@ -361,7 +361,7 @@ index 93f22899..4ea7376a 100644
        int const num_gp_parameters = ParamField::decode(param_counts);
        int const num_fp_parameters = FPParamField::decode(param_counts);
 diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
-index 2e589c6d..b349f5d1 100644
+index 2e589c6d..304cfaaf 100644
 --- a/src/compiler/bytecode-graph-builder.cc
 +++ b/src/compiler/bytecode-graph-builder.cc
 @@ -5,7 +5,10 @@
@@ -394,7 +394,7 @@ index 2e589c6d..b349f5d1 100644
  #include "src/interpreter/bytecode-array-iterator.h"
  #include "src/interpreter/bytecode-flags-and-tokens.h"
  #include "src/interpreter/bytecode-register.h"
-@@ -542,6 +550,113 @@ class BytecodeGraphBuilder {
+@@ -542,6 +550,115 @@ class BytecodeGraphBuilder {
  
    ObserveNodeInfo const observe_node_info_;
  
@@ -405,7 +405,9 @@ index 2e589c6d..b349f5d1 100644
 +    std::vector<std::pair<std::string, Node*>> fields;
 +  };
 +  std::unordered_map<Node*, ScalarLiteral> scalar_literals_;
-+  Node* BuildAggregateResult(Node* call, Handle<Map> result_map);
++  Node* BuildAggregateResult(
++      Node* call, Handle<Map> result_map, const TurbolightSites::ScalarCall& plan,
++      const std::vector<Node*>& inputs);
 +  bool TryUnboxedCall(const TurbolightSites& sites, const TurbolightSites& callee,
 +                      Node* const* args, size_t arg_count);
 +  Node* TryScalarCall(const TurbolightSites& sites, const TurbolightSites& callee,
@@ -508,7 +510,7 @@ index 2e589c6d..b349f5d1 100644
    static constexpr int kBinaryOperationHintIndex = 1;
    static constexpr int kCompareOperationHintIndex = 1;
    static constexpr int kCountOperationHintIndex = 0;
-@@ -1629,6 +1744,17 @@ Node* BytecodeGraphBuilder::BuildLoadGlobal(NameRef name,
+@@ -1629,6 +1746,17 @@ Node* BytecodeGraphBuilder::BuildLoadGlobal(NameRef name,
  void BytecodeGraphBuilder::VisitLdaGlobal() {
    PrepareEagerCheckpoint();
    NameRef name = MakeRefForConstantPoolOperand<Name>(0);
@@ -526,7 +528,7 @@ index 2e589c6d..b349f5d1 100644
    uint32_t feedback_slot_index = bytecode_iterator().GetFeedbackSlotOperand(1);
    Node* node =
        BuildLoadGlobal(name, feedback_slot_index, TypeofMode::kNotInside);
-@@ -2105,11 +2231,26 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
+@@ -2105,11 +2233,26 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
    Node* object =
        environment()->LookupRegister(bytecode_iterator().GetRegisterOperand(0));
    NameRef name = MakeRefForConstantPoolOperand<Name>(1);
@@ -554,7 +556,7 @@ index 2e589c6d..b349f5d1 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2199,6 +2340,22 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+@@ -2199,6 +2342,22 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
    NameRef name = MakeRefForConstantPoolOperand<Name>(1);
    FeedbackSource feedback = CreateFeedbackSourceForOperand(2);
  
@@ -577,7 +579,7 @@ index 2e589c6d..b349f5d1 100644
    const Operator* op;
    if (store_mode == NamedStoreMode::kDefineOwn) {
      DCHECK_EQ(FeedbackSlotKind::kDefineNamedOwn,
-@@ -2218,7 +2375,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+@@ -2218,7 +2377,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
    }
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -593,7 +595,7 @@ index 2e589c6d..b349f5d1 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2576,6 +2740,31 @@ void BytecodeGraphBuilder::VisitCreateObjectLiteral() {
+@@ -2576,6 +2742,31 @@ void BytecodeGraphBuilder::VisitCreateObjectLiteral() {
        constant_properties, pair, literal_flags, number_of_properties);
    DCHECK(IrOpcode::IsFeedbackCollectingOpcode(op->opcode()));
    Node* literal = NewNode(op, feedback_vector_node());
@@ -625,11 +627,13 @@ index 2e589c6d..b349f5d1 100644
    environment()->BindAccumulator(literal, Environment::kAttachFrameState);
  }
  
-@@ -2640,6 +2829,202 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
+@@ -2640,6 +2831,251 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
    return all;
  }
  
-+Node* BytecodeGraphBuilder::BuildAggregateResult(Node* call, Handle<Map> result_map) {
++Node* BytecodeGraphBuilder::BuildAggregateResult(
++      Node* call, Handle<Map> result_map, const TurbolightSites::ScalarCall& plan,
++      const std::vector<Node*>& inputs) {
 +  // Model the original object in the caller's effect chain. TurboFan can
 +  // scalar-replace the aggregate and its mutable doubles, including in
 +  // frame states. Escaping uses retain one ordinary GC-managed JS object.
@@ -637,11 +641,47 @@ index 2e589c6d..b349f5d1 100644
 +  Node* control = environment()->GetControlDependency();
 +  int count = map.NumberOfOwnDescriptors();
 +  std::vector<Node*> values(count);
++  int projection = 0;
 +  for (int i = 0; i < count; ++i) {
++    if (!plan.live(i)) continue;
++    Node* value = plan.results() == 1
++        ? call : NewNode(common()->Projection(projection), call);
++    ++projection;
 +    auto details = map.GetPropertyDetails(broker(), InternalIndex(i));
-+    Node* projection = count == 1 ? call : NewNode(common()->Projection(i), call);
 +    values[i] = details.representation().IsDouble()
-+        ? NewNode(common()->TypeGuard(Type::Number()), projection) : projection;
++        ? NewNode(common()->TypeGuard(Type::Number()), value) : value;
++  }
++  // Recover omitted values from the original guarded arguments. These pure
++  // nodes disappear with dead fields unless a frame state or escape needs
++  // them. Never substitute dummy values in a deoptimization recipe.
++  if (!plan.demand.empty()) {
++    std::vector<Node*> stack;
++    int field = 0;
++    for (auto op : plan.program) {
++      if (op.opcode == 13) {
++        if (!plan.live(field)) values[field] = stack.back();
++        ++field;
++        stack.clear();
++      } else if (plan.live(field)) {
++        continue;
++      } else if (op.opcode >= 16) {
++        stack.push_back(inputs[1 + op.opcode - 16]);
++      } else if (op.opcode == 8) {
++        stack.push_back(jsgraph()->ConstantNoHole(base::bit_cast<double>(op.bits)));
++      } else {
++        Node* right = stack.back();
++        stack.pop_back();
++        const Operator* arithmetic;
++        switch (op.opcode) {
++          case 9: arithmetic = simplified()->NumberAdd(); break;
++          case 10: arithmetic = simplified()->NumberSubtract(); break;
++          case 11: arithmetic = simplified()->NumberMultiply(); break;
++          case 12: arithmetic = simplified()->NumberDivide(); break;
++          default: UNREACHABLE();
++        }
++        stack.back() = NewNode(arithmetic, stack.back(), right);
++      }
++    }
 +  }
 +  Node* effect = environment()->GetEffectDependency();
 +  for (int i = 0; i < count; ++i) {
@@ -712,11 +752,11 @@ index 2e589c6d..b349f5d1 100644
 +      return false;
 +    }
 +    MapRef map = MakeRef(broker(), *result_map);
-+    if (map.GetInObjectProperties() < plan->results() ||
-+        map.NumberOfOwnDescriptors() != plan->results()) {
++    if (map.GetInObjectProperties() < plan->fields() ||
++        map.NumberOfOwnDescriptors() != plan->fields()) {
 +      return false;
 +    }
-+    for (InternalIndex i : InternalIndex::Range(plan->results())) {
++    for (InternalIndex i : InternalIndex::Range(plan->fields())) {
 +      PropertyDetails details = map.GetPropertyDetails(broker(), i);
 +      if (details.location() != PropertyLocation::kField ||
 +          details.kind() != PropertyKind::kData ||
@@ -756,9 +796,15 @@ index 2e589c6d..b349f5d1 100644
 +    }
 +  }
 +  sites.leaves.emplace_back(desc, plan);
-+  Node* call = MakeNode(common()->Call(desc), plan->arity + 1, inputs.data());
++  std::vector<Node*> selected;
++  if (!plan->demand.empty()) {
++    selected.push_back(inputs[0]);
++    for (int index : plan->arguments) selected.push_back(inputs[index + 1]);
++  }
++  Node* call = MakeNode(common()->Call(desc), plan->parameters() + 1,
++                        selected.empty() ? inputs.data() : selected.data());
 +  if (plan->result_literal_pos) {
-+    environment()->BindAccumulator(BuildAggregateResult(call, result_map));
++    environment()->BindAccumulator(BuildAggregateResult(call, result_map, *plan, inputs));
 +  } else if (plan->outputs == "T") {
 +    environment()->BindAccumulator(call);
 +  } else {
@@ -767,6 +813,11 @@ index 2e589c6d..b349f5d1 100644
 +  }
 +  if (std::getenv("TURBOLIGHT_EXPLAIN")) {
 +    if (!plan->code.empty()) {
++      if (!plan->demand.empty()) {
++        std::cerr << "field-demand=" << plan->demand
++                  << " parameters=" << plan->parameters()
++                  << " results=" << plan->results() << std::endl;
++      }
 +      std::cerr << "aggregate-call=" << callee.owner->DebugNameCStr().get()
 +                << " inputs=" << plan->inputs << " outputs=" << plan->outputs
 +                << " stack-in=" << desc->ParameterSlotCount()
@@ -828,7 +879,7 @@ index 2e589c6d..b349f5d1 100644
  void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
                                       Node* const* args, size_t arg_count,
                                       FeedbackSource feedback) {
-@@ -2650,6 +3035,42 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+@@ -2650,6 +3086,42 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
  
    CallFrequency frequency = ComputeCallFrequency(feedback);
    SpeculationMode speculation_mode = GetSpeculationMode(feedback);
@@ -871,7 +922,7 @@ index 2e589c6d..b349f5d1 100644
    CallFeedbackRelation call_feedback_relation =
        ComputeCallFeedbackRelation(feedback);
    const Operator* op =
-@@ -2657,7 +3078,34 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+@@ -2657,7 +3129,34 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
                           speculation_mode, call_feedback_relation);
    DCHECK(IrOpcode::IsFeedbackCollectingOpcode(op->opcode()));
  
@@ -906,7 +957,7 @@ index 2e589c6d..b349f5d1 100644
    environment()->BindAccumulator(node, Environment::kAttachFrameState);
  }
  
-@@ -3260,9 +3708,10 @@ void BytecodeGraphBuilder::VisitNegate() {
+@@ -3260,9 +3759,10 @@ void BytecodeGraphBuilder::VisitNegate() {
  }
  
  void BytecodeGraphBuilder::VisitAdd() {
@@ -919,7 +970,7 @@ index 2e589c6d..b349f5d1 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Add(hint));
  }
  
-@@ -3289,23 +3738,26 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
+@@ -3289,23 +3789,26 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
  }
  
  void BytecodeGraphBuilder::VisitSub() {
@@ -952,7 +1003,7 @@ index 2e589c6d..b349f5d1 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Divide(hint));
  }
  
-@@ -3389,30 +3841,34 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
+@@ -3389,30 +3892,34 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitAddSmi() {
@@ -995,7 +1046,7 @@ index 2e589c6d..b349f5d1 100644
    BuildBinarySmiOpWithEmbeddedFeedback(javascript()->Divide(hint));
  }
  
-@@ -3614,30 +4070,34 @@ void BytecodeGraphBuilder::VisitTestEqualStrict() {
+@@ -3614,30 +4121,34 @@ void BytecodeGraphBuilder::VisitTestEqualStrict() {
  }
  
  void BytecodeGraphBuilder::VisitTestLessThan() {
@@ -1484,7 +1535,7 @@ index 8e22134c..ee264bc3 100644
        return NoChange();
      case ProcessedFeedback::kNamedAccess:
 diff --git a/src/compiler/pipeline.cc b/src/compiler/pipeline.cc
-index 9c2d3510..6d5dbe8b 100644
+index 9c2d3510..a2abf5c7 100644
 --- a/src/compiler/pipeline.cc
 +++ b/src/compiler/pipeline.cc
 @@ -3,6 +3,10 @@
@@ -1521,13 +1572,13 @@ index 9c2d3510..6d5dbe8b 100644
                                    Isolate* isolate,
                                    CallDescriptor* call_descriptor,
                                    TFGraph* graph,
-@@ -3407,6 +3416,82 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
+@@ -3407,6 +3416,104 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
  
  }  // namespace
  
 +#if V8_TARGET_ARCH_X64
 +CallDescriptor* TurbolightSites::ScalarCall::Descriptor(Zone* zone) const {
-+  LocationSignature::Builder sig(zone, results(), arity);
++  LocationSignature::Builder sig(zone, results(), parameters());
 +  // Allocate each register class independently in field order. The two
 +  // stack areas are consecutive, separated by the usual argument padding.
 +  int fp = 0, gp = 0, slot = 0;
@@ -1540,12 +1591,16 @@ index 9c2d3510..6d5dbe8b 100644
 +    }
 +    return LinkageLocation::ForCallerFrameSlot(-(++slot), type);
 +  };
-+  for (char rep : inputs) sig.AddParam(location(rep));
++  for (int i = 0; i < parameters(); ++i) {
++    sig.AddParam(location(inputs[demand.empty() ? i : arguments[i]]));
++  }
 +  int params = slot;
 +  int base = AddArgumentPaddingSlots(params);
 +  slot = base;
 +  fp = gp = 0;
-+  for (char rep : outputs) sig.AddReturn(location(rep));
++  for (int i = 0; i < fields(); ++i) {
++    if (live(i)) sig.AddReturn(location(outputs[i]));
++  }
 +  return zone->New<CallDescriptor>(
 +      CallDescriptor::kCallCodeObject, kInvalidEntrypointTag,
 +      MachineType::AnyTagged(), LinkageLocation::ForAnyRegister(MachineType::AnyTagged()),
@@ -1556,12 +1611,30 @@ index 9c2d3510..6d5dbe8b 100644
 +bool TurbolightSites::ScalarCall::Compile(Isolate* isolate) {
 +  Zone zone(isolate->allocator(), ZONE_NAME);
 +  TFGraph graph(&zone);
++  std::vector<int> parameter(arity, -1);
++  int field = 0;
++  if (!demand.empty()) {
++    for (auto op : program) {
++      if (live(field) && op.opcode >= 16) parameter[op.opcode - 16] = 0;
++      if (op.opcode == 13 && live(field++)) ++result_count;
++    }
++    for (int i = 0; i < arity; ++i) {
++      if (parameter[i] < 0) continue;
++      parameter[i] = static_cast<int>(arguments.size());
++      arguments.push_back(i);
++    }
++  }
 +  auto* descriptor = Descriptor(&zone);
 +  RawMachineAssembler m(isolate, &graph, descriptor);
 +  std::vector<Node*> stack, values;
++  field = 0;
 +  for (auto op : program) {
++    bool needed = live(field);
++    if (op.opcode == 13) ++field;
++    if (!needed) continue;
 +    if (op.opcode >= 16) {
-+      stack.push_back(m.Parameter(op.opcode - 16));
++      int i = op.opcode - 16;
++      stack.push_back(m.Parameter(demand.empty() ? i : parameter[i]));
 +    } else if (op.opcode == 8) {
 +      stack.push_back(m.Float64Constant(base::bit_cast<double>(op.bits)));
 +    } else if (op.opcode == 13) {
@@ -1604,7 +1677,7 @@ index 9c2d3510..6d5dbe8b 100644
  // static
  MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
      OptimizedCompilationInfo* info, Isolate* isolate,
-@@ -3415,7 +3500,7 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
+@@ -3415,7 +3522,7 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
  #if V8_ENABLE_WEBASSEMBLY
    DCHECK(!info->IsWasm() && !info->IsWasmBuiltin());
  #endif
@@ -1613,7 +1686,7 @@ index 9c2d3510..6d5dbe8b 100644
        info, isolate, call_descriptor, graph, options, schedule,
        [](turboshaft::Pipeline& turboshaft_pipeline, turboshaft::PipelineData&) {
          return turboshaft_pipeline.FinalizeCode();
-@@ -3430,7 +3515,7 @@ wasm::WasmCompilationResult Pipeline::GenerateWasmCodeForTesting(
+@@ -3430,7 +3537,7 @@ wasm::WasmCompilationResult Pipeline::GenerateWasmCodeForTesting(
      Schedule* schedule) {
    DCHECK(info->IsWasm());
    options.is_wasm = true;
@@ -1655,10 +1728,10 @@ index ce2d91e3..b7cfc53f 100644
        case IrOpcode::kArgumentsLengthState:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..8ef6ba93
+index 00000000..96e23afc
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,2250 @@
+@@ -0,0 +1,2270 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1892,7 +1965,8 @@ index 00000000..8ef6ba93
 +       std::memcmp(magic, "TLS2", 4) != 0 &&
 +       std::memcmp(magic, "TLS3", 4) != 0 &&
 +       std::memcmp(magic, "TLS4", 4) != 0 &&
-+       std::memcmp(magic, "TLS5", 4) != 0) ||
++       std::memcmp(magic, "TLS5", 4) != 0 &&
++       std::memcmp(magic, "TLS6", 4) != 0) ||
 +      !reader.ReadString(&source) || !IsString(script_source) ||
 +      Cast<String>(script_source)->ToStdString() != source ||
 +      !reader.ReadU32(&count)) {
@@ -1917,14 +1991,33 @@ index 00000000..8ef6ba93
 +          target <= 0 || target == entry) {
 +        return false;
 +      }
-+      TurbolightSites::ScalarCall plan{target, entry, 0, 0, {}, 0, {}, {}, {}};
++      TurbolightSites::ScalarCall plan{};
++      plan.target_end = target;
++      plan.entry_end = entry;
 +      if (magic[3] >= '3' && entry == 0) {
 +        if (magic[3] >= '4' && end == 0 && pos > 0 && pos < target) {
 +          plan.result_literal_pos = pos;
 +        }
 +        if (!reader.ReadI32(&plan.arity)) return false;
-+        if (magic[3] == '5' && !plan.arity) {
++        if (magic[3] >= '5' && !plan.arity) {
 +          if (!ReadAggregate(reader, plan)) return false;
++          if (magic[3] >= '6') {
++            uint32_t variants;
++            if (!reader.ReadU32(&variants) || variants > 4096 ||
++                (variants && !plan.result_literal_pos)) return false;
++            for (uint32_t j = 0; j < variants; ++j) {
++              int32_t caller;
++              std::string mask;
++              if (!reader.ReadI32(&caller) || caller <= 0 ||
++                  !reader.ReadString(&mask) || mask.size() != plan.outputs.size() ||
++                  mask.find_first_not_of("01") != std::string::npos ||
++                  mask.find('1') == std::string::npos) return false;
++              if (caller == shared->EndPosition()) {
++                if (!plan.demand.empty()) return false;
++                plan.demand = std::move(mask);
++              }
++            }
++          }
 +#if V8_TARGET_ARCH_X64
 +          if (!plan.Compile(isolate)) continue;
 +#else
@@ -2086,7 +2179,7 @@ index 00000000..8ef6ba93
 +      }
 +      if (sites->numeric_leaf && sites->numeric_leaf->result_literal_pos > 0 &&
 +          pos == sites->numeric_leaf->result_literal_pos &&
-+          boiler->boilerplate_properties_count() == sites->numeric_leaf->results()) {
++          boiler->boilerplate_properties_count() == sites->numeric_leaf->fields()) {
 +        sites->result_literal = boiler;
 +        sites->result_slot = it.GetFeedbackSlotOperand(1);
 +        sites->result_flags = interpreter::CreateObjectLiteralFlags::FlagsBits::decode(
@@ -4412,10 +4505,10 @@ index 00000000..1378f9d8
 +}  // namespace v8
 diff --git a/src/compiler/turbolight-hints.h b/src/compiler/turbolight-hints.h
 new file mode 100644
-index 00000000..878b6ed0
+index 00000000..09a7d768
 --- /dev/null
 +++ b/src/compiler/turbolight-hints.h
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,152 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -4478,10 +4571,20 @@ index 00000000..878b6ed0
 +    int result_literal_pos = 0;
 +    std::string inputs, outputs;
 +    std::vector<uint8_t> code;
-+    int results() const {
++    // Keep the full JS signature for guards, escape analysis and frame states.
++    // The private descriptor transports only the demanded subset.
++    std::string demand;
++    std::vector<int> arguments;
++    int result_count = 0;
++    int fields() const {
 +      return outputs.empty() ? (result_literal_pos ? 2 : 1)
 +                             : static_cast<int>(outputs.size());
 +    }
++    int results() const { return demand.empty() ? fields() : result_count; }
++    int parameters() const {
++      return demand.empty() ? arity : static_cast<int>(arguments.size());
++    }
++    bool live(int i) const { return demand.empty() || demand[i] == '1'; }
 +    CallDescriptor* Descriptor(Zone* zone) const;
 +    bool Compile(Isolate* isolate);
 +  };

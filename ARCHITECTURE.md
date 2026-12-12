@@ -98,7 +98,7 @@ compiled native frames requires the additional machinery below.
 | 1 | Logical virtual object IR with stable allocation identities, ordered shapes, typed initial values, uses and effects | Implemented |
 | 2 | Fixed layouts of arbitrary field count and mixed representations | Implemented |
 | 3 | Calling convention for aggregate arguments and results in registers and stack slots | Implemented on x64 for closed leaves |
-| 4 | Nested virtual objects and dead-field elimination | Deferred |
+| 4 | Nested virtual objects and dead-field elimination | Flat result pruning implemented |
 | 5 | Composition through several independently compiled functions | Deferred |
 | 6 | Interprocedural mutation and alias analysis | Deferred |
 | 7 | Deferred materialization and coordinated deoptimization of affected frames | Deferred |
@@ -108,7 +108,7 @@ A stack argument slot in priority 3 carries a value. A stack object in
 priority 8 has an address, identity, lifetime and GC obligations. Keep these
 decisions separate.
 
-Priority 4 remains next. The [Turboshaft optimization plan](#turboshaft-optimization-plan)
+Priority 4 is in progress. The [Turboshaft optimization plan](#turboshaft-optimization-plan)
 uses its field analysis to specialize calls across function boundaries.
 
 ### Logical objects in the frontend
@@ -284,11 +284,22 @@ TypeScript frontend responsible for predictions and source locations.
 
 ### Function specialization across calls
 
-Start with the [nine-field example](benchmarks/wide/fixture.ts). The caller
-reads only `scaled` and `increment`. With inlining disabled, today's private
-call still returns all nine values. The first target is a private version
-that returns two doubles in registers. Keep the public `step` entry intact.
-Check the generated call and result locations in the assembly test.
+The [summary solver](compiler/ts-hints/summaries.ts) propagates facts
+from callee parameters to callers until no facts change. Transfers account
+for the individual call, including whether the caller discards an alias.
+The frontend joins result reads per caller and target. Escapes, writes
+and unknown uses retain the full result.
+
+For the [nine-field example](benchmarks/wide/fixture.ts), the private call
+transfers two doubles each way. TLS6 appends a variant count and pairs of
+caller end offsets and result masks to each typed program. The compiler host
+selects a variant for the current caller. It retains all argument evaluations
+and numeric guards. It reconstructs omitted fields as pure graph nodes using
+the original inputs, so V8 can retain them for deoptimization and discard
+them when dead. The public entry still returns the complete object.
+Use `--no-inline --no-field-pruning` to inspect the full private signature.
+
+Further work builds on this analysis.
 
 1. Extend function summaries with field reads and writes, alias relationships,
    argument capture, exceptions, allocation and calls to unknown code. Propagate
@@ -685,6 +696,15 @@ stack load and store and absence of the result object's map.
 
 ### Comparing calling conventions
 
+Run `python3 benchmarks/optimization/run.py` for the optimization suite.
+Each fixture uses three configurations. The ordinary configuration disables
+inlining and scalar calls. The private configuration uses the private ABI
+with inlining disabled. The inline configuration lets TurboFan inline the
+original JS helper. The harness verifies the emitted JS, inline counts,
+native execution, feedback state and all results against Node and Bun.
+Use `--rounds 1` for a smoke test. The default uses three fresh processes
+per engine and configuration.
+
 Run `bash benchmarks/milestone1/compare_native.sh` with these options.
 
 | Option | AOT configuration |
@@ -698,7 +718,7 @@ Run `bash benchmarks/milestone1/compare_native.sh` with these options.
 | `--returns` | Two Float64 results with inlining disabled |
 | `--returns-inline` | Object return with normal inlining |
 | `--wide-control` | Ordinary nine-field return with inlining disabled |
-| `--wide` | Nine doubles each way, including a stack argument and result |
+| `--wide` | Two live doubles each way after field pruning |
 
 The options use the corresponding fixture in `benchmarks/escape`,
 `benchmarks/module`, `benchmarks/returns` or `benchmarks/wide`. Node, Bun and d8 use their

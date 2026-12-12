@@ -126,12 +126,12 @@ export function createVirtualObjects(source: ts.SourceFile, checker: ts.TypeChec
 // Lower closed return recipes to the compact numeric ABI or typed TLS5.
 // Tagged fields may only forward existing inputs. Computations that could
 // need a JS conversion or a heap reference keep their original JS call.
-export function returnLeaf(ir: ModuleIR, object: VirtualObject | undefined, inputs: string):
+export function returnLeaf(ir: ModuleIR, object: VirtualObject | undefined, inputs: string, specialize = false):
     AggregateLeaf | Omit<NumericLeaf, "arity"> | undefined {
   if (!object || !object.fields.length || object.fields.length > 252) return;
   const { values, shapes } = ir.virtualObjects;
   const outputs = object.fields.map(i => at(values, i).type === "number" ? "D" : "T").join("");
-  const compact = inputs.length <= 8 && !inputs.includes("T") && outputs === "DD";
+  const compact = !specialize && inputs.length <= 8 && !inputs.includes("T") && outputs === "DD";
   const program: Program = [];
   let depth = 0;
   function emit(index: number): boolean {
