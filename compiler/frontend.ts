@@ -101,6 +101,16 @@ export function compileUnit(input: string): Unit {
   const span = (node: ts.Node): Span => [node.getStart(source), node.end];
   const type = (node: ts.Node) => checker.getTypeAtLocation(node);
   const numeric = (node: ts.Node) => isNumber(type(node));
+  const typeKey = (t: ts.Type): string | null => {
+    const nonNull = checker.getNonNullableType(t);
+    if (!(nonNull.flags & ts.TypeFlags.Object) || nonNull.isUnionOrIntersection()) return null;
+    const sym = nonNull.aliasSymbol ?? nonNull.symbol;
+    const decl = sym?.declarations?.find(d => d.getSourceFile() === source);
+    if (!sym || !decl) return null;
+    return `${sym.name}@${decl.getStart(source)}`;
+  };
+  const typeShapes = new Map<string, Set<string>>();
+  const siteReceiverTypes = new Map<Site, string>();
   const typedArray = (node: ts.Expression): TypedArrayName | null => {
     const symbol = type(node).symbol;
     const name = symbol?.name as TypedArrayName | undefined;
@@ -155,11 +165,14 @@ export function compileUnit(input: string): Unit {
         const owner = ts.findAncestor(decl, ts.isFunctionLike);
         binding = { span: span(decl), captured: owner !== fn };
       }
-      sites.push({
+      const site: Site = {
         kind, anchor: value ? node.end : node.name.getStart(source), span: span(node), key: node.name.text,
         ...(binding && { binding }),
         prediction: numeric(node) && (!value || numeric(value)) ? "Double" : null,
-      });
+      };
+      const rKey = typeKey(type(receiver));
+      if (rKey) siteReceiverTypes.set(site, rKey);
+      sites.push(site);
     }
 
     // Keep evaluation order for the temporary legacy adapter. The spans,
@@ -187,10 +200,20 @@ export function compileUnit(input: string): Unit {
         const object = objects.declare(node, ts.isSourceFile(fn) ? undefined : fn);
         if (object?.fields.length) {
           const layout = objects.fields(object);
+          const fields = layout.map(({ name, value }, i) =>
+            ({ name, span: span(at(node.properties, i)),
+               prediction: (value.type === "number" ? "Double" : "Tagged") as "Double" | "Tagged" }));
           sites.push({ kind: "allocation", object: object.id, anchor: node.getStart(source),
-            span: object.span, fields: layout.map(({ name, value }, i) =>
-              ({ name, span: span(at(node.properties, i)),
-                 prediction: value.type === "number" ? "Double" : "Tagged" })) });
+            span: object.span, fields });
+          const ctx = checker.getContextualType(node);
+          const tKey = ctx ? typeKey(ctx) : null;
+          if (tKey && fields.length <= 252) {
+            const layoutStr = fields.map(f => f.prediction === "Double" ? "D" : "T").join("");
+            const shapeSpec = fields.map(f => f.name).join(",") + (layoutStr.includes("T") ? "|" + layoutStr : "");
+            let set = typeShapes.get(tKey);
+            if (!set) { set = new Set(); typeShapes.set(tKey, set); }
+            set.add(shapeSpec);
+          }
         }
         return;
       }
@@ -300,6 +323,22 @@ export function compileUnit(input: string): Unit {
   }
   for (const sites of [ir.moduleSites, ...ir.functions.map(f => f.sites)]) {
     for (const site of sites) {
+      if ((site.kind === "load" || site.kind === "store")) {
+        const rKey = siteReceiverTypes.get(site);
+        const shapes = rKey ? typeShapes.get(rKey) : undefined;
+        if (shapes && shapes.size === 1) {
+          const [shapeSpec] = shapes;
+          const [keysPart, layoutPart] = shapeSpec.split("|");
+          const keys = keysPart.split(",");
+          const keyIdx = keys.indexOf(site.key);
+          if (keyIdx >= 0) {
+            site.receiverShape = shapeSpec;
+            if (!site.prediction) {
+              site.prediction = (!layoutPart || layoutPart[keyIdx] === "D") ? "Double" : "Tagged";
+            }
+          }
+        }
+      }
       if ("key" in site && site.key && !site.prediction && taggedKeys.has(site.key)) site.prediction = "Tagged";
     }
   }

@@ -1449,3 +1449,32 @@ test("protector dependencies deoptimize typed-array code when ArrayBuffer is det
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "2.5\nundefined\n2.5\n");
 });
+
+test("nullable recursive object shapes share maps across functions and deopt on shape mismatch", t => {
+  const { run } = compileFixture(t, `
+    interface Tree { value: number; left: Tree | null; right: Tree | null; }
+    export function build(depth: number, value: number): Tree {
+      if (depth === 0) return { value, left: null, right: null };
+      return { value, left: build(depth - 1, value + 1), right: build(depth - 1, value + 2) };
+    }
+    export function sum(tree: Tree | null): number {
+      if (tree === null) return 0;
+      return tree.value + sum(tree.left) + sum(tree.right);
+    }
+    export function run(depth: number, delta: number) {
+      if (depth < 0) {
+        const reordered = { left: null, right: null, value: delta } as unknown as Tree;
+        return sum(reordered);
+      }
+      return sum(build(depth, delta));
+    }
+  `, "--module", "run", ["--no-inline"]);
+  const result = run("[4,1.5]", "[3,2.5]", "[-1,7.5]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
+    .map(m => m[1]), ["1", "1", "0"], result.stderr);
+  const buildRef = (d, v) => d === 0 ? { value: v, left: null, right: null }
+    : { value: v, left: buildRef(d - 1, v + 1), right: buildRef(d - 1, v + 2) };
+  const sumRef = n => n === null ? 0 : n.value + sumRef(n.left) + sumRef(n.right);
+  assert.equal(result.stdout, `${sumRef(buildRef(4, 1.5))}\n${sumRef(buildRef(3, 2.5))}\n7.5\n`);
+});

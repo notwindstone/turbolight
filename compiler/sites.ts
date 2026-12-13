@@ -118,7 +118,7 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
           : site.op ? `elem-compound:${site.typedArray}:${site.op}` : "elem-store:" + site.typedArray;
       } else if (site.kind === "load" || site.kind === "store") {
         if (!site.prediction) return;
-        operation = site.kind + ":" + site.key;
+        operation = site.kind + ":" + site.key + (site.receiverShape ? "@" + site.receiverShape : "");
       } else {
         if (!site.prediction || !("op" in site) || !site.op) return;
         operation = site.op;
