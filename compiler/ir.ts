@@ -125,7 +125,6 @@ export interface ModuleIR {
   typescript: string;
   shapes: (Located & { name: string; fields: { name: string; type: string }[] })[];
   classes?: { name: string; shape: string }[];
-  callbackSpecs?: { target: string; targetName: string; paramIndex: number; paramName: string; callback: string; callSites: { caller: string; anchor: number; span: Span }[] }[];
   fusions?: { target: string; targetName: string; sites: { span: Span; replacement: string; kind: "array-pipeline" | "object-values"; shape?: string }[] }[];
   functions: FunctionIR[];
   builtinCalls: (Located & BuiltinSummary)[];

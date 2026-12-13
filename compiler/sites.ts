@@ -310,40 +310,14 @@ export function prepareSites(unit: Unit, names: string[], enabled: boolean, unbo
     }
     return out;
   };
-  const specEntries = new Map<string, { specName: string; targetName: string; paramIndex: number; callback: string; paramName: string; callSites: { caller: string; anchor: number; span: Span }[] }>();
   const fuseEntries = new Map<string, { fuseName: string; target: string; targetName: string }>();
-  if (ir.callbackSpecs?.length || ir.fusions?.length) {
+  if (ir.fusions?.length) {
     const jsAst = ts.createSourceFile("module.mjs", javascript, ts.ScriptTarget.ESNext, true, ts.ScriptKind.JS);
     const fnDeclsJs = new Map<string, ts.FunctionDeclaration>();
     for (const stmt of jsAst.statements) {
       if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
         fnDeclsJs.set(stmt.name.text, stmt);
       }
-    }
-    for (const spec of ir.callbackSpecs ?? []) {
-      if (!selected.has(spec.target) || names.length >= 4096) continue;
-      const fnNode = fnDeclsJs.get(spec.targetName);
-      if (!fnNode?.name || !fnNode.body) continue;
-      const key = `${spec.targetName}:${spec.paramIndex}:${spec.callback}`;
-      if (specEntries.has(key)) continue;
-      const specName = `__tl_spec_${spec.targetName}_${spec.callback}`;
-      if (reserved.has(specName)) continue;
-      reserved.add(specName);
-      const edits: { start: number; end: number; text: string }[] = [
-        { start: fnNode.name.getStart(jsAst), end: fnNode.name.end, text: specName },
-      ];
-      const walkCalls = (n: ts.Node) => {
-        if (ts.isFunctionLike(n) && n !== fnNode) return;
-        if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) &&
-            n.expression.text === spec.paramName) {
-          edits.push({ start: n.expression.getStart(jsAst), end: n.expression.end, text: spec.callback });
-        }
-        ts.forEachChild(n, walkCalls);
-      };
-      walkCalls(fnNode.body);
-      code += applyEdits(fnNode.getText(jsAst), fnNode.getStart(jsAst), edits) + "\n";
-      names.push(specName);
-      specEntries.set(key, { ...spec, specName });
     }
     for (const fusion of ir.fusions ?? []) {
       if (!selected.has(fusion.target) || names.length >= 4096) continue;
@@ -367,40 +341,11 @@ export function prepareSites(unit: Unit, names: string[], enabled: boolean, unbo
   const ends = new Map<string, number>();
   const sites = generatedSites(unit, ends, new Set([
     ...entries.values(),
-    ...[...specEntries.values()].map(s => s.specName),
     ...[...fuseEntries.values()].map(f => f.fuseName),
   ]), enabled && unboxed);
-  // Emit redirect-call hints at each caller site for monomorphized callback specs and fusions.
-  if (specEntries.size || fuseEntries.size) {
+  // Emit redirect-call hints at each caller site for fusions.
+  if (fuseEntries.size) {
     const jsAst2 = ts.createSourceFile("module.mjs", unit.javascript, ts.ScriptTarget.ESNext, true, ts.ScriptKind.JS);
-    for (const spec of specEntries.values()) {
-      for (const cs of spec.callSites) {
-        const callerEnd = ends.get(cs.caller);
-        if (callerEnd === undefined) continue;
-        const findCall = (n: ts.Node) => {
-          if (ts.isFunctionDeclaration(n) && n.end === callerEnd && n.body) {
-            const walkBody = (x: ts.Node) => {
-              if (ts.isCallExpression(x) && ts.isIdentifier(x.expression) &&
-                  x.expression.text === spec.targetName &&
-                  x.arguments[spec.paramIndex] &&
-                  ts.isIdentifier(x.arguments[spec.paramIndex]) &&
-                  (x.arguments[spec.paramIndex] as ts.Identifier).text === spec.callback) {
-                sites.push({
-                  end: callerEnd,
-                  pos: x.getStart(jsAst2),
-                  operation: `redirect-call:${spec.specName}:${spec.paramIndex}:${spec.callback}`,
-                });
-              }
-              ts.forEachChild(x, walkBody);
-            };
-            walkBody(n.body);
-            return;
-          }
-          ts.forEachChild(n, findCall);
-        };
-        findCall(jsAst2);
-      }
-    }
     for (const fuse of fuseEntries.values()) {
       const walkAll = (n: ts.Node, curEnd: number) => {
         if (ts.isFunctionDeclaration(n) && n.body) {

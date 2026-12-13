@@ -578,27 +578,10 @@ export function compileUnit(input: string): Unit {
     for (const [paramIdx, cbSet] of byParam) {
       const relevantCalls = pCalls.filter(pc => pc.paramIndex === paramIdx);
       if (!relevantCalls.length) continue;
-      if (cbSet.size === 1) {
-        const [cbName] = cbSet;
+      if (cbSet.size >= 1 && cbSet.size <= 4) {
+        const targetSpec = [...cbSet].join(";");
         for (const pc of relevantCalls) {
-          fnIr.sites.push({ kind: "call-target", anchor: pc.anchor, span: pc.span, target: cbName });
-        }
-      } else if (cbSet.size >= 2 && cbSet.size <= 4 && exportedFnNames.has(fnIr.id) &&
-                 decl.getText(source).length <= 4096) {
-        const param = decl.parameters[paramIdx];
-        if (!param || !ts.isIdentifier(param.name)) continue;
-        for (const cbName of cbSet) {
-          const matchingCallSites = incoming
-            .filter(c => c.args[paramIdx] === cbName)
-            .map(c => ({ caller: c.caller, anchor: c.anchor, span: c.span }));
-          (ir.callbackSpecs ??= []).push({
-            target: fnIr.id,
-            targetName: exportedFnNames.get(fnIr.id)!,
-            paramIndex: paramIdx,
-            paramName: param.name.text,
-            callback: cbName,
-            callSites: matchingCallSites,
-          });
+          fnIr.sites.push({ kind: "call-target", anchor: pc.anchor, span: pc.span, target: targetSpec });
         }
       }
     }

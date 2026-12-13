@@ -361,7 +361,7 @@ index 93f22899..4ea7376a 100644
        int const num_gp_parameters = ParamField::decode(param_counts);
        int const num_fp_parameters = FPParamField::decode(param_counts);
 diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
-index 2e589c6d..5c35192d 100644
+index 2e589c6d..9111ff24 100644
 --- a/src/compiler/bytecode-graph-builder.cc
 +++ b/src/compiler/bytecode-graph-builder.cc
 @@ -5,7 +5,10 @@
@@ -1382,7 +1382,7 @@ index 2e589c6d..5c35192d 100644
  void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
                                       Node* const* args, size_t arg_count,
                                       FeedbackSource feedback) {
-@@ -2652,13 +3485,166 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+@@ -2652,13 +3485,196 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
    SpeculationMode speculation_mode = GetSpeculationMode(feedback);
    CallFeedbackRelation call_feedback_relation =
        ComputeCallFeedbackRelation(feedback);
@@ -1463,16 +1463,46 @@ index 2e589c6d..5c35192d 100644
 +        *shared_info_.object(), bytecode_iterator().current_offset());
 +    if (call_hint != nullptr && call_hint->starts_with("call-target:") &&
 +        !expected) {
-+      std::string_view target_name = std::string_view(*call_hint).substr(12);
-+      for (const auto& callee : sites->callees) {
-+        if (callee.target->shared()->Name()->ToStdString() != target_name) continue;
-+        expected = jsgraph()->HeapConstantNoHole(callee.target);
++      std::string_view rest = std::string_view(*call_hint).substr(12);
++      std::vector<Handle<JSFunction>> targets;
++      size_t pos = 0;
++      while (pos <= rest.size() && targets.size() < 4) {
++        size_t sep = rest.find(';', pos);
++        std::string_view part = sep == std::string_view::npos
++                                    ? rest.substr(pos)
++                                    : rest.substr(pos, sep - pos);
++        for (const auto& callee : sites->callees) {
++          if (callee.target->shared()->Name()->ToStdString() == part) {
++            targets.push_back(callee.target);
++            break;
++          }
++        }
++        if (sep == std::string_view::npos) break;
++        pos = sep + 1;
++      }
++      if (!targets.empty()) {
++        const Operator* direct_op = javascript()->Call(
++            arg_count, CallFrequency(), FeedbackSource(), receiver_mode,
++            SpeculationMode::kAllowSpeculation,
++            CallFeedbackRelation::kUnrelated);
++        for (size_t i = 0; i + 1 < targets.size(); ++i) {
++          Node* cand = jsgraph()->HeapConstantNoHole(targets[i]);
++          Node* same = NewNode(simplified()->ReferenceEqual(), args[0], cand);
++          NewBranch(same);
++          {
++            SubEnvironment sub(this);
++            NewIfTrue();
++            Node* call = MakeNode(direct_op, static_cast<int>(arg_count), args);
++            call->ReplaceInput(JSCallNode::TargetIndex(), cand);
++            environment()->BindAccumulator(call, Environment::kAttachFrameState);
++            MergeIntoSuccessorEnvironment(bytecode_iterator().next_offset());
++          }
++          NewIfFalse();
++        }
++        expected = jsgraph()->HeapConstantNoHole(targets.back());
 +        Node* same = NewNode(simplified()->ReferenceEqual(), args[0], expected);
 +        NewNode(simplified()->CheckIf(DeoptimizeReason::kWrongCallTarget), same);
-+        op = javascript()->Call(arg_count, CallFrequency(), FeedbackSource(),
-+                                receiver_mode, SpeculationMode::kAllowSpeculation,
-+                                CallFeedbackRelation::kUnrelated);
-+        break;
++        op = direct_op;
 +      }
 +    } else if (call_hint != nullptr && call_hint->starts_with("redirect-call:") &&
 +               expected) {
@@ -1550,7 +1580,7 @@ index 2e589c6d..5c35192d 100644
  }
  
  Node* const* BytecodeGraphBuilder::ProcessCallVarArgs(
-@@ -3232,37 +4218,42 @@ CallFeedbackRelation BytecodeGraphBuilder::ComputeCallFeedbackRelation(
+@@ -3232,37 +4248,42 @@ CallFeedbackRelation BytecodeGraphBuilder::ComputeCallFeedbackRelation(
  }
  
  void BytecodeGraphBuilder::VisitBitwiseNot() {
@@ -1603,7 +1633,7 @@ index 2e589c6d..5c35192d 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Add(hint));
  }
  
-@@ -3289,79 +4280,90 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
+@@ -3289,79 +4310,90 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
  }
  
  void BytecodeGraphBuilder::VisitSub() {
@@ -1716,7 +1746,7 @@ index 2e589c6d..5c35192d 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->ShiftRightLogical(hint));
  }
  
-@@ -3389,86 +4391,98 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
+@@ -3389,86 +4421,98 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitAddSmi() {
@@ -1839,7 +1869,7 @@ index 2e589c6d..5c35192d 100644
    BuildBinarySmiOpWithEmbeddedFeedback(javascript()->ShiftRightLogical(hint));
  }
  
-@@ -3599,45 +4613,51 @@ void BytecodeGraphBuilder::BuildCompareOpWithEmbeddedFeedback(
+@@ -3599,45 +4643,51 @@ void BytecodeGraphBuilder::BuildCompareOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitTestEqual() {
@@ -1903,7 +1933,7 @@ index 2e589c6d..5c35192d 100644
    BuildCompareOpWithEmbeddedFeedback(
        javascript()->GreaterThanOrEqual(type_hint));
  }
-@@ -4035,6 +5055,39 @@ void BytecodeGraphBuilder::VisitGetIterator() {
+@@ -4035,6 +5085,39 @@ void BytecodeGraphBuilder::VisitGetIterator() {
    PrepareEagerCheckpoint();
    Node* receiver =
        environment()->LookupRegister(bytecode_iterator().GetRegisterOperand(0));
@@ -1943,7 +1973,7 @@ index 2e589c6d..5c35192d 100644
    FeedbackSource load_feedback = CreateFeedbackSourceForOperand(1);
    FeedbackSource call_feedback = CreateFeedbackSourceForOperand(2);
    const Operator* op = javascript()->GetIterator(load_feedback, call_feedback);
-@@ -4225,8 +5278,9 @@ void BytecodeGraphBuilder::VisitIllegal() {
+@@ -4225,8 +5308,9 @@ void BytecodeGraphBuilder::VisitIllegal() {
  }
  
  void BytecodeGraphBuilder::SwitchToMergeEnvironment(int current_offset) {
@@ -1955,7 +1985,7 @@ index 2e589c6d..5c35192d 100644
      mark_as_needing_eager_checkpoint(true);
      if (environment() != nullptr) {
        it->second->Merge(environment(),
-@@ -4290,7 +5344,8 @@ void BytecodeGraphBuilder::MergeIntoSuccessorEnvironment(int target_offset) {
+@@ -4290,7 +5374,8 @@ void BytecodeGraphBuilder::MergeIntoSuccessorEnvironment(int target_offset) {
      PrepareEagerCheckpoint();
    }
    BuildLoopExitsForBranch(target_offset);
@@ -3014,10 +3044,10 @@ index ce2d91e3..b7cfc53f 100644
        case IrOpcode::kArgumentsLengthState:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..16413919
+index 00000000..314fc3c3
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,2974 @@
+@@ -0,0 +1,2984 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -5004,7 +5034,17 @@ index 00000000..16413919
 +    std::unordered_set<std::string> hinted_exports;
 +    for (const auto& [offset, op] : sites.offsets) {
 +      if (op.starts_with("call-target:")) {
-+        hinted_exports.insert(op.substr(12));
++        std::string_view rest = std::string_view(op).substr(12);
++        size_t pos = 0;
++        while (pos <= rest.size()) {
++          size_t sep = rest.find(';', pos);
++          std::string_view part = sep == std::string_view::npos
++                                      ? rest.substr(pos)
++                                      : rest.substr(pos, sep - pos);
++          if (!part.empty()) hinted_exports.emplace(part);
++          if (sep == std::string_view::npos) break;
++          pos = sep + 1;
++        }
 +      } else if (op.starts_with("redirect-call:")) {
 +        std::string_view rest = std::string_view(op).substr(14);
 +        size_t c1 = rest.find(':');
