@@ -1633,3 +1633,28 @@ test("large discriminated unions (up to 64 shared-offset shapes) stay native and
     .map(m => m[1]), ["1", "1", "0"], result.stderr);
   assert.equal(result.stdout, "156\n156\n6\n");
 });
+
+test("anonymous structural object types specialize across reordered literals and mixed unions", t => {
+  const { run } = compileFixture(t, `
+    export function sum(p: { x: number; y: number }): number { return p.x + p.y; }
+    export function check(v: string | null | undefined | { success: boolean; code: number }): number {
+      if (v == null || typeof v === "string") return 0;
+      return v.success ? v.code : 1;
+    }
+    export function run(mode: number) {
+      const a = { x: 1.5, y: 2.5 };
+      const b = { y: 3.5, x: 4.5 };
+      if (mode > 1) {
+        const obj = { success: true, code: 10 };
+        return sum(a) + sum(b) + check(obj);
+      }
+      const res = mode === 0 ? null : "hi";
+      return sum(a) + sum(b) + check(res);
+    }
+  `, "--module", "run", ["--no-inline"]);
+  const result = run("[0]", "[1]", "[2]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
+    .map(m => m[1]), ["1", "1", "1"], result.stderr);
+  assert.equal(result.stdout, "12\n12\n22\n");
+});

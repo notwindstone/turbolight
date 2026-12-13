@@ -429,3 +429,20 @@ test("polymorphic unions, string operations, and class constructor shapes emit h
   const vecShape = unit.ir.shapes.find(s => s.name === "Vec2");
   assert.deepEqual(vecShape?.fields.map(f => f.name), ["x", "y"]);
 });
+
+test("anonymous inline object types collect physical layouts by structural key", t => {
+  const unit = compileUnit(source(t, `
+    export function makeA(x: number, y: number) { return { x, y }; }
+    export function makeB(x: number, y: number) { return { y, x }; }
+    export function sum(p: { x: number; y: number }): number { return p.x + p.y; }
+    export function check(v: string | null | undefined | { success: boolean }): number {
+      if (v == null || typeof v === "string") return 0;
+      return v.success ? 1 : 0;
+    }
+    export function ok() { return { success: true }; }
+  `));
+  const ops = generatedSites(unit).map(s => s.operation);
+  assert.ok(ops.includes("load:x@x,y;y,x"), ops.join(","));
+  assert.ok(ops.includes("load:y@x,y;y,x"), ops.join(","));
+  assert.ok(ops.includes("load:success@success|T"), ops.join(","));
+});

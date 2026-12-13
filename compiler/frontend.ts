@@ -112,12 +112,33 @@ export function compileUnit(input: string): Unit {
   const type = (node: ts.Node) => checker.getTypeAtLocation(node);
   const numeric = (node: ts.Node) => isNumber(type(node));
   const stringy = (node: ts.Node) => isString(type(node));
+  const structuralKey = (t: ts.Type): string | null => {
+    if (!(t.flags & ts.TypeFlags.Object) || t.isUnionOrIntersection()) return null;
+    if (t.getCallSignatures().length || t.getConstructSignatures().length) return null;
+    if (checker.getIndexTypeOfType(t, ts.IndexKind.String) ||
+        checker.getIndexTypeOfType(t, ts.IndexKind.Number)) return null;
+    if (t.symbol?.declarations?.some(d => program.isSourceFileDefaultLibrary(d.getSourceFile()))) {
+      return null;
+    }
+    const props = t.getProperties();
+    if (!props.length || props.length > 252) return null;
+    const entries: string[] = [];
+    for (const p of props) {
+      if (p.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Optional)) return null;
+      const pt = checker.getTypeOfSymbol(p);
+      entries.push(`${p.name}:${isNumber(pt) ? "D" : "T"}`);
+    }
+    entries.sort();
+    return "struct:" + entries.join(",");
+  };
   const singleTypeKey = (t: ts.Type): string | null => {
     if (!(t.flags & ts.TypeFlags.Object) || t.isUnionOrIntersection()) return null;
     const sym = t.aliasSymbol ?? t.symbol;
     const decl = sym?.declarations?.find(d => d.getSourceFile() === source);
-    if (!sym || !decl) return null;
-    return `${sym.name}@${decl.getStart(source)}`;
+    if (sym && decl && (ts.isInterfaceDeclaration(decl) || ts.isTypeAliasDeclaration(decl))) {
+      return `${sym.name}@${decl.getStart(source)}`;
+    }
+    return structuralKey(t);
   };
   const typeKeys = (t: ts.Type): string[] | null => {
     const nonNull = checker.getNonNullableType(t);
@@ -310,14 +331,19 @@ export function compileUnit(input: string): Unit {
                prediction: (value.type === "number" ? "Double" : "Tagged") as "Double" | "Tagged" }));
           sites.push({ kind: "allocation", object: object.id, anchor: node.getStart(source),
             span: object.span, fields });
-          const ctx = checker.getContextualType(node);
-          const tKeys = ctx ? typeKeys(ctx) : null;
-          if (tKeys && tKeys.length === 1 && fields.length <= 252) {
+          if (fields.length <= 252) {
             const layoutStr = fields.map(f => f.prediction === "Double" ? "D" : "T").join("");
             const shapeSpec = fields.map(f => f.name).join(",") + (layoutStr.includes("T") ? "|" + layoutStr : "");
-            let set = typeShapes.get(tKeys[0]);
-            if (!set) { set = new Set(); typeShapes.set(tKeys[0], set); }
-            set.add(shapeSpec);
+            const recordShape = (key: string) => {
+              let set = typeShapes.get(key);
+              if (!set) { set = new Set(); typeShapes.set(key, set); }
+              set.add(shapeSpec);
+            };
+            const ctx = checker.getContextualType(node);
+            const tKeys = ctx ? typeKeys(ctx) : null;
+            if (tKeys && tKeys.length === 1) recordShape(tKeys[0]);
+            const sKey = "struct:" + fields.map(f => `${f.name}:${f.prediction === "Double" ? "D" : "T"}`).sort().join(",");
+            recordShape(sKey);
           }
         }
         return;
