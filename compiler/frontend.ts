@@ -3,7 +3,7 @@ import path from "node:path";
 import ts from "typescript";
 import { createVirtualObjects } from "./virtual-objects.ts";
 import { analyzeEscapes } from "./escape.ts";
-import { analyzeFusions } from "./fusion.ts";
+import { analyzeClosurePurity } from "./purity.ts";
 import { builtinSummary } from "./builtins.ts";
 import { hasBody, type FunctionBody } from "./ast.ts";
 import { at, type ElementReceiverKind, type ModuleIR, type Site, type Span, type TypedArrayName, type Unit } from "./ir.ts";
@@ -72,6 +72,8 @@ const stringMethods = new Set([
 
 const arrayMethods = new Set([
   "push", "pop", "at", "indexOf", "includes", "slice",
+  "filter", "map", "reduce", "forEach", "some", "every", "find", "findIndex",
+  "sort", "reverse", "toSorted", "toReversed",
 ]);
 
 function isNumber(type: ts.Type): boolean {
@@ -195,6 +197,11 @@ export function compileUnit(input: string): Unit {
     if (!checker.isArrayType(t)) return null;
     if (!t.symbol?.declarations?.some(d => program.isSourceFileDefaultLibrary(d.getSourceFile()))) {
       return null;
+    }
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
+        ts.isIdentifier(node.expression.expression) && node.expression.expression.text === "Object" &&
+        node.expression.name.text === "values") {
+      return "ArrayAny";
     }
     const [elem] = checker.getTypeArguments(t as ts.TypeReference);
     return elem && isNumber(elem) ? "ArrayNumber" : "ArrayAny";
@@ -370,7 +377,15 @@ export function compileUnit(input: string): Unit {
     // Keep evaluation order for the temporary legacy adapter. The spans,
     // including those of unpredicted operations, are the frontend identities.
     function walk(node: ts.Node | undefined) {
-      if (!node || ts.isFunctionLike(node) || ts.isTypeNode(node)) return;
+      if (!node || ts.isTypeNode(node)) return;
+      if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) {
+        const purity = analyzeClosurePurity(node);
+        if (purity) {
+          sites.push({ kind: "pure-closure", anchor: node.getStart(source), span: span(node), usesSecondParam: purity.usesSecondParam });
+        }
+        return;
+      }
+      if (ts.isFunctionLike(node)) return;
       if (ts.isCallExpression(node)) {
         const summary = builtinSummary(node, program, checker);
         if (summary) ir.builtinCalls.push({ span: span(node), ...summary });
@@ -451,7 +466,7 @@ export function compileUnit(input: string): Unit {
             };
             const ctx = checker.getContextualType(node);
             const tKeys = ctx ? typeKeys(ctx) : null;
-            if (tKeys && tKeys.length === 1) recordShape(tKeys[0]);
+            if (tKeys && tKeys.length === 1) recordShape(at(tKeys, 0));
             const sKey = "struct:" + fields.map(f => `${f.name}:${f.prediction === "Double" ? "D" : "T"}`).sort().join(",");
             recordShape(sKey);
           }
@@ -587,7 +602,6 @@ export function compileUnit(input: string): Unit {
     }
   }
   analyzeEscapes(source, checker, ir, id, numeric, objects);
-  analyzeFusions(source, checker, ir, id, numeric, arrayKind, typeKeys, typeShapes, fnDecls, exportedFnNames);
   // A local layout is only a candidate. At the access V8 still verifies
   // the actual producer and descriptor before lowering the load or store.
   const taggedKeys = new Set<string>();
@@ -617,7 +631,7 @@ export function compileUnit(input: string): Unit {
             let commonRep = "";
             let sameOffsetAndRep = true;
             for (const shapeSpec of collected) {
-              const [keysPart, layoutPart] = shapeSpec.split("|");
+              const [keysPart = "", layoutPart] = shapeSpec.split("|");
               const keyIdx = keysPart.split(",").indexOf(site.key);
               if (keyIdx < 0) { allHaveKey = false; break; }
               const rep = layoutPart && layoutPart[keyIdx] === "T" ? "T" : "D";

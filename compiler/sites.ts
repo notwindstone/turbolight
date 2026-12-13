@@ -84,6 +84,9 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
   }
   function visit(node: ts.Node, scope: Scope | undefined) {
     if (ts.isFunctionLike(node)) {
+      if (scope && (ts.isArrowFunction(node) || ts.isFunctionExpression(node))) {
+        bind("pure-closure", node.getStart(js), node.end);
+      }
       scope = undefined;
       if (ts.isFunctionDeclaration(node) && node.body) {
         const position = original(node.end);
@@ -117,6 +120,8 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
         operation = "for-of:" + site.arrayKind;
       } else if (site.kind === "call-target") {
         operation = "call-target:" + site.target;
+      } else if (site.kind === "pure-closure") {
+        operation = site.usesSecondParam ? "pure-fn:1" : "pure-fn:0";
       } else if (site.kind === "element-load" || site.kind === "element-store") {
         if (!site.prediction) return;
         operation = site.kind === "element-load"
@@ -159,7 +164,12 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
           bind("compare", node.left.end, op);
         }
       } else if (ts.isPropertyAccessExpression(node)) {
-        bind("load", node.name.getStart(js), node.name.getStart(js), node.name.text);
+        const namePos = node.name.getStart(js);
+        bind("load", namePos, namePos, node.name.text);
+        if (ts.isCallExpression(node.expression)) {
+          const dot = javascript.indexOf(".", node.expression.end);
+          if (dot >= 0 && dot < namePos) bind("load", namePos, dot, node.name.text);
+        }
       } else if (ts.isElementAccessExpression(node)) {
         const bracket = javascript.indexOf("[", node.expression.end);
         if (bracket >= 0) bind("element-load", node.expression.end, bracket);
@@ -302,69 +312,9 @@ export function prepareSites(unit: Unit, names: string[], enabled: boolean, unbo
     }
     a.entry = name;
   }
-  const applyEdits = (baseText: string, baseStart: number, edits: { start: number; end: number; text: string }[]) => {
-    const sorted = [...edits].sort((a, b) => b.start - a.start);
-    let out = baseText;
-    for (const e of sorted) {
-      out = out.slice(0, e.start - baseStart) + e.text + out.slice(e.end - baseStart);
-    }
-    return out;
-  };
-  const fuseEntries = new Map<string, { fuseName: string; target: string; targetName: string }>();
-  if (ir.fusions?.length) {
-    const jsAst = ts.createSourceFile("module.mjs", javascript, ts.ScriptTarget.ESNext, true, ts.ScriptKind.JS);
-    const fnDeclsJs = new Map<string, ts.FunctionDeclaration>();
-    for (const stmt of jsAst.statements) {
-      if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
-        fnDeclsJs.set(stmt.name.text, stmt);
-      }
-    }
-    for (const fusion of ir.fusions ?? []) {
-      if (!selected.has(fusion.target) || names.length >= 4096) continue;
-      const fnNode = fnDeclsJs.get(fusion.targetName);
-      if (!fnNode?.name || !fnNode.body || fusion.sites.length !== 1) continue;
-      const retStmt = fnNode.body.statements.find(ts.isReturnStatement);
-      if (!retStmt) continue;
-      const fuseName = `__tl_fuse_${fusion.targetName}`;
-      if (reserved.has(fuseName)) continue;
-      reserved.add(fuseName);
-      const edits = [
-        { start: fnNode.name.getStart(jsAst), end: fnNode.name.end, text: fuseName },
-        { start: retStmt.getStart(jsAst), end: retStmt.end, text: fusion.sites[0].replacement },
-      ];
-      code += applyEdits(fnNode.getText(jsAst), fnNode.getStart(jsAst), edits) + "\n";
-      names.push(fuseName);
-      fuseEntries.set(fusion.target, { fuseName, target: fusion.target, targetName: fusion.targetName });
-    }
-  }
   if (code) unit.javascript = javascript.replace(/\/\/# sourceMappingURL=.*$/, match => code + match);
   const ends = new Map<string, number>();
-  const sites = generatedSites(unit, ends, new Set([
-    ...entries.values(),
-    ...[...fuseEntries.values()].map(f => f.fuseName),
-  ]), enabled && unboxed);
-  // Emit redirect-call hints at each caller site for fusions.
-  if (fuseEntries.size) {
-    const jsAst2 = ts.createSourceFile("module.mjs", unit.javascript, ts.ScriptTarget.ESNext, true, ts.ScriptKind.JS);
-    for (const fuse of fuseEntries.values()) {
-      const walkAll = (n: ts.Node, curEnd: number) => {
-        if (ts.isFunctionDeclaration(n) && n.body) {
-          curEnd = n.end;
-          if (n.name?.text === fuse.fuseName) return;
-        }
-        if (curEnd > 0 && ts.isCallExpression(n) && ts.isIdentifier(n.expression) &&
-            n.expression.text === fuse.targetName) {
-          sites.push({
-            end: curEnd,
-            pos: n.getStart(jsAst2),
-            operation: `redirect-call:${fuse.fuseName}:-1:`,
-          });
-        }
-        ts.forEachChild(n, child => walkAll(child, curEnd));
-      };
-      walkAll(jsAst2, 0);
-    }
-  }
+  const sites = generatedSites(unit, ends, new Set(entries.values()), enabled && unboxed);
   const calls: CallPlan[] = [];
   if (enabled) {
     const deferred = new Set(ir.allocations.filter(a => a.deferred).map(a => a.span[0]));

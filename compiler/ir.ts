@@ -23,6 +23,7 @@ export type Site = Located & { anchor: number } & (
   | { kind: "empty-array"; elementsKind: "Double" }
   | { kind: "for-of"; arrayKind: "ArrayNumber" | "ArrayAny" }
   | { kind: "call-target"; target: string }
+  | { kind: "pure-closure"; usesSecondParam: boolean }
   | { kind: "allocation"; object: number;
       fields: (Located & { name: string; prediction: FieldRepresentation })[] }
 );
@@ -125,7 +126,6 @@ export interface ModuleIR {
   typescript: string;
   shapes: (Located & { name: string; fields: { name: string; type: string }[] })[];
   classes?: { name: string; shape: string }[];
-  fusions?: { target: string; targetName: string; sites: { span: Span; replacement: string; kind: "array-pipeline" | "object-values"; shape?: string }[] }[];
   functions: FunctionIR[];
   builtinCalls: (Located & BuiltinSummary)[];
   virtualObjects: VirtualObjects;

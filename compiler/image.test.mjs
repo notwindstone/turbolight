@@ -795,6 +795,43 @@ test("wide numeric calls consume stack results and deopt before a failed argumen
   assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
 });
 
+test("generalizing a private prefix invalidates its compiled reader on the first write", t => {
+  const { image } = compileFixture(t, `
+    export function make(x: number) {
+      return { x, tag: "row", y: x + 1, active: true };
+    }
+    export function first(p: {x:number, tag:string, y:number, active:boolean}) {
+      return p.x + 2;
+    }
+    export function middle(p: {x:number, tag:string, y:number, active:boolean}) {
+      return p.y + 3;
+    }
+    export function other(x: number) {
+      return { x, label: "other", y: x + 1, active: true };
+    }
+    export function independent(p: {x:number, label:string, y:number, active:boolean}) {
+      return p.x + 4;
+    }
+  `, "--module", "make,first,middle,other,independent", ["--no-inline"]);
+  enableGcForImage(image);
+  const output = execFileSync(host, [...flags, "--expose-gc", "-e", `
+    const { make, first, middle, other, independent } = Turbolight.loadImage(arguments[0]);
+    const row = make(4);
+    const sibling = other(5);
+    print(first(row), middle(row), Turbolight.isOptimized(first), Turbolight.isOptimized(middle));
+    gc();
+    row.x = "a";
+    print(Turbolight.isOptimized(first), first(row));
+    row.y = "b";
+    print(Turbolight.isOptimized(middle), middle(row));
+    // Same capacity and first field, but a different private transition tree.
+    print(Turbolight.isOptimized(independent), independent(sibling));
+    sibling.x = "c";
+    print(Turbolight.isOptimized(independent), independent(sibling));
+  `, "--", image], { env: frozenEnv, encoding: "utf8" });
+  assert.equal(output, "6 8 true true\nfalse a2\nfalse b3\ntrue 9\nfalse c4\n");
+});
+
 test("a single-use mixed literal passes stack fields to a numeric consumer", t => {
   const { run, diagnostics } = compileFixture(t, `
     export function sum(p: {a:number, b:number, c:number, d:number, e:number,
@@ -1786,20 +1823,30 @@ test("collection fusion eliminates intermediate arrays for filter/map/reduce, to
     export function sumVec(v: Vec3): number {
       return Object.values(v).filter(x => x > 2).map(x => x * 10).reduce((a, b) => a + b, 0);
     }
+    export function splitVars(arr: number[]): number {
+      const filtered = arr.filter(x => x > 0);
+      const mapped = filtered.map(x => x * 3);
+      return mapped.reduce((a, b) => a + b, 0);
+    }
+    export function barrierPipeline(arr: number[]): number {
+      return arr.filter(x => x > 0).toSorted((a, b) => a - b).map(x => x * 2).reduce((a, b) => a + b, 0);
+    }
     export function run(scale: number) {
       const data: number[] = [-3, 1, -1, 4, 2];
       const small: number[] = [1, 2, 3];
       const v: Vec3 = { x: 1.5 * scale, y: 2.5 * scale, z: 3.5 * scale };
       const top = sortedDesc(data);
-      return pipeline(data) + top[0] + top[2] + revReduce(small) + sumVec(v) + data[0];
+      return pipeline(data) + top[0] + top[2] + revReduce(small) + sumVec(v)
+        + splitVars(data) + barrierPipeline(data) + data[0];
     }
-  `, "--module", "run", ["--no-inline"]);
+  `, "--module", "run");
   const result = run("[1]", "[2]");
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
     .map(m => m[1]), ["1", "1"], result.stderr);
-  // pipeline=17, top=[8,4,2] -> top[0]+top[2]=10, revReduce([1,2,3])=[4,3,2]->432, data[0]=-3
-  // scale=1: v=[1.5,2.5,3.5] -> >2: [2.5,3.5] *10 -> 60 -> 17+10+432+60-3 = 516
-  // scale=2: v=[3,5,7] -> >2: [3,5,7] *10 -> 150 -> 17+10+432+150-3 = 606
-  assert.equal(result.stdout, "516\n606\n");
+  // pipeline=17, top=[8,4,2] -> top[0]+top[2]=10, revReduce([1,2,3])=[4,3,2]->432,
+  // splitVars(data)=21, barrierPipeline(data)=14, data[0]=-3
+  // scale=1: sumVec=60 -> 17+10+432+60+21+14-3 = 551
+  // scale=2: sumVec=150 -> 17+10+432+150+21+14-3 = 641
+  assert.equal(result.stdout, "551\n641\n");
 });
