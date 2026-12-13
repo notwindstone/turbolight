@@ -1515,3 +1515,32 @@ test("frozen Map and Set method folding stays native and deopts on subclass or c
     .map(m => m[1]), ["1", "1", "0"], result.stderr);
   assert.equal(result.stdout, "60\n42\n300\n");
 });
+
+test("fast JS Array ops and array literals stay native and handle transitions and deopt", t => {
+  const { run } = compileFixture(t, `
+    export function sumNums(a: number[]): number {
+      let total = 0;
+      for (let i = 0; i < a.length; ++i) total += a[i];
+      return total;
+    }
+    export function run(n: number, delta: number) {
+      const a: number[] = [];
+      for (let i = 0; i < n; ++i) a.push(i * delta);
+      const popped = a.pop() ?? 0;
+      const smi: number[] = [1, 2, 3];
+      const dbl: number[] = [1.5, 2.5];
+      const tags: string[] = ["x", "y"];
+      const nested = [[1, 2], [3, 4]];
+      smi[0] += 10;
+      tags[1] = "z";
+      return sumNums(a) + sumNums(smi) + sumNums(dbl) + popped + tags.length + nested[1][0];
+    }
+  `, "--module", "run", ["--no-inline"]);
+  const result = run("[5,1]", "[4,0.5]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
+    .map(m => m[1]), ["1", "1"], result.stderr);
+  // n=5, delta=1: a=[0,1,2,3], popped=4, smi=[11,2,3]=16, dbl=4, tags.length=2, nested[1][0]=3 -> 6+16+4+4+2+3=35
+  // n=4, delta=0.5: a=[0,0.5,1], popped=1.5, smi=16, dbl=4, tags.length=2, nested[1][0]=3 -> 1.5+16+4+1.5+2+3=28
+  assert.equal(result.stdout, "35\n28\n");
+});

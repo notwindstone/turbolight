@@ -361,7 +361,7 @@ index 93f22899..4ea7376a 100644
        int const num_gp_parameters = ParamField::decode(param_counts);
        int const num_fp_parameters = FPParamField::decode(param_counts);
 diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
-index 2e589c6d..24f35c39 100644
+index 2e589c6d..9767156b 100644
 --- a/src/compiler/bytecode-graph-builder.cc
 +++ b/src/compiler/bytecode-graph-builder.cc
 @@ -5,7 +5,10 @@
@@ -672,7 +672,7 @@ index 2e589c6d..24f35c39 100644
    uint32_t feedback_slot_index = bytecode_iterator().GetFeedbackSlotOperand(1);
    Node* node =
        BuildLoadGlobal(name, feedback_slot_index, TypeofMode::kNotInside);
-@@ -2105,11 +2321,60 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
+@@ -2105,11 +2321,70 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
    Node* object =
        environment()->LookupRegister(bytecode_iterator().GetRegisterOperand(0));
    NameRef name = MakeRefForConstantPoolOperand<Name>(1);
@@ -700,17 +700,27 @@ index 2e589c6d..24f35c39 100644
 +        std::string_view method_name = spec.substr(sep + kProto.size());
 +        ZoneVector<MapRef> maps(graph_zone());
 +        Tagged<NativeContext> nc = *isolate()->native_context();
++        std::string_view intrinsic_owner = ctor_name;
 +        if (ctor_name == "Map") {
 +          maps.push_back(MakeRef(broker(), nc->js_map_map()));
 +        } else if (ctor_name == "Set") {
 +          maps.push_back(MakeRef(broker(), nc->js_set_map()));
++        } else if (ctor_name == "ArrayNumber") {
++          maps.push_back(MakeRef(broker(), nc->js_array_packed_smi_elements_map()));
++          maps.push_back(MakeRef(broker(), nc->js_array_packed_double_elements_map()));
++          intrinsic_owner = "Array";
++        } else if (ctor_name == "ArrayAny") {
++          maps.push_back(MakeRef(broker(), nc->js_array_packed_smi_elements_map()));
++          maps.push_back(MakeRef(broker(), nc->js_array_packed_double_elements_map()));
++          maps.push_back(MakeRef(broker(), nc->js_array_packed_elements_map()));
++          intrinsic_owner = "Array";
 +        }
 +        if (!maps.empty()) {
 +          for (const auto& intrinsic : sites->intrinsics) {
 +            if (intrinsic.parent < 0 || intrinsic.name != method_name) continue;
 +            const auto& proto = sites->intrinsics[intrinsic.parent];
 +            if (proto.parent < 0 || std::string_view(proto.name) != "prototype") continue;
-+            if (sites->intrinsics[proto.parent].name != ctor_name) continue;
++            if (sites->intrinsics[proto.parent].name != intrinsic_owner) continue;
 +            NewNode(simplified()->CheckMaps(
 +                        CheckMapsFlag::kNone,
 +                        ZoneRefSet<Map>(maps.begin(), maps.end(), graph_zone())),
@@ -734,7 +744,7 @@ index 2e589c6d..24f35c39 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2157,7 +2422,9 @@ void BytecodeGraphBuilder::VisitGetKeyedProperty() {
+@@ -2157,7 +2432,9 @@ void BytecodeGraphBuilder::VisitGetKeyedProperty() {
    const Operator* op = javascript()->LoadProperty(feedback);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -745,7 +755,7 @@ index 2e589c6d..24f35c39 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2199,6 +2466,36 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+@@ -2199,6 +2476,36 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
    NameRef name = MakeRefForConstantPoolOperand<Name>(1);
    FeedbackSource feedback = CreateFeedbackSourceForOperand(2);
  
@@ -782,7 +792,7 @@ index 2e589c6d..24f35c39 100644
    const Operator* op;
    if (store_mode == NamedStoreMode::kDefineOwn) {
      DCHECK_EQ(FeedbackSlotKind::kDefineNamedOwn,
-@@ -2218,7 +2515,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+@@ -2218,7 +2525,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
    }
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -798,7 +808,7 @@ index 2e589c6d..24f35c39 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2249,7 +2553,9 @@ void BytecodeGraphBuilder::VisitGetPrivateField() {
+@@ -2249,7 +2563,9 @@ void BytecodeGraphBuilder::VisitGetPrivateField() {
    const Operator* op = javascript()->LoadProperty(feedback);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -809,7 +819,7 @@ index 2e589c6d..24f35c39 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2290,7 +2596,9 @@ void BytecodeGraphBuilder::VisitSetPrivateField() {
+@@ -2290,7 +2606,9 @@ void BytecodeGraphBuilder::VisitSetPrivateField() {
    const Operator* op = javascript()->SetKeyedProperty(language_mode, source);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -820,7 +830,7 @@ index 2e589c6d..24f35c39 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2348,7 +2656,9 @@ void BytecodeGraphBuilder::VisitSetKeyedProperty() {
+@@ -2348,7 +2666,9 @@ void BytecodeGraphBuilder::VisitSetKeyedProperty() {
    const Operator* op = javascript()->SetKeyedProperty(language_mode, source);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -831,7 +841,7 @@ index 2e589c6d..24f35c39 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2383,7 +2693,9 @@ void BytecodeGraphBuilder::VisitDefineKeyedOwnProperty() {
+@@ -2383,7 +2703,9 @@ void BytecodeGraphBuilder::VisitDefineKeyedOwnProperty() {
        javascript()->DefineKeyedOwnProperty(language_mode, source);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -842,7 +852,7 @@ index 2e589c6d..24f35c39 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2571,11 +2883,58 @@ void BytecodeGraphBuilder::VisitCreateObjectLiteral() {
+@@ -2571,11 +2893,58 @@ void BytecodeGraphBuilder::VisitCreateObjectLiteral() {
    int literal_flags =
        interpreter::CreateObjectLiteralFlags::FlagsBits::decode(bytecode_flags);
    int number_of_properties = constant_properties.boilerplate_properties_count();
@@ -901,7 +911,7 @@ index 2e589c6d..24f35c39 100644
    environment()->BindAccumulator(literal, Environment::kAttachFrameState);
  }
  
-@@ -2640,6 +2999,442 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
+@@ -2640,6 +3009,442 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
    return all;
  }
  
@@ -1344,7 +1354,7 @@ index 2e589c6d..24f35c39 100644
  void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
                                       Node* const* args, size_t arg_count,
                                       FeedbackSource feedback) {
-@@ -2652,13 +3447,118 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+@@ -2652,13 +3457,118 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
    SpeculationMode speculation_mode = GetSpeculationMode(feedback);
    CallFeedbackRelation call_feedback_relation =
        ComputeCallFeedbackRelation(feedback);
@@ -1464,7 +1474,7 @@ index 2e589c6d..24f35c39 100644
  }
  
  Node* const* BytecodeGraphBuilder::ProcessCallVarArgs(
-@@ -3232,37 +4132,42 @@ CallFeedbackRelation BytecodeGraphBuilder::ComputeCallFeedbackRelation(
+@@ -3232,37 +4142,42 @@ CallFeedbackRelation BytecodeGraphBuilder::ComputeCallFeedbackRelation(
  }
  
  void BytecodeGraphBuilder::VisitBitwiseNot() {
@@ -1517,7 +1527,7 @@ index 2e589c6d..24f35c39 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Add(hint));
  }
  
-@@ -3289,79 +4194,90 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
+@@ -3289,79 +4204,90 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
  }
  
  void BytecodeGraphBuilder::VisitSub() {
@@ -1630,7 +1640,7 @@ index 2e589c6d..24f35c39 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->ShiftRightLogical(hint));
  }
  
-@@ -3389,86 +4305,98 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
+@@ -3389,86 +4315,98 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitAddSmi() {
@@ -1753,7 +1763,7 @@ index 2e589c6d..24f35c39 100644
    BuildBinarySmiOpWithEmbeddedFeedback(javascript()->ShiftRightLogical(hint));
  }
  
-@@ -3599,45 +4527,51 @@ void BytecodeGraphBuilder::BuildCompareOpWithEmbeddedFeedback(
+@@ -3599,45 +4537,51 @@ void BytecodeGraphBuilder::BuildCompareOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitTestEqual() {
@@ -1817,7 +1827,7 @@ index 2e589c6d..24f35c39 100644
    BuildCompareOpWithEmbeddedFeedback(
        javascript()->GreaterThanOrEqual(type_hint));
  }
-@@ -4225,8 +5159,9 @@ void BytecodeGraphBuilder::VisitIllegal() {
+@@ -4225,8 +5169,9 @@ void BytecodeGraphBuilder::VisitIllegal() {
  }
  
  void BytecodeGraphBuilder::SwitchToMergeEnvironment(int current_offset) {
@@ -1829,7 +1839,7 @@ index 2e589c6d..24f35c39 100644
      mark_as_needing_eager_checkpoint(true);
      if (environment() != nullptr) {
        it->second->Merge(environment(),
-@@ -4290,7 +5225,8 @@ void BytecodeGraphBuilder::MergeIntoSuccessorEnvironment(int target_offset) {
+@@ -4290,7 +5235,8 @@ void BytecodeGraphBuilder::MergeIntoSuccessorEnvironment(int target_offset) {
      PrepareEagerCheckpoint();
    }
    BuildLoopExitsForBranch(target_offset);
@@ -1877,7 +1887,7 @@ index 514f6b79..7bfb4c38 100644
      }
      deps_.Invalidate();
 diff --git a/src/compiler/js-create-lowering.cc b/src/compiler/js-create-lowering.cc
-index f59eb176..b9c0512a 100644
+index f59eb176..19ec6919 100644
 --- a/src/compiler/js-create-lowering.cc
 +++ b/src/compiler/js-create-lowering.cc
 @@ -4,7 +4,9 @@
@@ -1890,15 +1900,16 @@ index f59eb176..b9c0512a 100644
  
  #include "src/common/globals.h"
  #include "src/compiler/access-builder.h"
-@@ -19,6 +21,7 @@
+@@ -19,6 +21,8 @@
  #include "src/compiler/node.h"
  #include "src/compiler/simplified-operator.h"
  #include "src/compiler/state-values-utils.h"
++#include "src/compiler/turbolight-aot.h"
 +#include "src/compiler/turbolight-hints.h"
  #include "src/execution/protectors.h"
  #include "src/objects/arguments.h"
  #include "src/objects/contexts.h"
-@@ -28,6 +31,7 @@
+@@ -28,6 +32,7 @@
  #include "src/objects/js-generator.h"
  #include "src/objects/js-promise.h"
  #include "src/objects/js-regexp-inl.h"
@@ -1906,10 +1917,83 @@ index f59eb176..b9c0512a 100644
  #include "src/objects/objects-inl.h"
  #include "src/sandbox/check.h"
  
-@@ -1143,6 +1147,117 @@ Reduction JSCreateLowering::ReduceJSCreateLiteralArrayOrObject(Node* node) {
+@@ -1143,6 +1148,190 @@ Reduction JSCreateLowering::ReduceJSCreateLiteralArrayOrObject(Node* node) {
      ReplaceWithValue(node, value, effect, control);
      return Replace(value);
    }
++
++  if (node->opcode() == IrOpcode::kJSCreateLiteralArray &&
++      TurbolightAot::IsEmitting() && broker()->IsMainThread()) {
++    Handle<HeapObject> constant_obj = p.constant().object();
++    if (IsArrayBoilerplateDescription(*constant_obj)) {
++      Handle<ArrayBoilerplateDescription> desc =
++          Cast<ArrayBoilerplateDescription>(constant_obj);
++      ElementsKind kind = desc->elements_kind();
++      Tagged<FixedArrayBase> const_elems = desc->constant_elements();
++      int length = const_elems->length().value();
++      if ((kind == PACKED_SMI_ELEMENTS || kind == PACKED_DOUBLE_ELEMENTS ||
++           kind == PACKED_ELEMENTS) &&
++          length >= 0 && length <= 32) {
++        MapRef array_map =
++            native_context().GetInitialJSArrayMap(broker(), kind);
++        bool ok = true;
++        Node* elements = jsgraph()->EmptyFixedArrayConstant();
++        if (length > 0 && kind == PACKED_DOUBLE_ELEMENTS &&
++            IsFixedDoubleArray(const_elems)) {
++          Tagged<FixedDoubleArray> darr = Cast<FixedDoubleArray>(const_elems);
++          for (int i = 0; i < length; ++i) {
++            if (darr->is_the_hole(i)) { ok = false; break; }
++          }
++          if (ok) {
++            AllocationBuilder aa(jsgraph(), broker(), effect, control);
++            aa.AllocateArray(length, broker()->fixed_double_array_map());
++            for (int i = 0; i < length; ++i) {
++              aa.Store(AccessBuilder::ForFixedDoubleArrayElement(),
++                       jsgraph()->ConstantNoHole(i),
++                       jsgraph()->ConstantNoHole(darr->get_scalar(i)));
++            }
++            elements = effect = aa.Finish();
++          }
++        } else if (length > 0 && IsFixedArray(const_elems)) {
++          Tagged<FixedArray> arr = Cast<FixedArray>(const_elems);
++          for (int i = 0; i < length; ++i) {
++            Tagged<Object> raw = arr->get(i);
++            if (!IsSmi(raw) && !IsHeapNumber(raw) && !IsString(raw) &&
++                !IsBoolean(raw) && !IsNullOrUndefined(raw)) {
++              ok = false;
++              break;
++            }
++          }
++          if (ok) {
++            AllocationBuilder aa(jsgraph(), broker(), effect, control);
++            aa.AllocateArray(length, broker()->fixed_array_map());
++            for (int i = 0; i < length; ++i) {
++              Node* val = jsgraph()->ConstantNoHole(
++                  MakeRef(broker(), arr->get(i)), broker());
++              aa.Store(AccessBuilder::ForFixedArrayElement(kind),
++                       jsgraph()->ConstantNoHole(i), val);
++            }
++            elements = effect = aa.Finish();
++          }
++        } else if (length > 0) {
++          ok = false;
++        }
++        if (ok) {
++          AllocationBuilder a(jsgraph(), broker(), effect, control);
++          a.Allocate(ALIGN_TO_ALLOCATION_ALIGNMENT(JSArray::kHeaderSize));
++          a.Store(AccessBuilder::ForMap(), array_map);
++          a.Store(AccessBuilder::ForJSObjectPropertiesOrHashKnownPointer(),
++                  jsgraph()->EmptyFixedArrayConstant());
++          a.Store(AccessBuilder::ForJSObjectElements(), elements);
++          a.Store(AccessBuilder::ForJSArrayLength(kind),
++                  jsgraph()->ConstantNoHole(length));
++          Node* value = effect = a.Finish();
++          ReplaceWithValue(node, value, effect, control);
++          return Replace(value);
++        }
++      }
++    }
++  }
 +
 +  if (node->opcode() == IrOpcode::kJSCreateLiteralObject &&
 +      TurbolightHints::IsEnabled() && broker()->IsMainThread() &&
@@ -2024,8 +2108,31 @@ index f59eb176..b9c0512a 100644
    return NoChange();
  }
  
+@@ -1165,6 +1354,22 @@ Reduction JSCreateLowering::ReduceJSCreateEmptyLiteralArray(Node* node) {
+                           initial_map.elements_kind(),
+                           slack_tracking_prediction, FeedbackSource());
+   }
++  if (TurbolightAot::IsEmitting()) {
++    ElementsKind kind = PACKED_SMI_ELEMENTS;
++    if (auto* sites = TurbolightSites::current;
++        sites && p.feedback().IsValid() &&
++        sites->MatchesSlot(p.feedback().vector->shared_function_info(),
++                           p.feedback().slot.ToInt(), "empty-array:Double")) {
++      kind = PACKED_DOUBLE_ELEMENTS;
++    }
++    MapRef initial_map = native_context().GetInitialJSArrayMap(broker(), kind);
++    Node* length = jsgraph()->ZeroConstant();
++    SlackTrackingPrediction slack_tracking_prediction(
++        initial_map, initial_map.instance_size());
++    return ReduceNewArray(node, length, 0, initial_map,
++                          initial_map.elements_kind(),
++                          slack_tracking_prediction, FeedbackSource());
++  }
+   return NoChange();
+ }
+ 
 diff --git a/src/compiler/js-generic-lowering.cc b/src/compiler/js-generic-lowering.cc
-index 9c7d7c3a..63e9262b 100644
+index 9c7d7c3a..1c851122 100644
 --- a/src/compiler/js-generic-lowering.cc
 +++ b/src/compiler/js-generic-lowering.cc
 @@ -3,6 +3,7 @@
@@ -2110,7 +2217,19 @@ index 9c7d7c3a..63e9262b 100644
    if (outer_state->opcode() != IrOpcode::kFrameState) {
      n->RemoveInput(JSDefineNamedOwnPropertyNode::FeedbackVectorIndex());
      node->InsertInput(zone(), 1, jsgraph()->ConstantNoHole(p.name(), broker()));
-@@ -823,6 +852,12 @@ void JSGenericLowering::LowerJSCreateLiteralObject(Node* node) {
+@@ -751,6 +780,11 @@ void JSGenericLowering::LowerJSCreateLiteralArray(Node* node) {
+                     jsgraph()->ConstantNoHole(p.constant(), broker()));
+   node->InsertInput(zone(), 3, jsgraph()->SmiConstant(p.flags()));
+ 
++  if (TurbolightAot::IsEmitting()) {
++    node->ReplaceInput(0, jsgraph()->UndefinedConstant());
++    ReplaceWithRuntimeCall(node, Runtime::kCreateArrayLiteral);
++    return;
++  }
+   // Use the CreateShallowArrayLiteral builtin only for shallow boilerplates
+   // without properties up to the number of elements that the stubs can handle.
+   if ((p.flags() & AggregateLiteral::kIsShallow) != 0 &&
+@@ -823,6 +857,12 @@ void JSGenericLowering::LowerJSCreateLiteralObject(Node* node) {
                      jsgraph()->ConstantNoHole(p.constant(), broker()));
    node->InsertInput(zone(), 3, jsgraph()->SmiConstant(p.flags()));
  
@@ -2124,7 +2243,7 @@ index 9c7d7c3a..63e9262b 100644
    // without elements up to the number of properties that the stubs can handle.
    if ((p.flags() & AggregateLiteral::kIsShallow) != 0 &&
 diff --git a/src/compiler/js-native-context-specialization.cc b/src/compiler/js-native-context-specialization.cc
-index 8e22134c..d2c9b84c 100644
+index 8e22134c..30dcd327 100644
 --- a/src/compiler/js-native-context-specialization.cc
 +++ b/src/compiler/js-native-context-specialization.cc
 @@ -4,7 +4,9 @@
@@ -2146,7 +2265,7 @@ index 8e22134c..d2c9b84c 100644
  #include "src/compiler/type-cache.h"
  #include "src/flags/flags.h"
  #include "src/handles/handles.h"
-@@ -2582,10 +2586,198 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
+@@ -2582,10 +2586,245 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
    }
  
    switch (feedback->kind()) {
@@ -2164,9 +2283,39 @@ index 8e22134c..d2c9b84c 100644
 +          const std::string_view prefix =
 +              access_mode == AccessMode::kLoad ? "elem-load:" : "elem-store:";
 +          if (op != nullptr && op->starts_with(prefix)) {
++            std::string_view receiver_kind =
++                std::string_view(*op).substr(prefix.size());
++            if (receiver_kind == "ArrayNumber" || receiver_kind == "ArrayAny") {
++              Tagged<NativeContext> nc = *isolate()->native_context();
++              ElementAccessFeedback static_feedback(
++                  zone(), KeyedAccessMode::FromTurbolight(access_mode),
++                  broker()->GetFeedbackSlotKind(source));
++              if (access_mode == AccessMode::kStore) {
++                // TransitionGroup puts the target map at index 0, followed by sources.
++                ElementAccessFeedback::TransitionGroup group(zone());
++                if (receiver_kind == "ArrayAny") {
++                  group.push_back(MakeRef(broker(), nc->js_array_packed_elements_map()));
++                }
++                group.push_back(MakeRef(broker(), nc->js_array_packed_double_elements_map()));
++                group.push_back(MakeRef(broker(), nc->js_array_packed_smi_elements_map()));
++                static_feedback.AddGroup(std::move(group));
++              } else {
++                ElementAccessFeedback::TransitionGroup smi(zone());
++                smi.push_back(MakeRef(broker(), nc->js_array_packed_smi_elements_map()));
++                static_feedback.AddGroup(std::move(smi));
++                ElementAccessFeedback::TransitionGroup dbl(zone());
++                dbl.push_back(MakeRef(broker(), nc->js_array_packed_double_elements_map()));
++                static_feedback.AddGroup(std::move(dbl));
++                if (receiver_kind == "ArrayAny") {
++                  ElementAccessFeedback::TransitionGroup obj(zone());
++                  obj.push_back(MakeRef(broker(), nc->js_array_packed_elements_map()));
++                  static_feedback.AddGroup(std::move(obj));
++                }
++              }
++              return ReduceElementAccess(node, key, value, static_feedback);
++            }
 +            Handle<Map> map_handle;
-+            if (TurbolightTypedArrayMap(isolate(),
-+                                        std::string_view(*op).substr(prefix.size()))
++            if (TurbolightTypedArrayMap(isolate(), receiver_kind)
 +                    .ToHandle(&map_handle)) {
 +              if (TurbolightHints::TraceEnabled()) {
 +                std::cerr << "[turbolight-hints] specialized " << *op
@@ -2259,6 +2408,23 @@ index 8e22134c..d2c9b84c 100644
 +            if (result != sites->result_maps.end()) {
 +              resolved_map = MakeRef(broker(), *result->second);
 +            }
++          }
++          if (!resolved_map.has_value() &&
++              (receiver_shape == "ArrayNumber" || receiver_shape == "ArrayAny") &&
++              access_mode == AccessMode::kLoad && prop_name == "length") {
++            Tagged<NativeContext> nc = *isolate()->native_context();
++            ZoneVector<MapRef> maps(zone());
++            maps.push_back(MakeRef(broker(), nc->js_array_packed_smi_elements_map()));
++            maps.push_back(MakeRef(broker(), nc->js_array_packed_double_elements_map()));
++            if (receiver_shape == "ArrayAny") {
++              maps.push_back(MakeRef(broker(), nc->js_array_packed_elements_map()));
++            }
++            ZoneVector<OptionalObjectRef> handlers(maps.size(), zone());
++            NamedAccessFeedback static_feedback(
++                broker(), *static_name, maps, handlers,
++                broker()->GetFeedbackSlotKind(source));
++            return ReduceNamedAccess(node, value, static_feedback, access_mode,
++                                     source, key);
 +          }
 +          if (!resolved_map.has_value() && !receiver_shape.empty() && current) {
 +            Handle<Map> shape_map;
@@ -2575,10 +2741,10 @@ index ce2d91e3..b7cfc53f 100644
        case IrOpcode::kArgumentsLengthState:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..2d644d7b
+index 00000000..5b850ff7
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,2741 @@
+@@ -0,0 +1,2746 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -3059,6 +3225,7 @@ index 00000000..2d644d7b
 +      }
 +    }
 +    const bool literal = bc == Bytecode::kCreateObjectLiteral;
++    const bool empty_array = bc == Bytecode::kCreateEmptyArrayLiteral;
 +    const bool define = bc == Bytecode::kDefineNamedOwnPropertyInLiteral;
 +    const bool named = define || bc == Bytecode::kGetNamedProperty ||
 +                       bc == Bytecode::kSetNamedProperty;
@@ -3067,8 +3234,9 @@ index 00000000..2d644d7b
 +    // Later reducers only have the slot. Suppress every ambiguous slot,
 +    // including the case where only one of its instructions was predicted.
 +    bool slot_ambiguous = false;
-+    if (named || literal || keyed_load || keyed_store) {
-+      int slot = it.GetFeedbackSlotOperand((literal || keyed_load) ? 1 : 2);
++    if (named || literal || empty_array || keyed_load || keyed_store) {
++      int slot = it.GetFeedbackSlotOperand(
++          empty_array ? 0 : ((literal || keyed_load) ? 1 : 2));
 +      auto [entry, unique] = sites->slots.emplace(slot, offset);
 +      if (!unique) {
 +        sites->offsets.erase(entry->second);
@@ -3145,7 +3313,9 @@ index 00000000..2d644d7b
 +      continue;
 +    }
 +    std::string op;
-+    if (keyed_load) {
++    if (empty_array) {
++      if (expected == "empty-array:Double") op = expected;
++    } else if (keyed_load) {
 +      if (expected.starts_with("elem-load:")) op = expected;
 +    } else if (keyed_store) {
 +      if (expected.starts_with("elem-store:")) {
@@ -3781,7 +3951,7 @@ index 00000000..2d644d7b
 +      return true;
 +    }
 +  }
-+  if (IsObjectBoilerplateDescription(obj)) {
++  if (IsObjectBoilerplateDescription(obj) || IsArrayBoilerplateDescription(obj)) {
 +    auto pool = function->shared()->GetBytecodeArray(isolate)->constant_pool();
 +    for (uint32_t i = 0; i < pool->length().value(); ++i) {
 +      if (pool->get(i) != obj) continue;
@@ -4043,7 +4213,8 @@ index 00000000..2d644d7b
 +      uint32_t index;
 +      auto pool = owner->shared()->GetBytecodeArray(isolate)->constant_pool();
 +      if (!r->ReadU32(&index) || index >= pool->length().value() ||
-+          !IsObjectBoilerplateDescription(pool->get(index))) {
++          (!IsObjectBoilerplateDescription(pool->get(index)) &&
++           !IsArrayBoilerplateDescription(pool->get(index)))) {
 +        *error_out = "Missing literal boilerplate";
 +        return {};
 +      }

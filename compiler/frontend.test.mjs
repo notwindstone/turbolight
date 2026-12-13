@@ -373,3 +373,27 @@ test("default-lib Map and Set method accesses emit load-method hints while shado
   const shadowedOps = generatedSites(shadowed).map(s => s.operation);
   assert.ok(!shadowedOps.some(op => op.startsWith("load-method:")), shadowedOps.join(","));
 });
+
+test("JS Array element accesses, length, and push/pop emit specialized hints", t => {
+  const unit = compileUnit(source(t, `
+    export function work(nums: number[], tags: string[], i: number) {
+      nums.push(i + 0.5);
+      nums[i] += 1;
+      const last = nums.pop() ?? 0;
+      tags[i] = "ok";
+      return nums.length + tags.length + last + nums[0];
+    }
+  `));
+  const ops = generatedSites(unit).map(s => s.operation);
+  for (const expected of [
+    "load-method:ArrayNumber.prototype.push",
+    "load-method:ArrayNumber.prototype.pop",
+    "elem-compound:ArrayNumber:Add",
+    "elem-store:ArrayAny",
+    "load:length@ArrayNumber",
+    "load:length@ArrayAny",
+    "elem-load:ArrayNumber",
+  ]) {
+    assert.ok(ops.includes(expected), ops.join(","));
+  }
+});

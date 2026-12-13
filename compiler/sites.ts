@@ -111,6 +111,8 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
         operation = "literal:" + site.fields.map(f => f.name).join(",");
         const layout = site.fields.map(f => f.prediction === "Double" ? "D" : "T").join("");
         if (layout.includes("T")) operation += "|" + layout;
+      } else if (site.kind === "empty-array") {
+        operation = "empty-array:" + site.elementsKind;
       } else if (site.kind === "element-load" || site.kind === "element-store") {
         if (!site.prediction) return;
         operation = site.kind === "element-load"
@@ -153,6 +155,8 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
         if (bracket >= 0) bind("element-load", node.expression.end, bracket);
       } else if (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) {
         bind("unary", node.getStart(js), node.getStart(js));
+      } else if (ts.isArrayLiteralExpression(node)) {
+        if (node.elements.length === 0) bind("empty-array", node.getStart(js), node.getStart(js));
       } else if (ts.isObjectLiteralExpression(node)) {
         // Ignition attributes a directly returned literal to the return
         // statement. Keep the literal anchor for the TypeScript source map.

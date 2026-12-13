@@ -5,7 +5,7 @@ import { createVirtualObjects } from "./virtual-objects.ts";
 import { analyzeEscapes } from "./escape.ts";
 import { builtinSummary } from "./builtins.ts";
 import { hasBody, type FunctionBody } from "./ast.ts";
-import { at, type ModuleIR, type Site, type Span, type TypedArrayName, type Unit } from "./ir.ts";
+import { at, type ElementReceiverKind, type ModuleIR, type Site, type Span, type TypedArrayName, type Unit } from "./ir.ts";
 
 const operations = new Map<ts.SyntaxKind, ["binary" | "compare", string]>([
   [ts.SyntaxKind.PlusToken, ["binary", "Add"]],
@@ -135,6 +135,17 @@ export function compileUnit(input: string): Unit {
     }
     return name;
   };
+  const arrayKind = (node: ts.Expression): "ArrayNumber" | "ArrayAny" | null => {
+    const t = checker.getNonNullableType(type(node));
+    if (!checker.isArrayType(t)) return null;
+    if (!t.symbol?.declarations?.some(d => program.isSourceFileDefaultLibrary(d.getSourceFile()))) {
+      return null;
+    }
+    const [elem] = checker.getTypeArguments(t as ts.TypeReference);
+    return elem && isNumber(elem) ? "ArrayNumber" : "ArrayAny";
+  };
+  const elementReceiver = (node: ts.Expression): ElementReceiverKind | null =>
+    typedArray(node) ?? arrayKind(node);
 
   for (const stmt of source.statements) {
     if (!ts.isInterfaceDeclaration(stmt)) continue;
@@ -181,16 +192,25 @@ export function compileUnit(input: string): Unit {
         binding = { span: span(decl), captured: owner !== fn };
       }
       let builtinMethod: string | undefined;
+      let builtinShape: string | undefined;
       if (kind === "load") {
         const container = builtinContainer(receiver);
         if (container && builtinContainerMethods.get(container)?.has(node.name.text)) {
           builtinMethod = `${container}.prototype.${node.name.text}`;
+        } else {
+          const arr = arrayKind(receiver);
+          if (arr && (node.name.text === "push" || node.name.text === "pop")) {
+            builtinMethod = `${arr}.prototype.${node.name.text}`;
+          } else if (arr && node.name.text === "length") {
+            builtinShape = arr;
+          }
         }
       }
       const site: Site = {
         kind, anchor: value ? node.end : node.name.getStart(source), span: span(node), key: node.name.text,
         ...(binding && { binding }),
         ...(builtinMethod && { builtinMethod }),
+        ...(builtinShape && { receiverShape: builtinShape }),
         prediction: numeric(node) && (!value || numeric(value)) ? "Double" : null,
       };
       const rKey = typeKey(type(receiver));
@@ -216,6 +236,23 @@ export function compileUnit(input: string): Unit {
         walk(node.condition);
         walk(node.statement);
         walk(node.incrementor);
+        return;
+      }
+      if (ts.isArrayLiteralExpression(node)) {
+        ts.forEachChild(node, walk);
+        if (node.elements.length === 0) {
+          const ctx = checker.getContextualType(node);
+          if (ctx) {
+            const t = checker.getNonNullableType(ctx);
+            if (checker.isArrayType(t) &&
+                t.symbol?.declarations?.some(d => program.isSourceFileDefaultLibrary(d.getSourceFile()))) {
+              const [elem] = checker.getTypeArguments(t as ts.TypeReference);
+              if (elem && isNumber(elem)) {
+                sites.push({ kind: "empty-array", anchor: node.getStart(source), span: span(node), elementsKind: "Double" });
+              }
+            }
+          }
+        }
         return;
       }
       if (ts.isObjectLiteralExpression(node)) {
@@ -248,7 +285,7 @@ export function compileUnit(input: string): Unit {
       if (ts.isElementAccessExpression(node)) {
         walk(node.expression);
         walk(node.argumentExpression);
-        const ta = typedArray(node.expression);
+        const ta = elementReceiver(node.expression);
         if (ta) {
           sites.push({
             kind: "element-load", anchor: node.expression.end, span: span(node), typedArray: ta,
@@ -282,11 +319,12 @@ export function compileUnit(input: string): Unit {
           walk(node.left.expression);
           walk(node.left.argumentExpression);
           walk(node.right);
-          const ta = typedArray(node.left.expression);
+          const ta = elementReceiver(node.left.expression);
           if (ta) {
+            const valOk = ta === "ArrayAny" || numeric(node.right);
             sites.push({
               kind: "element-store", anchor: node.left.end, span: span(node), typedArray: ta,
-              prediction: numeric(node.left.argumentExpression) && numeric(node.right) ? "Number" : null,
+              prediction: numeric(node.left.argumentExpression) && valOk ? "Number" : null,
             });
           }
           return;
@@ -296,8 +334,8 @@ export function compileUnit(input: string): Unit {
           walk(node.left.expression);
           walk(node.left.argumentExpression);
           walk(node.right);
-          const ta = typedArray(node.left.expression);
-          if (ta) {
+          const ta = elementReceiver(node.left.expression);
+          if (ta && ta !== "ArrayAny") {
             sites.push({
               kind: "element-store", anchor: node.left.end, span: span(node),
               typedArray: ta, op: compoundOp,
