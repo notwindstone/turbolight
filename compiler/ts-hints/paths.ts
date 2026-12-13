@@ -1,14 +1,14 @@
 import ts from "typescript";
 import { unwrap, type Numeric } from "./ast.ts";
 import { at, type FunctionIR, type ModuleIR, type Program } from "./ir.ts";
-import { aggregateInputOp, binaryOp, compoundAssignOp, encodeConstant, LeafLimit, LeafOp } from "./leaf-isa.ts";
+import { aggregateInputOp, binaryOp, compoundAssignOp, LeafLimit, LeafOp, LeafProgramBuilder } from "./leaf-isa.ts";
 
 // Each distinct path gets one private argument. The caller must prove
 // ordinary data properties and check every number before calling this code.
 export function pathProgram(parameter: ts.Symbol, checker: ts.TypeChecker,
                             numeric: Numeric, ir: ModuleIR) {
   const paths: string[][] = [];
-  const program: Program = [];
+  const builder = new LeafProgramBuilder(false);
   const aliases = new Map<ts.Symbol, string[]>([[parameter, []]]);
   const updates = new Map<number, Program>();
   function resolve(node: ts.Expression) {
@@ -38,52 +38,44 @@ export function pathProgram(parameter: ts.Symbol, checker: ts.TypeChecker,
   // self-references and retain the original JS call when the budget runs out.
   function read(index: number) {
     const value = updates.get(index) ?? [aggregateInputOp(index)];
-    if (program.length + value.length > LeafLimit.MaxAggregateProgram) return false;
-    program.push(...value);
-    return true;
+    return builder.pushSlice(value);
   }
 
   function emit(node: ts.Expression): boolean {
     const n = unwrap(node);
     if (!numeric(n)) return false;
     if (ts.isNumericLiteral(n)) {
-      program.push(encodeConstant(Number(n.text)));
+      return builder.pushConstant(Number(n.text));
     } else if (ts.isCallExpression(n) && n.arguments.length === 1 &&
         ir.builtinCalls.some(b => b.target === "Math.sqrt" && b.span[0] === n.getStart() && b.span[1] === n.end)) {
-      if (!emit(at(n.arguments, 0))) return false;
-      program.push(LeafOp.Sqrt);
+      return emit(at(n.arguments, 0)) && builder.pushSqrt();
     } else if (ts.isConditionalExpression(n)) {
       // Only speculate both arms when neither can execute user code.
       const test = unwrap(n.condition);
-      if (!ts.isBinaryExpression(test) || test.operatorToken.kind !== ts.SyntaxKind.LessThanToken ||
-          !emit(test.left) || !emit(test.right) || !emit(n.whenTrue) || !emit(n.whenFalse)) return false;
-      program.push(LeafOp.SelectLessThan);
+      return ts.isBinaryExpression(test) && test.operatorToken.kind === ts.SyntaxKind.LessThanToken &&
+        emit(test.left) && emit(test.right) && emit(n.whenTrue) && emit(n.whenFalse) &&
+        builder.pushSelectLessThan();
     } else if (ts.isBinaryExpression(n)) {
       if (n.operatorToken.kind === ts.SyntaxKind.AsteriskAsteriskToken &&
           ts.isNumericLiteral(n.right) && Number(n.right.text) === 2) {
         const index = field(n.left);
-        if (index < 0 || !numeric(n.left)) return false;
-        if (!read(index) || !read(index)) return false;
-        program.push(LeafOp.Mul);
+        return index >= 0 && numeric(n.left) && read(index) && read(index) && builder.pushBinary(LeafOp.Mul);
       } else {
         const op = binaryOp(n.operatorToken.getText());
-        if (op === undefined || !emit(n.left) || !emit(n.right)) return false;
-        program.push(op);
+        return op !== undefined && emit(n.left) && emit(n.right) && builder.pushBinary(op);
       }
     } else {
       const index = field(n);
-      if (index < 0) return false;
-      if (!read(index)) return false;
+      return index >= 0 && read(index);
     }
-    return true;
   }
 
   function compile(expressions: ts.Expression[]) {
     for (const expression of expressions) {
-      if (!emit(expression)) return;
-      program.push(LeafOp.Result);
+      if (!emit(expression) || !builder.pushResult()) return;
     }
-    if (!paths.length || paths.length > LeafLimit.MaxAggregateFields || program.length > LeafLimit.MaxAggregateProgram) return;
+    const program = builder.finish();
+    if (!program || !paths.length || paths.length > LeafLimit.MaxAggregateFields) return;
     return { inputs: "D".repeat(paths.length), paths, program };
   }
 
@@ -113,20 +105,22 @@ export function pathProgram(parameter: ts.Symbol, checker: ts.TypeChecker,
         const op = token === "=" ? null : compoundAssignOp(token);
         index = field(n.left);
         if (op === undefined || index < 0 || !numeric(n.left) || (op !== null && !read(index)) || !emit(n.right)) return;
-        if (op !== null) program.push(op);
+        if (op !== null && !builder.pushBinary(op)) return;
       } else if (ts.isPostfixUnaryExpression(n) || ts.isPrefixUnaryExpression(n)) {
         const increment = n.operator === ts.SyntaxKind.PlusPlusToken;
         if (!increment && n.operator !== ts.SyntaxKind.MinusMinusToken) return;
         index = field(n.operand);
         if (index < 0 || !numeric(n.operand) || !read(index)) return;
-        program.push(encodeConstant(1), increment ? LeafOp.Add : LeafOp.Sub);
+        if (!builder.pushConstant(1) || !builder.pushBinary(increment ? LeafOp.Add : LeafOp.Sub)) return;
       } else return;
-      if ((budget -= program.length) < 0) return;
-      updates.set(index, program.splice(0));
+      if ((budget -= builder.program.length) < 0) return;
+      updates.set(index, builder.take());
     }
     if (!updates.size) return;
     const returns = !result ? "undefined" : resolve(result)?.length === 0 ? "argument" : "number";
-    for (const value of updates.values()) program.push(...value, LeafOp.Result);
+    for (const value of updates.values()) {
+      if (!builder.pushSlice(value) || !builder.pushResult()) return;
+    }
     const plan = compile(result && returns === "number" ? [result] : []);
     if (!plan) return;
     // Never elide an unused access that might have invoked a getter.

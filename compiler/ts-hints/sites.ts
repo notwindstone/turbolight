@@ -14,6 +14,47 @@ type CallPlan = Partial<Writeback> & { paths?: string[][]; inlineOnly?: boolean;
 
 const scalarOps = new Map([["+", "Add"], ["-", "Sub"], ["*", "Mul"], ["/", "Div"]]);
 
+const SiteVersion = {
+  SitesOnly: 1,
+  ScalarCalls: 2,
+  NumericLeaf: 3,
+  PairReturn: 4,
+  Aggregate: 5,
+  Demands: 6,
+  ResultTree: 7,
+  Paths: 8,
+  PathTransform: 9,
+  Writebacks: 10,
+} as const;
+type SiteVersionValue = (typeof SiteVersion)[keyof typeof SiteVersion];
+
+const SITE_MAGIC: Readonly<Record<SiteVersionValue, string>> = {
+  1: "TLS1",
+  2: "TLS2",
+  3: "TLS3",
+  4: "TLS4",
+  5: "TLS5",
+  6: "TLS6",
+  7: "TLS7",
+  8: "TLS8",
+  9: "TLS9",
+  10: "TLSA",
+};
+
+function selectSiteVersion(calls: readonly CallPlan[]): SiteVersionValue {
+  if (calls.some(c => c.writebacks)) return SiteVersion.Writebacks;
+  if (calls.some(c => c.paths && (c.result || c.program?.includes(LeafOp.SelectLessThan))))
+    return SiteVersion.PathTransform;
+  if (calls.some(c => c.paths)) return SiteVersion.Paths;
+  if (calls.some(c => "tree" in c && c.tree)) return SiteVersion.ResultTree;
+  if (calls.some(c => c.demands?.length)) return SiteVersion.Demands;
+  if (calls.some(c => c.inputs)) return SiteVersion.Aggregate;
+  if (calls.some(c => c.result)) return SiteVersion.PairReturn;
+  if (calls.some(c => c.program)) return SiteVersion.NumericLeaf;
+  if (calls.length) return SiteVersion.ScalarCalls;
+  return SiteVersion.SitesOnly;
+}
+
 // Match exact source-map segments. Operators usually have no segment of
 // their own, but the end of their left operand does, even without whitespace.
 export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
@@ -109,12 +150,8 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
 // Little-endian, length-prefixed build input. The exact module text prevents
 // accidentally applying positions to a different script in the same isolate.
 export function encodeSites(javascript: string, sites: GeneratedSite[], calls: CallPlan[] = []) {
-  const version = calls.some(c => c.writebacks) ? "TLSA" :
-    calls.some(c => c.paths && (c.result || c.program?.includes(LeafOp.SelectLessThan))) ? "TLS9" :
-    calls.some(c => c.paths) ? "TLS8" : calls.some(c => "tree" in c && c.tree) ? "TLS7" :
-    calls.some(c => c.demands?.length) ? "TLS6" : calls.some(c => c.inputs) ? "TLS5" : calls.some(c => c.result) ? "TLS4" :
-    calls.some(c => c.program) ? "TLS3" : calls.length ? "TLS2" : "TLS1";
-  const chunks = [Buffer.from(version)];
+  const version = selectSiteVersion(calls);
+  const chunks = [Buffer.from(SITE_MAGIC[version])];
   function u32(n: number) {
     const bytes = Buffer.alloc(4);
     bytes.writeUInt32LE(n);
@@ -155,13 +192,13 @@ export function encodeSites(javascript: string, sites: GeneratedSite[], calls: C
             chunks.push(decodeConstant(op));
           } else u32(op);
         }
-        if (version >= "TLS6" && call.inputs !== undefined) {
+        if (version >= SiteVersion.Demands && call.inputs !== undefined) {
           u32(call.demands?.length ?? 0);
           for (const { caller, mask } of call.demands ?? []) {
             u32(caller);
             string(mask);
           }
-          if (version >= "TLS7") {
+          if (version >= SiteVersion.ResultTree) {
             u32(Number(!!call.inlineOnly));
             u32(call.tree?.length ?? 0);
             for (const { keys, refs } of call.tree ?? []) {
@@ -172,14 +209,14 @@ export function encodeSites(javascript: string, sites: GeneratedSite[], calls: C
               }
             }
           }
-          if (version >= "TLS8") {
+          if (version >= SiteVersion.Paths) {
             u32(call.paths?.length ?? 0);
             for (const path of call.paths ?? []) {
               u32(path.length);
               for (const key of path) string(key);
             }
           }
-          if (version === "TLSA") {
+          if (version >= SiteVersion.Writebacks) {
             u32(call.writebacks?.length ?? 0);
             if (call.writebacks?.length && call.returns) {
               u32(WritebackReturnKind[call.returns]);

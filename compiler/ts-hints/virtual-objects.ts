@@ -2,8 +2,8 @@ import ts from "typescript";
 import { unwrap, type FunctionId, type Numeric } from "./ast.ts";
 import type { UseInfo } from "./escape.ts";
 import { at, type AggregateLeaf, type ModuleIR, type NumericLeaf, type ObjectUse, type ObjectRecipe,
-  type Program, type Recipe, type Span, type ValueType, type VirtualObject } from "./ir.ts";
-import { binaryOpFor, encodeConstant, inputOp, isBinaryOperator, LeafLimit, LeafOp, RecipeRef } from "./leaf-isa.ts";
+  type Recipe, type Span, type ValueType, type VirtualObject } from "./ir.ts";
+import { binaryOpFor, isBinaryOperator, LeafLimit, LeafProgramBuilder, RecipeRef } from "./leaf-isa.ts";
 
 type Owner = ts.FunctionDeclaration | undefined;
 
@@ -171,31 +171,27 @@ export function returnLeaf(ir: ModuleIR, object: VirtualObject, inputs: string,
   const { values, shapes } = ir.virtualObjects;
   const outputs = scalars.map(i => at(values, i).type === "number" ? "D" : "T").join("");
   const compact = !tree && !specialize && inputs.length <= LeafLimit.MaxCompactInputs && !inputs.includes("T") && outputs === "DD";
-  const program: Program = [];
-  let depth = 0;
+  const builder = new LeafProgramBuilder(compact);
   function emit(index: number): boolean {
     const value = at(values, index);
     if (value.type !== "number" && value.op !== "parameter") return false;
     if (value.op === "binary") {
-      if (!emit(value.left) || !emit(value.right)) return false;
-      program.push(binaryOpFor(value.operator));
-      --depth;
-    } else if (value.op === "parameter") {
-      if (inputs[value.index] !== (value.type === "number" ? "D" : "T")) return false;
-      program.push(inputOp(value.index, compact));
-      ++depth;
-    } else if (value.op === "number") {
-      program.push(encodeConstant(Number(value.text)));
-      ++depth;
-    } else return false;
-    return compact
-      ? depth <= LeafLimit.MaxCompactStackDepth && program.length <= LeafLimit.MaxCompactProgram
-      : program.length < LeafLimit.MaxAggregateProgram;
+      return emit(value.left) && emit(value.right) && builder.pushBinary(binaryOpFor(value.operator));
+    }
+    if (value.op === "parameter") {
+      return inputs[value.index] === (value.type === "number" ? "D" : "T") && builder.pushInput(value.index);
+    }
+    if (value.op === "number") {
+      return builder.pushConstant(Number(value.text));
+    }
+    return false;
   }
   for (const index of scalars) {
     if (!emit(index)) return;
-    if (!compact) program.push(LeafOp.Result);
+    if (!compact && !builder.pushResult()) return;
   }
+  const program = builder.finish();
+  if (!program) return;
   const result = { object: object.id, fields: at(shapes, object.shape).keys, span: object.span };
   return compact ? { program, result } : { program, inputs, outputs, result, ...(tree && { tree }) };
 }

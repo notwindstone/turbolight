@@ -4,8 +4,8 @@ import ts from "typescript";
 import { merge, SummaryGraph } from "./summaries.ts";
 
 import { hasBody, unwrap, type FunctionBody, type FunctionId, type Numeric } from "./ast.ts";
-import { at, type Allocation, type FunctionIR, type ModuleIR, type Program, type Span, type Summary } from "./ir.ts";
-import { aggregateInputOp, binaryOp, encodeConstant, inputOp, LeafLimit, LeafOp } from "./leaf-isa.ts";
+import { at, type Allocation, type FunctionIR, type ModuleIR, type Span, type Summary } from "./ir.ts";
+import { aggregateInputOp, binaryOp, LeafLimit, LeafOp, LeafProgramBuilder } from "./leaf-isa.ts";
 import { flatten, returnLeaf, type createVirtualObjects } from "./virtual-objects.ts";
 
 interface Edge {
@@ -250,30 +250,25 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
   // Only parameter reads, literals and arithmetic can run in a leaf.
   function arithmetic(root: ts.Expression, indexOf: (n: ts.Expression) => number,
                       mode: "registers" | "aggregate" = "registers") {
-    const wide = mode !== "registers";
-    // Emit a postfix sequence alongside the tagged sibling expression.
-    const program: Program = [];
-    let depth = 0, peak = 0;
-    function operand(op: number | string, text: string) {
-      program.push(op);
-      peak = Math.max(peak, ++depth);
-      return text;
-    }
+    const builder = new LeafProgramBuilder(mode === "registers");
     function expression(n: ts.Expression): string | undefined {
       if (ts.isParenthesizedExpression(n)) return expression(n.expression);
       if (ts.isNumericLiteral(n)) {
-        return operand(encodeConstant(Number(n.text)), n.getText(source));
+        builder.pushConstant(Number(n.text));
+        return n.getText(source);
       }
       const index = indexOf(n);
-      if (index >= 0) return operand(inputOp(index, !wide), "$" + index);
+      if (index >= 0) {
+        builder.pushInput(index);
+        return "$" + index;
+      }
       if (ts.isBinaryExpression(n)) {
         const token = n.operatorToken.getText(source);
         const op = binaryOp(token);
         if (op !== undefined) {
           const left = expression(n.left), right = expression(n.right);
           if (left && right) {
-            program.push(op);
-            --depth;
+            builder.pushBinary(op);
             return "(" + left + " " + token + " " + right + ")";
           }
         }
@@ -281,10 +276,7 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
       return undefined;
     }
     const body = expression(root);
-    const fits = wide
-      ? program.length < LeafLimit.MaxAggregateProgram
-      : peak <= LeafLimit.MaxCompactStackDepth && program.length <= LeafLimit.MaxCompactProgram;
-    return { body, program: body && fits ? program : undefined };
+    return { body, program: body ? builder.finish() : undefined };
   }
 
   for (const [decl, fn] of declarations) {

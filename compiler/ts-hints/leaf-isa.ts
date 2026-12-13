@@ -105,3 +105,78 @@ export function decodeConstant(hex: string): Buffer<ArrayBuffer> {
   }
   return Buffer.from(hex, "hex");
 }
+
+export class LeafProgramBuilder {
+  readonly program: (number | string)[] = [];
+  private readonly compact: boolean;
+  private depth = 0;
+  private overflow = false;
+
+  constructor(compact: boolean) {
+    this.compact = compact;
+  }
+
+  private check(reserve = 0): boolean {
+    if (this.overflow) return false;
+    const ok = this.compact
+      ? this.depth <= LeafLimit.MaxCompactStackDepth &&
+        this.program.length + reserve <= LeafLimit.MaxCompactProgram
+      : this.program.length + reserve <= LeafLimit.MaxAggregateProgram;
+    if (!ok) this.overflow = true;
+    return ok;
+  }
+
+  pushConstant(value: number): boolean {
+    this.program.push(encodeConstant(value));
+    ++this.depth;
+    return this.check(this.compact ? 0 : 1);
+  }
+
+  pushInput(index: number): boolean {
+    this.program.push(inputOp(index, this.compact));
+    ++this.depth;
+    return this.check(this.compact ? 0 : 1);
+  }
+
+  pushBinary(op: LeafBinaryOp): boolean {
+    this.program.push(op);
+    --this.depth;
+    return this.check(this.compact ? 0 : 1);
+  }
+
+  pushSqrt(): boolean {
+    this.program.push(LeafOp.Sqrt);
+    return this.check(1);
+  }
+
+  pushSelectLessThan(): boolean {
+    this.program.push(LeafOp.SelectLessThan);
+    this.depth -= 3;
+    return this.check(1);
+  }
+
+  pushResult(): boolean {
+    this.program.push(LeafOp.Result);
+    this.depth = 0;
+    return this.check(0);
+  }
+
+  pushSlice(ops: readonly (number | string)[]): boolean {
+    if (this.overflow || this.program.length + ops.length > LeafLimit.MaxAggregateProgram) {
+      this.overflow = true;
+      return false;
+    }
+    this.program.push(...ops);
+    return true;
+  }
+
+  take(): (number | string)[] {
+    this.depth = 0;
+    this.overflow = false;
+    return this.program.splice(0);
+  }
+
+  finish(): (number | string)[] | undefined {
+    return this.overflow ? undefined : this.program;
+  }
+}

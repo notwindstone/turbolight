@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { compileUnit } from "./frontend.ts";
+import { encodeSites } from "./sites.ts";
 import {
   aggregateInputOp,
   binaryOp,
@@ -16,6 +17,7 @@ import {
   isBinaryOperator,
   LeafLimit,
   LeafOp,
+  LeafProgramBuilder,
   RecipeRef,
   WritebackReturnKind,
 } from "./leaf-isa.ts";
@@ -106,4 +108,39 @@ test("exceeding MaxAggregateFields distinct paths declines cleanly without throw
   fs.writeFileSync(file, `export function wide(p: { ${fields} }) { return ${sum}; }\n`);
   const { ir } = compileUnit(file);
   assert.equal(ir.functions[0]?.pathLeaf, undefined);
+});
+
+test("LeafProgramBuilder enforces compact stack depth and program length limits", () => {
+  const ok = new LeafProgramBuilder(true);
+  assert.equal(ok.pushInput(0), true);
+  assert.equal(ok.pushConstant(2), true);
+  assert.equal(ok.pushBinary(LeafOp.Mul), true);
+  assert.deepEqual(ok.finish(), [0, encodeConstant(2), LeafOp.Mul]);
+
+  const deep = new LeafProgramBuilder(true);
+  for (let i = 0; i < LeafLimit.MaxCompactStackDepth; ++i) assert.equal(deep.pushInput(0), true);
+  assert.equal(deep.pushInput(0), false);
+  assert.equal(deep.finish(), undefined);
+
+  const wide = new LeafProgramBuilder(false);
+  assert.equal(wide.pushInput(0), true);
+  assert.equal(wide.pushSqrt(), true);
+  assert.equal(wide.pushResult(), true);
+  assert.deepEqual(wide.finish(), [16, LeafOp.Sqrt, LeafOp.Result]);
+});
+
+test("encodeSites selects the exact TLS1..TLSA magic header for each feature tier", () => {
+  const js = "export function f(x) { return x; }\n";
+  const base = { end: 0, pos: 0, target: 34, entry: 0 };
+  const magic = calls => encodeSites(js, [], calls).subarray(0, 4).toString("ascii");
+  assert.equal(magic([]), "TLS1");
+  assert.equal(magic([{ ...base, entry: 10 }]), "TLS2");
+  assert.equal(magic([{ ...base, arity: 1, program: [0] }]), "TLS3");
+  assert.equal(magic([{ ...base, arity: 1, program: [0, 0], result: { object: 0, fields: ["a", "b"], span: [0, 1] } }]), "TLS4");
+  assert.equal(magic([{ ...base, inputs: "D", outputs: "D", program: [16, 13] }]), "TLS5");
+  assert.equal(magic([{ ...base, inputs: "D", outputs: "D", program: [16, 13], demands: [{ caller: 34, mask: "1" }] }]), "TLS6");
+  assert.equal(magic([{ ...base, inputs: "D", outputs: "D", program: [16, 13], tree: [{ keys: ["a"], refs: [0] }] }]), "TLS7");
+  assert.equal(magic([{ ...base, inputs: "D", outputs: "D", program: [16, 13], paths: [["a"]] }]), "TLS8");
+  assert.equal(magic([{ ...base, inputs: "D", outputs: "D", program: [16, 16, 16, 16, 15, 13], paths: [["a"]] }]), "TLS9");
+  assert.equal(magic([{ ...base, inputs: "D", outputs: "D", program: [16, 13], paths: [["a"]], writebacks: [0], returns: "undefined" }]), "TLSA");
 });
