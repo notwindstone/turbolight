@@ -2335,7 +2335,7 @@ index 9c7d7c3a..29b3d547 100644
    ReplaceWithBuiltinCall(node, Builtin::kForOfNext);
  }
 diff --git a/src/compiler/js-native-context-specialization.cc b/src/compiler/js-native-context-specialization.cc
-index 8e22134c..4f69c41d 100644
+index 8e22134c..13117af9 100644
 --- a/src/compiler/js-native-context-specialization.cc
 +++ b/src/compiler/js-native-context-specialization.cc
 @@ -4,7 +4,9 @@
@@ -2357,7 +2357,7 @@ index 8e22134c..4f69c41d 100644
  #include "src/compiler/type-cache.h"
  #include "src/flags/flags.h"
  #include "src/handles/handles.h"
-@@ -2582,10 +2586,336 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
+@@ -2582,10 +2586,378 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
    }
  
    switch (feedback->kind()) {
@@ -2553,6 +2553,48 @@ index 8e22134c..4f69c41d 100644
 +                broker()->GetFeedbackSlotKind(source));
 +            return ReduceNamedAccess(node, value, static_feedback, access_mode,
 +                                     source, key);
++          }
++          if (!resolved_map.has_value() &&
++              receiver_shape.starts_with("class:") && current) {
++            std::string_view rest = receiver_shape.substr(6);
++            size_t colon = rest.find(':');
++            if (colon != std::string_view::npos) {
++              std::string_view cls_name = rest.substr(0, colon);
++              std::string_view fields_spec = rest.substr(colon + 1);
++              Handle<JSFunction> ctor;
++              if (!current->owner_function.is_null() &&
++                  current->owner_function->context()->IsModuleContext()) {
++                auto cells =
++                    current->owner_function->context()->module()->regular_exports();
++                for (uint32_t i = 0; i < cells->length().value(); ++i) {
++                  if (!IsCell(cells->get(i))) continue;
++                  Tagged<Object> v = Cast<Cell>(cells->get(i))->value();
++                  if (IsJSFunction(v) &&
++                      Cast<JSFunction>(v)->shared()->Name()->ToStdString() == cls_name) {
++                    ctor = handle(Cast<JSFunction>(v), isolate());
++                    break;
++                  }
++                }
++              }
++              if (!ctor.is_null()) {
++                Handle<Map> cls_map;
++                if (TurbolightResolveClassShapeMap(isolate(), ctor, fields_spec)
++                        .ToHandle(&cls_map)) {
++                  if (TurbolightHints::TraceEnabled()) {
++                    std::cerr << "[turbolight-hints] specialized class "
++                              << cls_name << "." << prop_name << std::endl;
++                  }
++                  ZoneVector<MapRef> maps(zone());
++                  maps.push_back(MakeRef(broker(), *cls_map));
++                  ZoneVector<OptionalObjectRef> handlers(1, zone());
++                  NamedAccessFeedback static_feedback(
++                      broker(), *static_name, maps, handlers,
++                      broker()->GetFeedbackSlotKind(source));
++                  return ReduceNamedAccess(node, value, static_feedback,
++                                           access_mode, source, key);
++                }
++              }
++            }
 +          }
 +          if (!resolved_map.has_value() && !receiver_shape.empty() && current &&
 +              receiver_shape.find(';') != std::string_view::npos) {
@@ -2924,10 +2966,10 @@ index ce2d91e3..b7cfc53f 100644
        case IrOpcode::kArgumentsLengthState:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..c9637277
+index 00000000..135d1564
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,2778 @@
+@@ -0,0 +1,2948 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -3702,6 +3744,9 @@ index 00000000..c9637277
 +  kCatchScope,
 +  kBuiltinMap,
 +  kProtectorCell,
++  kClassInstanceMap,
++  kClassProtoMap,
++  kClassMethod,
 +
 +};
 +
@@ -4149,7 +4194,8 @@ index 00000000..c9637277
 +      return true;
 +    }
 +  }
-+  if (IsObjectBoilerplateDescription(obj) || IsArrayBoilerplateDescription(obj)) {
++  if (IsObjectBoilerplateDescription(obj) || IsArrayBoilerplateDescription(obj) ||
++      IsClassBoilerplate(obj)) {
 +    auto pool = function->shared()->GetBytecodeArray(isolate)->constant_pool();
 +    for (uint32_t i = 0; i < pool->length().value(); ++i) {
 +      if (pool->get(i) != obj) continue;
@@ -4229,6 +4275,32 @@ index 00000000..c9637277
 +      return true;
 +    }
 +  }
++  if (function->context()->IsModuleContext() && IsJSFunction(obj)) {
++    auto cells = function->context()->module()->regular_exports();
++    for (uint32_t i = 0; i < cells->length().value(); ++i) {
++      if (!IsCell(cells->get(i))) continue;
++      Tagged<Object> val = Cast<Cell>(cells->get(i))->value();
++      if (!IsJSFunction(val)) continue;
++      Tagged<JSFunction> ctor = Cast<JSFunction>(val);
++      if (!ctor->has_prototype_slot() || !IsJSObject(ctor->prototype())) continue;
++      Tagged<JSObject> proto = Cast<JSObject>(ctor->prototype());
++      Tagged<Map> pmap = proto->map();
++      if (pmap->is_dictionary_map()) continue;
++      Tagged<DescriptorArray> descs = pmap->instance_descriptors();
++      int nof = pmap->NumberOfOwnDescriptors();
++      for (InternalIndex d : InternalIndex::Range(nof)) {
++        PropertyDetails details = descs->GetDetails(d);
++        if (details.location() != PropertyLocation::kField) continue;
++        FieldIndex fi = FieldIndex::ForDescriptor(pmap, d);
++        if (proto->RawFastPropertyAt(fi) == obj && IsString(descs->GetKey(d))) {
++          w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kClassMethod));
++          w->WriteU32(i);
++          w->WriteString(Cast<String>(descs->GetKey(d))->ToStdString());
++          return true;
++        }
++      }
++    }
++  }
 +  if (function->context()->IsModuleContext() &&
 +      (IsJSFunction(obj) || IsSharedFunctionInfo(obj))) {
 +    bool is_fn = IsJSFunction(obj);
@@ -4252,6 +4324,29 @@ index 00000000..c9637277
 +      w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kBuiltinMap));
 +      w->WriteU8(*builtin_kind);
 +      return true;
++    }
++    if (function->context()->IsModuleContext()) {
++      auto cells = function->context()->module()->regular_exports();
++      for (uint32_t i = 0; i < cells->length().value(); ++i) {
++        if (!IsCell(cells->get(i))) continue;
++        Tagged<Object> val = Cast<Cell>(cells->get(i))->value();
++        if (!IsJSFunction(val)) continue;
++        Tagged<JSFunction> ctor = Cast<JSFunction>(val);
++        if (ctor->has_prototype_slot() && IsJSObject(ctor->prototype()) &&
++            Cast<JSObject>(ctor->prototype())->map() == map) {
++          w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kClassProtoMap));
++          w->WriteU32(i);
++          return true;
++        }
++        if (map->GetConstructor() == ctor) {
++          MapShapeDesc shape;
++          if (!ExtractMapShape(isolate, map, &shape, error_out)) return false;
++          w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kClassInstanceMap));
++          w->WriteU32(i);
++          WriteMapShape(w, shape);
++          return true;
++        }
++      }
 +    }
 +    MapShapeDesc shape;
 +    if (!ExtractMapShape(isolate, map, &shape, error_out)) {
@@ -4412,7 +4507,8 @@ index 00000000..c9637277
 +      auto pool = owner->shared()->GetBytecodeArray(isolate)->constant_pool();
 +      if (!r->ReadU32(&index) || index >= pool->length().value() ||
 +          (!IsObjectBoilerplateDescription(pool->get(index)) &&
-+           !IsArrayBoilerplateDescription(pool->get(index)))) {
++           !IsArrayBoilerplateDescription(pool->get(index)) &&
++           !IsClassBoilerplate(pool->get(index)))) {
 +        *error_out = "Missing literal boilerplate";
 +        return {};
 +      }
@@ -4613,6 +4709,121 @@ index 00000000..c9637277
 +      }
 +      return cell;
 +    }
++    case ObjectRefKind::kClassProtoMap: {
++      uint32_t cell_idx = 0;
++      if (!function->context()->IsModuleContext() || !r->ReadU32(&cell_idx)) {
++        *error_out = "Truncated kClassProtoMap";
++        return {};
++      }
++      auto cells = function->context()->module()->regular_exports();
++      if (cell_idx >= cells->length().value() || !IsCell(cells->get(cell_idx))) {
++        *error_out = "Invalid kClassProtoMap export index";
++        return {};
++      }
++      Tagged<Object> val = Cast<Cell>(cells->get(cell_idx))->value();
++      if (IsHole(val)) {
++        *error_out = "DEFER_POST_EVAL";
++        return {};
++      }
++      if (!IsJSFunction(val)) {
++        *error_out = "kClassProtoMap export is not a constructor";
++        return {};
++      }
++      Tagged<JSFunction> ctor = Cast<JSFunction>(val);
++      if (!ctor->has_prototype_slot() || !IsJSObject(ctor->prototype())) {
++        *error_out = "kClassProtoMap constructor has no prototype";
++        return {};
++      }
++      return handle(Cast<JSObject>(ctor->prototype())->map(), isolate);
++    }
++    case ObjectRefKind::kClassMethod: {
++      uint32_t cell_idx = 0;
++      std::string method_name;
++      if (!function->context()->IsModuleContext() ||
++          !r->ReadU32(&cell_idx) || !r->ReadString(&method_name)) {
++        *error_out = "Truncated kClassMethod";
++        return {};
++      }
++      auto cells = function->context()->module()->regular_exports();
++      if (cell_idx >= cells->length().value() || !IsCell(cells->get(cell_idx))) {
++        *error_out = "Invalid kClassMethod export index";
++        return {};
++      }
++      Tagged<Object> val = Cast<Cell>(cells->get(cell_idx))->value();
++      if (IsHole(val)) {
++        *error_out = "DEFER_POST_EVAL";
++        return {};
++      }
++      if (!IsJSFunction(val)) {
++        *error_out = "kClassMethod export is not a constructor";
++        return {};
++      }
++      Handle<JSFunction> ctor(Cast<JSFunction>(val), isolate);
++      if (!ctor->has_prototype_slot() || !IsJSObject(ctor->prototype())) {
++        *error_out = "kClassMethod constructor has no prototype";
++        return {};
++      }
++      Handle<JSReceiver> proto(Cast<JSObject>(ctor->prototype()), isolate);
++      Handle<String> key =
++          isolate->factory()->InternalizeUtf8String(std::string_view(method_name));
++      Handle<Object> method = JSReceiver::GetDataProperty(isolate, proto, key);
++      if (!IsJSFunction(*method)) {
++        *error_out = "kClassMethod property is not a function";
++        return {};
++      }
++      return method;
++    }
++    case ObjectRefKind::kClassInstanceMap: {
++      uint32_t cell_idx = 0;
++      MapShapeDesc shape;
++      if (!function->context()->IsModuleContext() ||
++          !r->ReadU32(&cell_idx) || !ReadMapShape(r, &shape)) {
++        *error_out = "Truncated kClassInstanceMap";
++        return {};
++      }
++      auto cells = function->context()->module()->regular_exports();
++      if (cell_idx >= cells->length().value() || !IsCell(cells->get(cell_idx))) {
++        *error_out = "Invalid kClassInstanceMap export index";
++        return {};
++      }
++      Tagged<Object> val = Cast<Cell>(cells->get(cell_idx))->value();
++      if (IsHole(val)) {
++        *error_out = "DEFER_POST_EVAL";
++        return {};
++      }
++      if (!IsJSFunction(val)) {
++        *error_out = "kClassInstanceMap export is not a constructor";
++        return {};
++      }
++      Handle<JSFunction> ctor(Cast<JSFunction>(val), isolate);
++      JSFunction::EnsureHasInitialMap(isolate, ctor);
++      ctor->CompleteInobjectSlackTrackingIfActive(isolate);
++      Handle<Map> map(ctor->initial_map(), isolate);
++      DirectHandle<HeapNumber> dummy_double =
++          isolate->factory()->NewHeapNumber(0.5);
++      DirectHandle<Object> dummy_tagged = isolate->factory()->undefined_value();
++      for (const auto& prop : shape.props) {
++        Handle<String> name =
++            isolate->factory()->InternalizeUtf8String(std::string_view(prop.name));
++        PropertyAttributes attrs = static_cast<PropertyAttributes>(prop.attributes);
++        PropertyConstness constness = static_cast<PropertyConstness>(prop.constness);
++        DirectHandle<Object> sample =
++            prop.representation_kind == Representation::Double().kind()
++                ? DirectHandle<Object>(dummy_double)
++                : dummy_tagged;
++        DirectHandle<Map> next_map = Map::TransitionToDataProperty(
++            isolate, map, name, sample, attrs, constness, StoreOrigin::kNamed);
++        if (next_map->is_dictionary_map()) {
++          *error_out = "kClassInstanceMap transition produced dictionary map";
++          return {};
++        }
++        map = indirect_handle(next_map, isolate);
++      }
++      if (!ValidateMapMatchesShape(isolate, *map, shape, false, error_out)) {
++        return {};
++      }
++      return map;
++    }
 +    case ObjectRefKind::kString: {
 +      std::string s;
 +      if (!r->ReadString(&s)) {
@@ -4691,6 +4902,7 @@ index 00000000..c9637277
 +  }
 +
 +  TurbolightSites sites;
++  sites.owner_function = function;
 +  const char* site_path = std::getenv("TURBOLIGHT_SITES_FILE");
 +#ifdef TURBOLIGHT_HOST
 +  sites.frozen = std::getenv("TURBOLIGHT_FROZEN") != nullptr;
@@ -6227,10 +6439,10 @@ index 00000000..37c4cf10
 +}  // namespace v8
 diff --git a/src/compiler/turbolight-hints.h b/src/compiler/turbolight-hints.h
 new file mode 100644
-index 00000000..80e3720d
+index 00000000..ad4ad292
 --- /dev/null
 +++ b/src/compiler/turbolight-hints.h
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,176 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -6271,6 +6483,7 @@ index 00000000..80e3720d
 + public:
 +  static thread_local const TurbolightSites* current;
 +  Handle<SharedFunctionInfo> owner;
++  Handle<JSFunction> owner_function;
 +  std::unordered_map<int, std::string> offsets;
 +  std::unordered_map<int, int> slots;
 +  std::unordered_map<int, std::string> literal_layouts;
@@ -6433,10 +6646,10 @@ index 00000000..47baa6c5
 +#endif  // V8_COMPILER_TURBOLIGHT_INTRINSICS_H_
 diff --git a/src/compiler/turbolight-layout.h b/src/compiler/turbolight-layout.h
 new file mode 100644
-index 00000000..a501bc4d
+index 00000000..0dcf0e16
 --- /dev/null
 +++ b/src/compiler/turbolight-layout.h
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,240 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -6623,14 +6836,66 @@ index 00000000..a501bc4d
 +  return map;
 +}
 +
++inline MaybeHandle<Map> TurbolightResolveClassShapeMap(
++    Isolate* isolate, Handle<JSFunction> ctor, std::string_view fields_spec) {
++  if (fields_spec.empty()) return {};
++  size_t pipe = fields_spec.find('|');
++  std::string_view keys_part =
++      pipe == std::string_view::npos ? fields_spec : fields_spec.substr(0, pipe);
++  std::string layout = pipe == std::string_view::npos
++                           ? std::string()
++                           : std::string(fields_spec.substr(pipe + 1));
++  std::vector<std::string> names;
++  size_t start = 0;
++  while (start <= keys_part.size()) {
++    size_t comma = keys_part.find(',', start);
++    std::string_view part = comma == std::string_view::npos
++                                ? keys_part.substr(start)
++                                : keys_part.substr(start, comma - start);
++    if (part.empty()) return {};
++    names.emplace_back(part);
++    if (comma == std::string_view::npos) break;
++    start = comma + 1;
++  }
++  int count = static_cast<int>(names.size());
++  if (count <= 0 || count > JSObject::kMaxInObjectProperties) return {};
++  if (!layout.empty() &&
++      (static_cast<int>(layout.size()) != count ||
++       layout.find_first_not_of("DT") != std::string::npos)) {
++    return {};
++  }
++  JSFunction::EnsureHasInitialMap(isolate, ctor);
++  ctor->CompleteInobjectSlackTrackingIfActive(isolate);
++  Handle<Map> map(ctor->initial_map(), isolate);
++  DirectHandle<HeapNumber> dummy_double =
++      isolate->factory()->NewHeapNumber(0.5);
++  DirectHandle<Object> dummy_tagged = isolate->factory()->undefined_value();
++  for (int i = 0; i < count; ++i) {
++    Handle<String> name =
++        isolate->factory()->InternalizeUtf8String(std::string_view(names[i]));
++    DirectHandle<Object> sample =
++        (!layout.empty() && layout[i] == 'T')
++            ? dummy_tagged
++            : DirectHandle<Object>(dummy_double);
++    DirectHandle<Map> next_map = Map::TransitionToDataProperty(
++        isolate, map, name, sample, NONE, PropertyConstness::kMutable,
++        StoreOrigin::kNamed);
++    if (next_map->is_dictionary_map() || next_map->is_deprecated()) {
++      return {};
++    }
++    map = indirect_handle(next_map, isolate);
++  }
++  return map;
++}
++
 +}  // namespace v8::internal::compiler
 +#endif  // V8_COMPILER_TURBOLIGHT_LAYOUT_H_
 diff --git a/src/compiler/turbolight-module.h b/src/compiler/turbolight-module.h
 new file mode 100644
-index 00000000..b1f82dc9
+index 00000000..e0645e5d
 --- /dev/null
 +++ b/src/compiler/turbolight-module.h
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,189 @@
 +// Shared by the build-side d8 test harness and the standalone runner.
 +#ifndef V8_COMPILER_TURBOLIGHT_MODULE_H_
 +#define V8_COMPILER_TURBOLIGHT_MODULE_H_
@@ -6706,7 +6971,12 @@ index 00000000..b1f82dc9
 +  }
 +  Local<Object> exports = module->GetModuleNamespace().As<Object>();
 +  std::unordered_map<std::string, i::Handle<i::Map>> layout_cache;
-+  auto install = [&](Local<Object> instance) {
++  struct DeferredInstall {
++    i::Handle<i::JSFunction> fn;
++    const std::vector<uint8_t>* code;
++  };
++  std::vector<DeferredInstall> deferred_installs;
++  auto install = [&](Local<Object> instance, bool allow_defer) {
 +    std::vector<Local<Function>> installed;
 +    auto attach = [&](Local<String> key, const std::vector<uint8_t>& code) {
 +      Local<Value> descriptor, target;
@@ -6729,9 +6999,15 @@ index 00000000..b1f82dc9
 +        isolate->ThrowError("Invalid Turbolight entry");
 +        return false;
 +      }
++      error.clear();
 +      if (!i::compiler::TurbolightAot::Install(
 +              engine, i::Cast<i::JSFunction>(receiver), code, true, &error,
 +              image.frozen, &layout_cache)) {
++        if (allow_defer && error == "DEFER_POST_EVAL") {
++          deferred_installs.push_back({i::Cast<i::JSFunction>(receiver), &code});
++          installed.push_back(target.As<Function>());
++          return true;
++        }
 +        isolate->ThrowError(
 +            String::NewFromUtf8(isolate, error.c_str()).ToLocalChecked());
 +        return false;
@@ -6757,7 +7033,7 @@ index 00000000..b1f82dc9
 +      isolate->ThrowError(String::NewFromUtf8(isolate, error.c_str()).ToLocalChecked());
 +      return false;
 +    }
-+    if (!install(exports)) return false;
++    if (!install(exports, true)) return false;
 +  }
 +  Local<Value> evaluation;
 +  if (!module->Evaluate(context).ToLocal(&evaluation)) return false;
@@ -6769,6 +7045,15 @@ index 00000000..b1f82dc9
 +  }
 +
 +  if (image.direct) {
++    for (const auto& d : deferred_installs) {
++      error.clear();
++      if (!i::compiler::TurbolightAot::Install(
++              engine, d.fn, *d.code, true, &error, image.frozen, &layout_cache)) {
++        isolate->ThrowError(
++            String::NewFromUtf8(isolate, error.c_str()).ToLocalChecked());
++        return false;
++      }
++    }
 +    if (init_native) *init_native = initializer->HasAttachedOptimizedCode(engine);
 +    return true;
 +  }
@@ -6795,13 +7080,13 @@ index 00000000..b1f82dc9
 +    isolate->ThrowError("Turbolight factory must return an object");
 +    return false;
 +  }
-+  return install(instance.As<Object>());
++  return install(instance.As<Object>(), false);
 +}
 +
 +}  // namespace v8
 +#endif  // V8_COMPILER_TURBOLIGHT_MODULE_H_
 diff --git a/src/d8/d8.cc b/src/d8/d8.cc
-index 330a6381..c5ef10e3 100644
+index 330a6381..8f365db9 100644
 --- a/src/d8/d8.cc
 +++ b/src/d8/d8.cc
 @@ -59,6 +59,12 @@
@@ -6833,7 +7118,7 @@ index 330a6381..c5ef10e3 100644
    }
  
    Local<Module> GetModule(
-@@ -5168,6 +5179,186 @@ Local<FunctionTemplate> Shell::CreateNodeTemplates(
+@@ -5168,6 +5179,197 @@ Local<FunctionTemplate> Shell::CreateNodeTemplates(
    return div_element;
  }
  
@@ -6841,7 +7126,7 @@ index 330a6381..c5ef10e3 100644
 +
 +void TurbolightCacheModule(const FunctionCallbackInfo<Value>& info) {
 +  Isolate* isolate = info.GetIsolate();
-+  if ((info.Length() != 1 && info.Length() != 2) || !info[0]->IsString()) {
++  if ((info.Length() < 1 || info.Length() > 3) || !info[0]->IsString()) {
 +    isolate->ThrowError("Turbolight.cacheModule requires module text");
 +    return;
 +  }
@@ -6861,9 +7146,10 @@ index 330a6381..c5ef10e3 100644
 +    isolate->ThrowError("Top-level await is unsupported in Turbolight images");
 +    return;
 +  }
-+  if (info.Length() == 2) {
++  if (info.Length() >= 2) {
 +    // Linking creates the hoisted exports and suspends the module before
-+    // user statements. Never evaluate application code in this build path.
++    // user statements. Only evaluate when explicitly requested for pure
++    // class-declaration modules.
 +    auto no_imports = [](Local<Context>, Local<String>, Local<FixedArray>,
 +                         Local<Module>) -> MaybeLocal<Module> { return {}; };
 +    if (!module->InstantiateModule(isolate->GetCurrentContext(), no_imports)
@@ -6875,6 +7161,16 @@ index 330a6381..c5ef10e3 100644
 +            engine, TurbolightInitializer(engine, module), *path, &error)) {
 +      isolate->ThrowError(String::NewFromUtf8(isolate, error.c_str()).ToLocalChecked());
 +      return;
++    }
++    if (info.Length() == 3 && info[2]->BooleanValue(isolate)) {
++      Local<Value> evaluation;
++      if (!module->Evaluate(isolate->GetCurrentContext()).ToLocal(&evaluation)) return;
++      auto promise = evaluation.As<Promise>();
++      if (promise->State() == Promise::kRejected) {
++        promise->MarkAsHandled();
++        isolate->ThrowException(promise->Result());
++        return;
++      }
 +    }
 +    info.GetReturnValue().Set(module->GetModuleNamespace());
 +    return;
@@ -7020,7 +7316,7 @@ index 330a6381..c5ef10e3 100644
  // Note: the result is cached per isolate (see GetOrCreateGlobalTemplate), so
  // it must not depend on the context or on state that changes after startup.
  Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
-@@ -5238,6 +5429,27 @@ Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
+@@ -5238,6 +5440,27 @@ Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
    }
    global_template->Set(isolate, "d8", Shell::CreateD8Template(isolate));
  
@@ -7048,7 +7344,7 @@ index 330a6381..c5ef10e3 100644
    if (i::v8_flags.expose_async_hooks) {
      global_template->Set(isolate, "async_hooks",
                           Shell::CreateAsyncHookTemplate(isolate));
-@@ -7450,7 +7662,9 @@ void ReportFlagWarning(const char* format, ...) {
+@@ -7450,7 +7673,9 @@ void ReportFlagWarning(const char* format, ...) {
  }  // namespace
  
  bool Shell::SetOptions(int argc, char* argv[]) {
@@ -7058,7 +7354,7 @@ index 330a6381..c5ef10e3 100644
    options.d8_path = argv[0];
    bool disallow_unsafe_flags = false;
    bool disallow_developer_only_features = false;
-@@ -7755,7 +7969,9 @@ bool Shell::SetOptions(int argc, char* argv[]) {
+@@ -7755,7 +7980,9 @@ bool Shell::SetOptions(int argc, char* argv[]) {
        "  -C        set the current working directory before executing "
        "subsequent files\n";
    using HelpOptions = i::FlagList::HelpOptions;
@@ -7068,7 +7364,7 @@ index 330a6381..c5ef10e3 100644
    i::FlagList::SetFlagsFromCommandLine(&argc, argv, true,
                                         HelpOptions(HelpOptions::kExit, usage));
    i::FlagList::ResolveContradictionsWhenFuzzing();
-@@ -8839,6 +9055,11 @@ int Shell::Main(int argc, char* argv[]) {
+@@ -8839,6 +9066,11 @@ int Shell::Main(int argc, char* argv[]) {
    v8::V8::Initialize();
    if (options.snapshot_blob) {
      v8::V8::InitializeExternalStartupDataFromFile(options.snapshot_blob);

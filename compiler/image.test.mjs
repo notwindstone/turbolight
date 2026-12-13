@@ -1709,3 +1709,37 @@ test("for..of on fast arrays and for..in on objects stay native and handle deopt
     .map(m => m[1]), ["1", "1", "0"], result.stderr);
   assert.equal(result.stdout, "9.5\n9.5\n30\n");
 });
+
+test("ES2022 classes specialize instance fields and prototype methods with post-eval install and deopt on prototype mutation", t => {
+  const { run } = compileFixture(t, `
+    export class Vec2 {
+      constructor(public x: number, public y: number) {}
+      dot(other: Vec2): number {
+        return this.x * other.x + this.y * other.y;
+      }
+    }
+    export function run(n: number, mode: number) {
+      const a = new Vec2(1.5, 2.5);
+      const b = new Vec2(3.5, 4.5);
+      if (mode === 1) {
+        Vec2.prototype.dot = function () { return 999; };
+      } else if (mode === 2) {
+        (a as unknown as { extra: number }).extra = 1;
+      }
+      let total = 0;
+      for (let i = 0; i < n; ++i) {
+        total += a.x + b.y + a.dot(b);
+      }
+      return total;
+    }
+  `, "--module", "run");
+  const result = run("[10,0]", "[20,0]", "[1,1]", "[1,2]");
+  assert.equal(result.status, 0, result.stderr);
+  const tiers = [...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
+    .map(m => m[1]);
+  assert.equal(tiers[0], "1", result.stderr);
+  assert.equal(tiers[1], "1", result.stderr);
+  assert.equal(tiers[3], "0", result.stderr);
+  // a.x=1.5, b.y=4.5, a.dot(b)=16.5 -> 22.5/iter; mode=1 mutates dot -> 1005
+  assert.equal(result.stdout, "225\n450\n1005\n1005\n");
+});

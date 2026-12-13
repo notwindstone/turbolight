@@ -164,6 +164,7 @@ export function compileUnit(input: string): Unit {
     return k ? [k] : null;
   };
   const typeShapes = new Map<string, Set<string>>();
+  const classShapes = new Map<string, string>();
   const siteReceiverTypes = new Map<Site, string[]>();
   const typedArray = (node: ts.Expression): TypedArrayName | null => {
     const symbol = type(node).symbol;
@@ -206,22 +207,64 @@ export function compileUnit(input: string): Unit {
       ir.shapes.push({ name: stmt.name.text, span: span(stmt), fields });
     } else if (ts.isClassDeclaration(stmt) && stmt.name && !stmt.heritageClauses?.length) {
       const ctor = stmt.members.find(ts.isConstructorDeclaration);
-      if (ctor?.body) {
-        const fields: { name: string; type: string }[] = [];
-        const seen = new Set<string>();
-        for (const s of ctor.body.statements) {
-          if (ts.isExpressionStatement(s) && ts.isBinaryExpression(s.expression) &&
-              s.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-              ts.isPropertyAccessExpression(s.expression.left) &&
-              s.expression.left.expression.kind === ts.SyntaxKind.ThisKeyword) {
-            const name = s.expression.left.name.text;
+      const fields: { name: string; type: string; rep: "D" | "T" }[] = [];
+      const seen = new Set<string>();
+      for (const m of stmt.members) {
+        if (ts.isPropertyDeclaration(m) && !m.modifiers?.some(mod => mod.kind === ts.SyntaxKind.StaticKeyword) &&
+            ts.isIdentifier(m.name)) {
+          const name = m.name.text;
+          if (!seen.has(name)) {
+            seen.add(name);
+            // ES2022 class fields without a numeric initializer start as undefined (Tagged).
+            const rep = m.initializer && numeric(m.initializer) ? "D" : "T";
+            fields.push({ name, type: checker.typeToString(type(m)), rep });
+          }
+        }
+      }
+      if (ctor) {
+        for (const p of ctor.parameters) {
+          if (p.modifiers?.some(mod =>
+              mod.kind === ts.SyntaxKind.PublicKeyword ||
+              mod.kind === ts.SyntaxKind.PrivateKeyword ||
+              mod.kind === ts.SyntaxKind.ProtectedKeyword ||
+              mod.kind === ts.SyntaxKind.ReadonlyKeyword) &&
+              ts.isIdentifier(p.name)) {
+            const name = p.name.text;
             if (!seen.has(name)) {
               seen.add(name);
-              fields.push({ name, type: checker.typeToString(type(s.expression.right)) });
+              fields.push({ name, type: checker.typeToString(type(p)), rep: "T" });
             }
           }
         }
-        if (fields.length) ir.shapes.push({ name: stmt.name.text, span: span(stmt), fields });
+        if (ctor.body) {
+          for (const s of ctor.body.statements) {
+            if (ts.isExpressionStatement(s) && ts.isBinaryExpression(s.expression) &&
+                s.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                ts.isPropertyAccessExpression(s.expression.left) &&
+                s.expression.left.expression.kind === ts.SyntaxKind.ThisKeyword) {
+              const name = s.expression.left.name.text;
+              if (!seen.has(name)) {
+                seen.add(name);
+                fields.push({
+                  name,
+                  type: checker.typeToString(type(s.expression.right)),
+                  rep: numeric(s.expression.right) ? "D" : "T",
+                });
+              }
+            }
+          }
+        }
+      }
+      if (fields.length) {
+        ir.shapes.push({ name: stmt.name.text, span: span(stmt), fields: fields.map(({ name, type: t }) => ({ name, type: t })) });
+        const isExported = stmt.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword);
+        const hasStaticBlock = stmt.members.some(ts.isClassStaticBlockDeclaration);
+        if (isExported && !hasStaticBlock && fields.length <= 252) {
+          const layout = fields.map(f => f.rep).join("");
+          const shape = `class:${stmt.name.text}:${fields.map(f => f.name).join(",")}|${layout}`;
+          (ir.classes ??= []).push({ name: stmt.name.text, shape });
+          classShapes.set(`${stmt.name.text}@${stmt.getStart(source)}`, shape);
+        }
       }
     }
   }
@@ -262,7 +305,14 @@ export function compileUnit(input: string): Unit {
       }
       let builtinMethod: string | undefined;
       let builtinShape: string | undefined;
-      if (kind === "load") {
+      const recvNonNull = checker.getNonNullableType(type(receiver));
+      const recvSym = recvNonNull.getConstructSignatures().length === 0 ? recvNonNull.symbol : undefined;
+      const recvDecl = recvSym?.declarations?.find(d => d.getSourceFile() === source && ts.isClassDeclaration(d));
+      if (recvSym && recvDecl) {
+        const clsShape = classShapes.get(`${recvSym.name}@${recvDecl.getStart(source)}`);
+        if (clsShape) builtinShape = clsShape;
+      }
+      if (kind === "load" && !builtinShape) {
         const container = builtinContainer(receiver);
         if (container && builtinContainerMethods.get(container)?.has(node.name.text)) {
           builtinMethod = `${container}.prototype.${node.name.text}`;
@@ -291,7 +341,8 @@ export function compileUnit(input: string): Unit {
         ...(binding && { binding }),
         ...(builtinMethod && { builtinMethod }),
         ...(builtinShape && { receiverShape: builtinShape }),
-        prediction: numeric(node) && (!value || numeric(value)) ? "Double" : null,
+        prediction: numeric(node) && (!value || numeric(value)) ? "Double"
+          : builtinShape?.startsWith("class:") ? "Tagged" : null,
       };
       const rKeys = typeKeys(type(receiver));
       if (rKeys) siteReceiverTypes.set(site, rKeys);

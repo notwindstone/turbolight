@@ -153,10 +153,10 @@ export function buildImage(config: CliOptions) {
       "--no-enable-lazy-source-positions", "--minimum-invocations-before-optimization=0", "--no-concurrent-recompilation",
       ...(direct && inline ? [] : ["--no-turbo-inlining"]),
       ...(direct ? [] : ["--module", path.join(dir, "load.mjs")]), "-e", `
-        const [source, factory, names, args, output] = globalThis.arguments;
+        const [source, factory, names, args, output, evalModule] = globalThis.arguments;
         if (factory && !Object.hasOwn(app, factory)) throw new Error("Missing factory export");
         const instance = factory === ""
-          ? Turbolight.cacheModule(read(source), output + ".init")
+          ? Turbolight.cacheModule(read(source), output + ".init", evalModule === "1")
           : app[factory](...JSON.parse(args));
         const seen = new Set();
         for (const [index, name] of JSON.parse(names).entries()) {
@@ -167,6 +167,7 @@ export function buildImage(config: CliOptions) {
           Turbolight.emitAot(closure, index ? output + "." + index : output);
         }
       `, "--", script, direct ? "" : factory, JSON.stringify(names), json, native,
+         direct && ir.classes?.length && ir.moduleCalls.length === 0 ? "1" : "0",
     ], { stdio: "inherit", env });
     fs.writeFileSync(path.join(dir, "app.tli"), encodeImage({
       javascript, factory, member: at(names, 0), json, direct, frozen,

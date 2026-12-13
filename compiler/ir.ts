@@ -123,6 +123,7 @@ export interface ModuleIR {
   moduleId: string;
   typescript: string;
   shapes: (Located & { name: string; fields: { name: string; type: string }[] })[];
+  classes?: { name: string; shape: string }[];
   functions: FunctionIR[];
   builtinCalls: (Located & BuiltinSummary)[];
   virtualObjects: VirtualObjects;
