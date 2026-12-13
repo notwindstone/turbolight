@@ -198,11 +198,6 @@ export function compileUnit(input: string): Unit {
     if (!t.symbol?.declarations?.some(d => program.isSourceFileDefaultLibrary(d.getSourceFile()))) {
       return null;
     }
-    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
-        ts.isIdentifier(node.expression.expression) && node.expression.expression.text === "Object" &&
-        node.expression.name.text === "values") {
-      return "ArrayAny";
-    }
     const [elem] = checker.getTypeArguments(t as ts.TypeReference);
     return elem && isNumber(elem) ? "ArrayNumber" : "ArrayAny";
   };

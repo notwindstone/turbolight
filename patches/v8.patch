@@ -361,7 +361,7 @@ index 93f22899..4ea7376a 100644
        int const num_gp_parameters = ParamField::decode(param_counts);
        int const num_fp_parameters = FPParamField::decode(param_counts);
 diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
-index 2e589c6d..b9d69ca4 100644
+index 2e589c6d..e5a0fa56 100644
 --- a/src/compiler/bytecode-graph-builder.cc
 +++ b/src/compiler/bytecode-graph-builder.cc
 @@ -5,7 +5,10 @@
@@ -682,7 +682,7 @@ index 2e589c6d..b9d69ca4 100644
    uint32_t feedback_slot_index = bytecode_iterator().GetFeedbackSlotOperand(1);
    Node* node =
        BuildLoadGlobal(name, feedback_slot_index, TypeofMode::kNotInside);
-@@ -2105,11 +2331,89 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
+@@ -2105,11 +2331,86 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
    Node* object =
        environment()->LookupRegister(bytecode_iterator().GetRegisterOperand(0));
    NameRef name = MakeRefForConstantPoolOperand<Name>(1);
@@ -729,14 +729,11 @@ index 2e589c6d..b9d69ca4 100644
 +          maps.push_back(MakeRef(broker(), nc->js_map_map()));
 +        } else if (ctor_name == "Set") {
 +          maps.push_back(MakeRef(broker(), nc->js_set_map()));
-+        } else if (ctor_name == "ArrayNumber") {
-+          maps.push_back(MakeRef(broker(), nc->js_array_packed_smi_elements_map()));
-+          maps.push_back(MakeRef(broker(), nc->js_array_packed_double_elements_map()));
-+          intrinsic_owner = "Array";
-+        } else if (ctor_name == "ArrayAny") {
++        } else if (ctor_name == "ArrayNumber" || ctor_name == "ArrayAny") {
 +          maps.push_back(MakeRef(broker(), nc->js_array_packed_smi_elements_map()));
 +          maps.push_back(MakeRef(broker(), nc->js_array_packed_double_elements_map()));
 +          maps.push_back(MakeRef(broker(), nc->js_array_packed_elements_map()));
++          maps.push_back(MakeRef(broker(), nc->js_array_holey_smi_elements_map()));
 +          maps.push_back(MakeRef(broker(), nc->js_array_holey_elements_map()));
 +          intrinsic_owner = "Array";
 +        }
@@ -773,7 +770,7 @@ index 2e589c6d..b9d69ca4 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2157,7 +2461,9 @@ void BytecodeGraphBuilder::VisitGetKeyedProperty() {
+@@ -2157,7 +2458,9 @@ void BytecodeGraphBuilder::VisitGetKeyedProperty() {
    const Operator* op = javascript()->LoadProperty(feedback);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -784,7 +781,7 @@ index 2e589c6d..b9d69ca4 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2199,6 +2505,36 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+@@ -2199,6 +2502,36 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
    NameRef name = MakeRefForConstantPoolOperand<Name>(1);
    FeedbackSource feedback = CreateFeedbackSourceForOperand(2);
  
@@ -821,7 +818,7 @@ index 2e589c6d..b9d69ca4 100644
    const Operator* op;
    if (store_mode == NamedStoreMode::kDefineOwn) {
      DCHECK_EQ(FeedbackSlotKind::kDefineNamedOwn,
-@@ -2218,7 +2554,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+@@ -2218,7 +2551,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
    }
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -837,7 +834,7 @@ index 2e589c6d..b9d69ca4 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2249,7 +2592,9 @@ void BytecodeGraphBuilder::VisitGetPrivateField() {
+@@ -2249,7 +2589,9 @@ void BytecodeGraphBuilder::VisitGetPrivateField() {
    const Operator* op = javascript()->LoadProperty(feedback);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -848,7 +845,7 @@ index 2e589c6d..b9d69ca4 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2290,7 +2635,9 @@ void BytecodeGraphBuilder::VisitSetPrivateField() {
+@@ -2290,7 +2632,9 @@ void BytecodeGraphBuilder::VisitSetPrivateField() {
    const Operator* op = javascript()->SetKeyedProperty(language_mode, source);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -859,7 +856,7 @@ index 2e589c6d..b9d69ca4 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2348,7 +2695,9 @@ void BytecodeGraphBuilder::VisitSetKeyedProperty() {
+@@ -2348,7 +2692,9 @@ void BytecodeGraphBuilder::VisitSetKeyedProperty() {
    const Operator* op = javascript()->SetKeyedProperty(language_mode, source);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -870,7 +867,7 @@ index 2e589c6d..b9d69ca4 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2383,7 +2732,9 @@ void BytecodeGraphBuilder::VisitDefineKeyedOwnProperty() {
+@@ -2383,7 +2729,9 @@ void BytecodeGraphBuilder::VisitDefineKeyedOwnProperty() {
        javascript()->DefineKeyedOwnProperty(language_mode, source);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -881,7 +878,7 @@ index 2e589c6d..b9d69ca4 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2441,6 +2792,13 @@ void BytecodeGraphBuilder::VisitCreateClosure() {
+@@ -2441,6 +2789,13 @@ void BytecodeGraphBuilder::VisitCreateClosure() {
    const Operator* op = javascript()->CreateClosure(shared_info);
    Node* closure = NewNode(
        op, BuildLoadFeedbackCell(bytecode_iterator().GetFeedbackSlotOperand(1)));
@@ -895,7 +892,7 @@ index 2e589c6d..b9d69ca4 100644
    environment()->BindAccumulator(closure);
  }
  
-@@ -2571,11 +2929,58 @@ void BytecodeGraphBuilder::VisitCreateObjectLiteral() {
+@@ -2571,11 +2926,58 @@ void BytecodeGraphBuilder::VisitCreateObjectLiteral() {
    int literal_flags =
        interpreter::CreateObjectLiteralFlags::FlagsBits::decode(bytecode_flags);
    int number_of_properties = constant_properties.boilerplate_properties_count();
@@ -954,7 +951,7 @@ index 2e589c6d..b9d69ca4 100644
    environment()->BindAccumulator(literal, Environment::kAttachFrameState);
  }
  
-@@ -2640,6 +3045,442 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
+@@ -2640,6 +3042,442 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
    return all;
  }
  
@@ -1397,7 +1394,7 @@ index 2e589c6d..b9d69ca4 100644
  void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
                                       Node* const* args, size_t arg_count,
                                       FeedbackSource feedback) {
-@@ -2652,13 +3493,166 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+@@ -2652,13 +3490,166 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
    SpeculationMode speculation_mode = GetSpeculationMode(feedback);
    CallFeedbackRelation call_feedback_relation =
        ComputeCallFeedbackRelation(feedback);
@@ -1565,7 +1562,7 @@ index 2e589c6d..b9d69ca4 100644
  }
  
  Node* const* BytecodeGraphBuilder::ProcessCallVarArgs(
-@@ -3232,37 +4226,42 @@ CallFeedbackRelation BytecodeGraphBuilder::ComputeCallFeedbackRelation(
+@@ -3232,37 +4223,42 @@ CallFeedbackRelation BytecodeGraphBuilder::ComputeCallFeedbackRelation(
  }
  
  void BytecodeGraphBuilder::VisitBitwiseNot() {
@@ -1618,7 +1615,7 @@ index 2e589c6d..b9d69ca4 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Add(hint));
  }
  
-@@ -3289,79 +4288,90 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
+@@ -3289,79 +4285,90 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
  }
  
  void BytecodeGraphBuilder::VisitSub() {
@@ -1731,7 +1728,7 @@ index 2e589c6d..b9d69ca4 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->ShiftRightLogical(hint));
  }
  
-@@ -3389,86 +4399,98 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
+@@ -3389,86 +4396,98 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitAddSmi() {
@@ -1854,7 +1851,7 @@ index 2e589c6d..b9d69ca4 100644
    BuildBinarySmiOpWithEmbeddedFeedback(javascript()->ShiftRightLogical(hint));
  }
  
-@@ -3599,45 +4621,51 @@ void BytecodeGraphBuilder::BuildCompareOpWithEmbeddedFeedback(
+@@ -3599,45 +4618,51 @@ void BytecodeGraphBuilder::BuildCompareOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitTestEqual() {
@@ -1918,7 +1915,7 @@ index 2e589c6d..b9d69ca4 100644
    BuildCompareOpWithEmbeddedFeedback(
        javascript()->GreaterThanOrEqual(type_hint));
  }
-@@ -4035,6 +5063,39 @@ void BytecodeGraphBuilder::VisitGetIterator() {
+@@ -4035,6 +5060,39 @@ void BytecodeGraphBuilder::VisitGetIterator() {
    PrepareEagerCheckpoint();
    Node* receiver =
        environment()->LookupRegister(bytecode_iterator().GetRegisterOperand(0));
@@ -1958,7 +1955,7 @@ index 2e589c6d..b9d69ca4 100644
    FeedbackSource load_feedback = CreateFeedbackSourceForOperand(1);
    FeedbackSource call_feedback = CreateFeedbackSourceForOperand(2);
    const Operator* op = javascript()->GetIterator(load_feedback, call_feedback);
-@@ -4225,8 +5286,9 @@ void BytecodeGraphBuilder::VisitIllegal() {
+@@ -4225,8 +5283,9 @@ void BytecodeGraphBuilder::VisitIllegal() {
  }
  
  void BytecodeGraphBuilder::SwitchToMergeEnvironment(int current_offset) {
@@ -1970,7 +1967,7 @@ index 2e589c6d..b9d69ca4 100644
      mark_as_needing_eager_checkpoint(true);
      if (environment() != nullptr) {
        it->second->Merge(environment(),
-@@ -4290,7 +5352,8 @@ void BytecodeGraphBuilder::MergeIntoSuccessorEnvironment(int target_offset) {
+@@ -4290,7 +5349,8 @@ void BytecodeGraphBuilder::MergeIntoSuccessorEnvironment(int target_offset) {
      PrepareEagerCheckpoint();
    }
    BuildLoopExitsForBranch(target_offset);
@@ -2398,7 +2395,7 @@ index 9c7d7c3a..29b3d547 100644
    ReplaceWithBuiltinCall(node, Builtin::kForOfNext);
  }
 diff --git a/src/compiler/js-native-context-specialization.cc b/src/compiler/js-native-context-specialization.cc
-index 8e22134c..073dac54 100644
+index 8e22134c..a726a4f7 100644
 --- a/src/compiler/js-native-context-specialization.cc
 +++ b/src/compiler/js-native-context-specialization.cc
 @@ -4,7 +4,9 @@
@@ -2420,21 +2417,24 @@ index 8e22134c..073dac54 100644
  #include "src/compiler/type-cache.h"
  #include "src/flags/flags.h"
  #include "src/handles/handles.h"
-@@ -84,6 +88,13 @@ JSNativeContextSpecialization::JSNativeContextSpecialization(
+@@ -84,6 +88,16 @@ JSNativeContextSpecialization::JSNativeContextSpecialization(
        type_cache_(TypeCache::Get()),
        created_strings_(zone) {}
  
 +void JSNativeContextSpecialization::FinishShapeHints(GraphReducer* reducer) {
 +  inlining_finished_ = true;
-+  for (Node* node : deferred_shapes_) {
++  for (size_t i = 0; i < deferred_shapes_.size(); ++i) {
++    Node* node = deferred_shapes_[i];
 +    if (!node->IsDead()) reducer->ReduceNode(node);
 +  }
++  deferred_shapes_.clear();
++  deferred_shapes_set_.clear();
 +}
 +
  Reduction JSNativeContextSpecialization::Reduce(Node* node) {
    switch (node->opcode()) {
      case IrOpcode::kJSAdd:
-@@ -2582,10 +2593,404 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
+@@ -2582,10 +2596,417 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
    }
  
    switch (feedback->kind()) {
@@ -2551,21 +2551,33 @@ index 8e22134c..073dac54 100644
 +        }
 +        Node* receiver = NodeProperties::GetValueInput(node, 0);
 +        auto* current = TurbolightSites::current;
-+        // A join of materialized aliases retains their common prediction.
-+        // ReduceNamedAccess still checks the map after any intervening calls.
++        // A join (including nested or loop Phis) of materialized aliases
++        // retains their common prediction. ReduceNamedAccess still checks the
++        // map after any intervening calls.
 +        if (current && receiver->opcode() == IrOpcode::kPhi &&
 +            !current->result_maps.contains(receiver)) {
++          std::unordered_set<Node*> visited;
 +          Handle<Map> common_map;
-+          for (int i = 0; i < receiver->op()->ValueInputCount(); ++i) {
-+            auto input = current->result_maps.find(receiver->InputAt(i));
-+            if (input == current->result_maps.end() ||
-+                (!common_map.is_null() && *common_map != *input->second)) {
-+              common_map = {};
-+              break;
++          auto resolve_phi_map = [&](auto&& self, Node* n) -> bool {
++            if (!visited.insert(n).second) return true;
++            auto it = current->result_maps.find(n);
++            if (it != current->result_maps.end()) {
++              if (!common_map.is_null() && *common_map != *it->second) {
++                return false;
++              }
++              common_map = it->second;
++              return true;
 +            }
-+            common_map = input->second;
-+          }
-+          if (!common_map.is_null()) {
++            if (n->opcode() != IrOpcode::kPhi) return false;
++            int count = n->op()->ValueInputCount();
++            if (count == 0) return false;
++            for (int i = 0; i < count; ++i) {
++              if (!self(self, n->InputAt(i))) return false;
++            }
++            return true;
++          };
++          if (resolve_phi_map(resolve_phi_map, receiver) &&
++              !common_map.is_null()) {
 +            current->result_maps.emplace(receiver, common_map);
 +          }
 +        }
@@ -2691,12 +2703,13 @@ index 8e22134c..073dac54 100644
 +              }
 +            }
 +          }
-+          // Inlining can replace a call or its child loads with a private
++          // Inlining can replace a call, phi, or child load with a private
 +          // aggregate. Give producer maps priority over structural guesses.
 +          if (!resolved_map.has_value() && !receiver_shape.empty() && current &&
-+              !inlining_finished_ && (receiver->opcode() == IrOpcode::kJSCall ||
-+                                      receiver->opcode() == IrOpcode::kJSLoadNamed)) {
-+            deferred_shapes_.insert(node);
++              !inlining_finished_) {
++            if (deferred_shapes_set_.insert(node).second) {
++              deferred_shapes_.push_back(node);
++            }
 +            return NoChange();
 +          }
 +          if (!resolved_map.has_value() && !receiver_shape.empty() && current &&
@@ -2841,7 +2854,7 @@ index 8e22134c..073dac54 100644
        return NoChange();
      case ProcessedFeedback::kNamedAccess:
 diff --git a/src/compiler/js-native-context-specialization.h b/src/compiler/js-native-context-specialization.h
-index dac06ff4..95d89062 100644
+index dac06ff4..9e15426c 100644
 --- a/src/compiler/js-native-context-specialization.h
 +++ b/src/compiler/js-native-context-specialization.h
 @@ -63,6 +63,7 @@ class V8_EXPORT_PRIVATE JSNativeContextSpecialization final
@@ -2852,17 +2865,18 @@ index dac06ff4..95d89062 100644
  
    // Utility for folding string constant concatenation.
    // Supports JSAdd nodes and nodes typed as string or number.
-@@ -294,6 +295,8 @@ class V8_EXPORT_PRIVATE JSNativeContextSpecialization final
+@@ -294,6 +295,9 @@ class V8_EXPORT_PRIVATE JSNativeContextSpecialization final
    Zone* const zone_;
    Zone* const shared_zone_;
    TypeCache const* type_cache_;
 +  bool inlining_finished_ = false;
-+  ZoneUnorderedSet<Node*> deferred_shapes_{zone_};
++  ZoneVector<Node*> deferred_shapes_{zone_};
++  ZoneUnorderedSet<Node*> deferred_shapes_set_{zone_};
    ZoneUnorderedSet<IndirectHandle<String>, IndirectHandle<String>::hash,
                     IndirectHandle<String>::equal_to>
        created_strings_;
 diff --git a/src/compiler/pipeline.cc b/src/compiler/pipeline.cc
-index 9c2d3510..ce153e91 100644
+index 9c2d3510..a865b976 100644
 --- a/src/compiler/pipeline.cc
 +++ b/src/compiler/pipeline.cc
 @@ -3,6 +3,10 @@
@@ -2898,12 +2912,68 @@ index 9c2d3510..ce153e91 100644
    if (v8_flags.turbo_loop_peeling) {
      compilation_info()->set_loop_peeling();
    }
-@@ -1047,17 +1057,21 @@ struct InliningPhase {
+@@ -1047,17 +1057,77 @@ struct InliningPhase {
  
      JSIntrinsicLowering intrinsic_lowering(&graph_reducer, data->jsgraph(),
                                             data->broker());
 +    TurbolightCollectionFusion collection_fusion(
 +        &graph_reducer, data->jsgraph(), data->broker(), data->dependencies());
++    const TurbolightSites* tl_sites = TurbolightSites::current;
++    if (tl_sites && tl_sites->frozen && !tl_sites->pure_closures.empty()) {
++      // Inline module helpers before fusing collection pipelines, and fuse
++      // pipelines before JSCallReducer can lower inner filter/map calls.
++      GraphReducer pre_reducer(temp_zone, data->graph(), &info->tick_counter(),
++                               data->broker(), data->jsgraph()->Dead(),
++                               data->observe_node_manager());
++      DeadCodeElimination pre_dce(&pre_reducer, data->graph(), data->common(),
++                                  temp_zone);
++      CheckpointElimination pre_ce(&pre_reducer);
++      CommonOperatorReducer pre_common(
++          &pre_reducer, data->graph(), data->broker(), data->common(),
++          data->machine(), temp_zone, BranchSemantics::kJS);
++      JSContextSpecialization pre_ctx(
++          &pre_reducer, data->jsgraph(), data->broker(),
++          data->specialization_context(),
++          data->info()->function_context_specializing()
++              ? data->info()->closure()
++              : MaybeHandle<JSFunction>());
++      JSNativeContextSpecialization pre_ncs(
++          &pre_reducer, data->jsgraph(), data->broker(), flags, temp_zone,
++          info->zone());
++      JSInliningHeuristic pre_inlining(
++          &pre_reducer, temp_zone, data->info(), data->jsgraph(),
++          data->broker(), data->source_positions(), data->node_origins(),
++          JSInliningHeuristic::kJSOnly, nullptr);
++      JSIntrinsicLowering pre_intrinsic(&pre_reducer, data->jsgraph(),
++                                        data->broker());
++      AddReducer(data, &pre_reducer, &pre_dce);
++      AddReducer(data, &pre_reducer, &pre_ce);
++      AddReducer(data, &pre_reducer, &pre_common);
++      AddReducer(data, &pre_reducer, &pre_ncs);
++      AddReducer(data, &pre_reducer, &pre_ctx);
++      AddReducer(data, &pre_reducer, &pre_intrinsic);
++      if (data->info()->inlining()) {
++        AddReducer(data, &pre_reducer, &pre_inlining);
++      }
++      pre_reducer.ReduceGraph();
++
++      GraphReducer fusion_reducer(temp_zone, data->graph(),
++                                  &info->tick_counter(), data->broker(),
++                                  data->jsgraph()->Dead(),
++                                  data->observe_node_manager());
++      DeadCodeElimination fusion_dce(&fusion_reducer, data->graph(),
++                                     data->common(), temp_zone);
++      CommonOperatorReducer fusion_common(
++          &fusion_reducer, data->graph(), data->broker(), data->common(),
++          data->machine(), temp_zone, BranchSemantics::kJS);
++      TurbolightCollectionFusion pre_fusion(
++          &fusion_reducer, data->jsgraph(), data->broker(),
++          data->dependencies());
++      AddReducer(data, &fusion_reducer, &fusion_dce);
++      AddReducer(data, &fusion_reducer, &fusion_common);
++      AddReducer(data, &fusion_reducer, &pre_fusion);
++      fusion_reducer.ReduceGraph();
++    }
      AddReducer(data, &graph_reducer, &dead_code_elimination);
      AddReducer(data, &graph_reducer, &checkpoint_elimination);
      AddReducer(data, &graph_reducer, &common_reducer);
@@ -2920,7 +2990,7 @@ index 9c2d3510..ce153e91 100644
      info->set_inlined_bytecode_size(inlining.total_inlined_bytecode_size());
  
  #if V8_ENABLE_WEBASSEMBLY
-@@ -3340,7 +3354,7 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
+@@ -3340,7 +3410,7 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
  namespace {
  
  template <typename Finalizer>
@@ -2929,7 +2999,7 @@ index 9c2d3510..ce153e91 100644
                                    Isolate* isolate,
                                    CallDescriptor* call_descriptor,
                                    TFGraph* graph,
-@@ -3407,6 +3421,120 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
+@@ -3407,6 +3477,120 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
  
  }  // namespace
  
@@ -3050,7 +3120,7 @@ index 9c2d3510..ce153e91 100644
  // static
  MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
      OptimizedCompilationInfo* info, Isolate* isolate,
-@@ -3415,7 +3543,7 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
+@@ -3415,7 +3599,7 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
  #if V8_ENABLE_WEBASSEMBLY
    DCHECK(!info->IsWasm() && !info->IsWasmBuiltin());
  #endif
@@ -3059,7 +3129,7 @@ index 9c2d3510..ce153e91 100644
        info, isolate, call_descriptor, graph, options, schedule,
        [](turboshaft::Pipeline& turboshaft_pipeline, turboshaft::PipelineData&) {
          return turboshaft_pipeline.FinalizeCode();
-@@ -3430,7 +3558,7 @@ wasm::WasmCompilationResult Pipeline::GenerateWasmCodeForTesting(
+@@ -3430,7 +3614,7 @@ wasm::WasmCompilationResult Pipeline::GenerateWasmCodeForTesting(
      Schedule* schedule) {
    DCHECK(info->IsWasm());
    options.is_wasm = true;
@@ -6503,10 +6573,10 @@ index 00000000..10281d2a
 +#endif  // V8_COMPILER_TURBOLIGHT_AOT_H_
 diff --git a/src/compiler/turbolight-collection-fusion.h b/src/compiler/turbolight-collection-fusion.h
 new file mode 100644
-index 00000000..c86cdde0
+index 00000000..94ad5cd4
 --- /dev/null
 +++ b/src/compiler/turbolight-collection-fusion.h
-@@ -0,0 +1,496 @@
+@@ -0,0 +1,497 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -6753,10 +6823,11 @@ index 00000000..c86cdde0
 +    for (MapRef m : maps) {
 +      if (!m.IsJSArrayMap()) return NoChange();
 +      ElementsKind k = m.elements_kind();
-+      if (!IsFastPackedElementsKind(k) && k != HOLEY_ELEMENTS) {
++      if (!IsFastPackedElementsKind(k) && k != HOLEY_ELEMENTS &&
++          k != HOLEY_SMI_ELEMENTS) {
 +        return NoChange();
 +      }
-+      if (k == HOLEY_ELEMENTS) has_holey = true;
++      if (k == HOLEY_ELEMENTS || k == HOLEY_SMI_ELEMENTS) has_holey = true;
 +      if (k == PACKED_DOUBLE_ELEMENTS) {
 +        has_double = true;
 +      } else {

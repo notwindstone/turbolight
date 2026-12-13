@@ -1850,3 +1850,65 @@ test("collection fusion eliminates intermediate arrays for filter/map/reduce, to
   // scale=2: sumVec=150 -> 17+10+432+150+21+14-3 = 641
   assert.equal(result.stdout, "551\n641\n");
 });
+
+test("collection fusion handles fresh literals, cross-helper pipelines, indirect Object.values, and holey arrays", t => {
+  const { run } = compileFixture(t, `
+    interface Vec3 { x: number; y: number; z: number; }
+    export function positive(arr: number[]): number[] {
+      return arr.filter(x => x > 0);
+    }
+    export function crossHelper(arr: number[]): number {
+      return positive(arr).map(x => x * 2).reduce((a, b) => a + b, 0);
+    }
+    export function literalChain(): number {
+      return [1, -2, 3, -4, 5].filter(x => x > 0).map(x => x * 2).reduce((a, b) => a + b, 0);
+    }
+    export function indirectValues(v: Vec3): number {
+      const xs: number[] = Object.values(v);
+      return xs.filter(x => x > 1).map(x => x * 10).reduce((a, b) => a + b, 0);
+    }
+    export function holeyChain(): number {
+      const ys: number[] = [10, , 20] as unknown as number[];
+      return ys.filter(x => x > 5).map(x => x + 1).reduce((a, b) => a + b, 0);
+    }
+    export function run(scale: number) {
+      const data: number[] = [-3, 1, 2, -1, 4];
+      const v: Vec3 = { x: 1 * scale, y: 2 * scale, z: 3 * scale };
+      return crossHelper(data) + literalChain() + indirectValues(v) + holeyChain();
+    }
+  `, "--module", "run");
+  const result = run("[1]", "[2]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
+    .map(m => m[1]), ["1", "1"], result.stderr);
+  // crossHelper=(1+2+4)*2=14, literalChain=(1+3+5)*2=18, holeyChain=11+21=32
+  // scale=1: indirectValues=(2+3)*10=50 -> 14+18+50+32 = 114
+  // scale=2: indirectValues=(2+4+6)*10=120 -> 14+18+120+32 = 184
+  assert.equal(result.stdout, "114\n184\n");
+});
+
+test("deferred shape hints and recursive Phi map propagation stay native across joins and loops", t => {
+  const { run } = compileFixture(t, `
+    interface Box { x: number; tag: string; }
+    export function makeBox(x: number, tag: string): Box {
+      return { x, tag };
+    }
+    export function run(cond: number, n: number) {
+      const p = cond > 0 ? makeBox(1.5, "a") : makeBox(2.5, "b");
+      let cur = p;
+      if (cond > 1) cur = makeBox(3.5, "c");
+      for (let i = 0; i < n; ++i) {
+        if (i === 1) cur = makeBox(cur.x + 1, "d");
+      }
+      return p.x + cur.x;
+    }
+  `, "--module", "run");
+  const result = run("[0,0]", "[1,2]", "[2,2]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
+    .map(m => m[1]), ["1", "1", "1"], result.stderr);
+  // [0,0]: p.x=2.5, cur.x=2.5 -> 5
+  // [1,2]: p.x=1.5, cur.x=2.5 -> 4
+  // [2,2]: p.x=1.5, cur.x=4.5 -> 6
+  assert.equal(result.stdout, "5\n4\n6\n");
+});
