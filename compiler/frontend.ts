@@ -5,17 +5,58 @@ import { createVirtualObjects } from "./virtual-objects.ts";
 import { analyzeEscapes } from "./escape.ts";
 import { builtinSummary } from "./builtins.ts";
 import { hasBody, type FunctionBody } from "./ast.ts";
-import { at, type ModuleIR, type Site, type Span, type Unit } from "./ir.ts";
+import { at, type ModuleIR, type Site, type Span, type TypedArrayName, type Unit } from "./ir.ts";
 
 const operations = new Map<ts.SyntaxKind, ["binary" | "compare", string]>([
   [ts.SyntaxKind.PlusToken, ["binary", "Add"]],
   [ts.SyntaxKind.MinusToken, ["binary", "Sub"]],
   [ts.SyntaxKind.AsteriskToken, ["binary", "Mul"]],
   [ts.SyntaxKind.SlashToken, ["binary", "Div"]],
+  [ts.SyntaxKind.PercentToken, ["binary", "Mod"]],
+  [ts.SyntaxKind.AsteriskAsteriskToken, ["binary", "Exp"]],
+  [ts.SyntaxKind.BarToken, ["binary", "BitwiseOr"]],
+  [ts.SyntaxKind.CaretToken, ["binary", "BitwiseXor"]],
+  [ts.SyntaxKind.AmpersandToken, ["binary", "BitwiseAnd"]],
+  [ts.SyntaxKind.LessThanLessThanToken, ["binary", "ShiftLeft"]],
+  [ts.SyntaxKind.GreaterThanGreaterThanToken, ["binary", "ShiftRight"]],
+  [ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken, ["binary", "ShiftRightLogical"]],
   [ts.SyntaxKind.LessThanToken, ["compare", "LessThan"]],
   [ts.SyntaxKind.LessThanEqualsToken, ["compare", "LessThanOrEqual"]],
   [ts.SyntaxKind.GreaterThanToken, ["compare", "GreaterThan"]],
   [ts.SyntaxKind.GreaterThanEqualsToken, ["compare", "GreaterThanOrEqual"]],
+  [ts.SyntaxKind.EqualsEqualsEqualsToken, ["compare", "EqualStrict"]],
+  [ts.SyntaxKind.ExclamationEqualsEqualsToken, ["compare", "EqualStrict"]],
+  [ts.SyntaxKind.EqualsEqualsToken, ["compare", "Equal"]],
+  [ts.SyntaxKind.ExclamationEqualsToken, ["compare", "Equal"]],
+]);
+
+const compoundOperations = new Map<ts.SyntaxKind, string>([
+  [ts.SyntaxKind.PlusEqualsToken, "Add"],
+  [ts.SyntaxKind.MinusEqualsToken, "Sub"],
+  [ts.SyntaxKind.AsteriskEqualsToken, "Mul"],
+  [ts.SyntaxKind.SlashEqualsToken, "Div"],
+  [ts.SyntaxKind.PercentEqualsToken, "Mod"],
+  [ts.SyntaxKind.AsteriskAsteriskEqualsToken, "Exp"],
+  [ts.SyntaxKind.BarEqualsToken, "BitwiseOr"],
+  [ts.SyntaxKind.CaretEqualsToken, "BitwiseXor"],
+  [ts.SyntaxKind.AmpersandEqualsToken, "BitwiseAnd"],
+  [ts.SyntaxKind.LessThanLessThanEqualsToken, "ShiftLeft"],
+  [ts.SyntaxKind.GreaterThanGreaterThanEqualsToken, "ShiftRight"],
+  [ts.SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken, "ShiftRightLogical"],
+]);
+
+const unaryOperations = new Map<ts.SyntaxKind, string>([
+  [ts.SyntaxKind.PlusPlusToken, "Inc"],
+  [ts.SyntaxKind.MinusMinusToken, "Dec"],
+  [ts.SyntaxKind.MinusToken, "Negate"],
+  [ts.SyntaxKind.TildeToken, "BitwiseNot"],
+]);
+
+const typedArrayNames = new Set<TypedArrayName>([
+  "Int8Array", "Uint8Array", "Uint8ClampedArray",
+  "Int16Array", "Uint16Array",
+  "Int32Array", "Uint32Array",
+  "Float32Array", "Float64Array",
 ]);
 
 function isNumber(type: ts.Type): boolean {
@@ -60,6 +101,15 @@ export function compileUnit(input: string): Unit {
   const span = (node: ts.Node): Span => [node.getStart(source), node.end];
   const type = (node: ts.Node) => checker.getTypeAtLocation(node);
   const numeric = (node: ts.Node) => isNumber(type(node));
+  const typedArray = (node: ts.Expression): TypedArrayName | null => {
+    const symbol = type(node).symbol;
+    const name = symbol?.name as TypedArrayName | undefined;
+    if (!name || !typedArrayNames.has(name)) return null;
+    if (!symbol.declarations?.some(d => program.isSourceFileDefaultLibrary(d.getSourceFile()))) {
+      return null;
+    }
+    return name;
+  };
 
   for (const stmt of source.statements) {
     if (!ts.isInterfaceDeclaration(stmt)) continue;
@@ -149,6 +199,30 @@ export function compileUnit(input: string): Unit {
         access(node, "load");
         return;
       }
+      if (ts.isElementAccessExpression(node)) {
+        walk(node.expression);
+        walk(node.argumentExpression);
+        const ta = typedArray(node.expression);
+        if (ta) {
+          sites.push({
+            kind: "element-load", anchor: node.expression.end, span: span(node), typedArray: ta,
+            prediction: numeric(node.argumentExpression) ? "Number" : null,
+          });
+        }
+        return;
+      }
+      if (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) {
+        walk(node.operand);
+        const op = unaryOperations.get(node.operator);
+        if (op) {
+          sites.push({
+            kind: "unary", anchor: node.getStart(source), op, span: span(node),
+            operand: checker.typeToString(type(node.operand)),
+            prediction: numeric(node.operand) ? "Number" : null,
+          });
+        }
+        return;
+      }
       if (ts.isBinaryExpression(node)) {
         if (node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
             ts.isPropertyAccessExpression(node.left)) {
@@ -157,12 +231,47 @@ export function compileUnit(input: string): Unit {
           access(node.left, "store", node.right);
           return;
         }
+        if (node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            ts.isElementAccessExpression(node.left)) {
+          walk(node.left.expression);
+          walk(node.left.argumentExpression);
+          walk(node.right);
+          const ta = typedArray(node.left.expression);
+          if (ta) {
+            sites.push({
+              kind: "element-store", anchor: node.left.end, span: span(node), typedArray: ta,
+              prediction: numeric(node.left.argumentExpression) && numeric(node.right) ? "Number" : null,
+            });
+          }
+          return;
+        }
+        const compoundOp = compoundOperations.get(node.operatorToken.kind);
+        if (compoundOp && ts.isElementAccessExpression(node.left)) {
+          walk(node.left.expression);
+          walk(node.left.argumentExpression);
+          walk(node.right);
+          const ta = typedArray(node.left.expression);
+          if (ta) {
+            sites.push({
+              kind: "element-store", anchor: node.left.end, span: span(node),
+              typedArray: ta, op: compoundOp,
+              prediction: numeric(node.left.argumentExpression) && numeric(node.right) ? "Number" : null,
+            });
+          }
+          return;
+        }
         walk(node.left);
         walk(node.right);
         const op = operations.get(node.operatorToken.kind);
         if (op) {
           sites.push({
             kind: op[0], anchor: node.left.end, op: op[1], span: span(node),
+            operands: [node.left, node.right].map(n => checker.typeToString(type(n))),
+            prediction: numeric(node.left) && numeric(node.right) ? "Number" : null,
+          });
+        } else if (compoundOp) {
+          sites.push({
+            kind: "binary", anchor: node.left.end, op: compoundOp, span: span(node),
             operands: [node.left, node.right].map(n => checker.typeToString(type(n))),
             prediction: numeric(node.left) && numeric(node.right) ? "Number" : null,
           });

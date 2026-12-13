@@ -111,9 +111,17 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
         operation = "literal:" + site.fields.map(f => f.name).join(",");
         const layout = site.fields.map(f => f.prediction === "Double" ? "D" : "T").join("");
         if (layout.includes("T")) operation += "|" + layout;
-      } else {
+      } else if (site.kind === "element-load" || site.kind === "element-store") {
         if (!site.prediction) return;
-        operation = "op" in site ? site.op : site.kind + ":" + site.key;
+        operation = site.kind === "element-load"
+          ? "elem-load:" + site.typedArray
+          : site.op ? `elem-compound:${site.typedArray}:${site.op}` : "elem-store:" + site.typedArray;
+      } else if (site.kind === "load" || site.kind === "store") {
+        if (!site.prediction) return;
+        operation = site.kind + ":" + site.key;
+      } else {
+        if (!site.prediction || !("op" in site) || !site.op) return;
+        operation = site.op;
       }
       result.push({ end: scope.end, pos, operation, span: site.span });
     }
@@ -126,12 +134,21 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
         const op = node.operatorToken.getStart(js);
         if (node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(node.left)) {
           bind("store", node.left.end, op, node.left.name.text);
+        } else if (ts.isElementAccessExpression(node.left)) {
+          bind("element-store", node.left.end, op);
+          bind("binary", node.left.end, op);
+          bind("compare", node.left.end, op);
         } else {
           bind("binary", node.left.end, op);
           bind("compare", node.left.end, op);
         }
       } else if (ts.isPropertyAccessExpression(node)) {
         bind("load", node.name.getStart(js), node.name.getStart(js), node.name.text);
+      } else if (ts.isElementAccessExpression(node)) {
+        const bracket = javascript.indexOf("[", node.expression.end);
+        if (bracket >= 0) bind("element-load", node.expression.end, bracket);
+      } else if (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) {
+        bind("unary", node.getStart(js), node.getStart(js));
       } else if (ts.isObjectLiteralExpression(node)) {
         // Ignition attributes a directly returned literal to the return
         // statement. Keep the literal anchor for the TypeScript source map.

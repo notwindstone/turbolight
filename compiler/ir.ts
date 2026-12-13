@@ -5,10 +5,18 @@ import type { BinaryOperator } from "./leaf-isa.ts";
 export type Span = [start: number, end: number];
 type Located = { span: Span };
 type FieldRepresentation = "Double" | "Tagged";
+export type TypedArrayName =
+  | "Int8Array" | "Uint8Array" | "Uint8ClampedArray"
+  | "Int16Array" | "Uint16Array"
+  | "Int32Array" | "Uint32Array"
+  | "Float32Array" | "Float64Array";
 export type Site = Located & { anchor: number } & (
   | { kind: "binary" | "compare"; op: string; operands: string[]; prediction: "Number" | null }
+  | { kind: "unary"; op: string; operand: string; prediction: "Number" | null }
   | { kind: "load" | "store"; key: string; prediction: FieldRepresentation | null;
       binding?: Located & { captured: boolean } }
+  | { kind: "element-load" | "element-store"; typedArray: TypedArrayName; op?: string;
+      prediction: "Number" | null }
   | { kind: "allocation"; object: number;
       fields: (Located & { name: string; prediction: FieldRepresentation })[] }
 );

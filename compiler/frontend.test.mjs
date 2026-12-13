@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { compileUnit } from "./frontend.ts";
+import { generatedSites } from "./sites.ts";
 import { legacyHints } from "./legacy/extract_hints.ts";
 
 function source(t, text) {
@@ -291,4 +292,34 @@ test("conditional publication declines untracked identities and unbounded contin
     export async function suspend(x:number) { const p = {x}; if (x) send(p); await x; return p.x; }
   `));
   assert.deepEqual(ir.allocations.map(a => !!a.deferred), [true, false, false, false, false, false, false]);
+});
+
+test("typed-array element accesses and extended numeric ops emit predictions safely", t => {
+  const unit = compileUnit(source(t, `
+    export function kernel(a: Float64Array, b: Int32Array, i: number, x: number) {
+      b[i] = (i % 7) | 1;
+      a[i] += b[i] * x;
+      ++i;
+      return a[i] === x ? ~b[i] : -a[i];
+    }
+  `));
+  const ops = generatedSites(unit).map(s => s.operation);
+  assert.ok(ops.includes("elem-store:Int32Array"), ops.join(","));
+  assert.ok(ops.includes("elem-load:Int32Array"), ops.join(","));
+  assert.ok(ops.includes("elem-compound:Float64Array:Add"), ops.join(","));
+  assert.ok(ops.includes("elem-load:Float64Array"), ops.join(","));
+  assert.ok(ops.includes("Mod"), ops.join(","));
+  assert.ok(ops.includes("BitwiseOr"), ops.join(","));
+  assert.ok(ops.includes("Inc"), ops.join(","));
+  assert.ok(ops.includes("EqualStrict"), ops.join(","));
+  assert.ok(ops.includes("BitwiseNot"), ops.join(","));
+  assert.ok(ops.includes("Negate"), ops.join(","));
+  const shadowed = compileUnit(source(t, `
+    interface Float64Array { [index: number]: number; }
+    export function read(a: Float64Array, i: number) {
+      return a[i];
+    }
+  `));
+  const readFn = shadowed.ir.functions.find(f => f.name === "read");
+  assert.equal(readFn.sites.filter(s => s.kind === "element-load").length, 0);
 });

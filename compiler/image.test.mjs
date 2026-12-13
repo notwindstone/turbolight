@@ -1367,3 +1367,70 @@ test("a scalar-only guard failure leaves the unrelated native caller installed",
   assert.equal(result.stdout, "8\n6\n");
   assert.equal(result.stderr.match(/native=1 feedback=0 unchanged=1/g)?.length, 2);
 });
+
+test("typed-array element accesses and extended numeric ops stay native and handle deopt guards", t => {
+  const { run } = compileFixture(t, `
+    export function run(n: number, delta: number) {
+      const a = new Float64Array(n);
+      const b = new Int32Array(n);
+      const c = new Uint8ClampedArray(n);
+      for (let i = 0; i < n; ++i) {
+        a[i] = (i % 7) * delta;
+        b[i] = ((i << 1) ^ 3) & 15;
+        c[i] = i * 100;
+      }
+      for (let i = 0; i < n; ++i) {
+        a[i] += b[i] * 0.5 + c[i];
+      }
+      let total = 0;
+      for (let i = n - 1; i >= 0; --i) {
+        total += a[i] === 0 ? -1 : a[i];
+      }
+      return total;
+    }
+  `, "--module", "run");
+  const result = run("[8,0.25]", "[4,0.5]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr.match(/native=1 feedback=0 unchanged=1/g)?.length, 2, result.stderr);
+  const expected = [8, 4].map((n, idx) => {
+    const delta = idx === 0 ? 0.25 : 0.5;
+    const a = new Float64Array(n);
+    const b = new Int32Array(n);
+    const c = new Uint8ClampedArray(n);
+    for (let i = 0; i < n; ++i) {
+      a[i] = (i % 7) * delta;
+      b[i] = ((i << 1) ^ 3) & 15;
+      c[i] = i * 100;
+    }
+    for (let i = 0; i < n; ++i) a[i] += b[i] * 0.5 + c[i];
+    let total = 0;
+    for (let i = n - 1; i >= 0; --i) total += a[i] === 0 ? -1 : a[i];
+    return String(total);
+  }).join("\n") + "\n";
+  assert.equal(result.stdout, expected);
+});
+
+test("typed-array guards deoptimize cleanly on OOB, detached buffers, wrong receiver and string key", t => {
+  const { run } = compileFixture(t, `
+    export function readAt(a: Float64Array, i: number) { return a[i]; }
+    export function writeAt(a: Float64Array, i: number, v: number) { a[i] = v; return a[0]; }
+    export function run(mode: string) {
+      const a = new Float64Array(3);
+      a[0] = 1.5; a[1] = 2.5; a[2] = 3.5;
+      if (mode === "ok") return readAt(a, 1) + "," + writeAt(a, 0, 9.5);
+      if (mode === "oob") return String(readAt(a, 10)) + "," + writeAt(a, -1, 4.5);
+      if (mode === "detached") {
+        (a.buffer as unknown as { transfer(): ArrayBuffer }).transfer();
+        return String(readAt(a, 0)) + "," + String(writeAt(a, 0, 5.5));
+      }
+      if (mode === "wrong-receiver") {
+        const plain = new Array(10, 20, 30) as unknown as Float64Array;
+        return readAt(plain, 1) + "," + writeAt(plain, 0, 99);
+      }
+      return String(readAt(a, "2" as unknown as number));
+    }
+  `, "--module", "run", ["--no-inline"]);
+  const result = run('["ok"]', '["oob"]', '["detached"]', '["wrong-receiver"]', '["string-key"]');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "2.5,9.5\nundefined,1.5\nundefined,undefined\n20,99\n3.5\n");
+});
