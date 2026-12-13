@@ -127,7 +127,7 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
         }
       } else {
         if (!site.prediction || !("op" in site) || !site.op) return;
-        operation = site.op;
+        operation = site.prediction === "String" ? site.op + ":String" : site.op;
       }
       result.push({ end: scope.end, pos, operation, span: site.span });
     }

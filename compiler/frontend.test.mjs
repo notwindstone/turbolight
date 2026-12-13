@@ -60,7 +60,7 @@ test("same-named declarations retain distinct identities and do not share hints"
   const runs = ir.functions.filter(f => f.name === "run");
   assert.equal(runs.length, 2);
   assert.notEqual(runs[0].id, runs[1].id);
-  assert.deepEqual(runs.map(f => f.sites[0].prediction), ["Number", null]);
+  assert.deepEqual(runs.map(f => f.sites[0].prediction), ["Number", "String"]);
   assert.doesNotMatch(legacyHints(ir, input), /BINOP run|PROP_LOAD mix/);
 });
 
@@ -396,4 +396,36 @@ test("JS Array element accesses, length, and push/pop emit specialized hints", t
   ]) {
     assert.ok(ops.includes(expected), ops.join(","));
   }
+});
+
+test("polymorphic unions, string operations, and class constructor shapes emit hints", t => {
+  const unit = compileUnit(source(t, `
+    interface Circle { kind: string; radius: number; }
+    interface Rect { kind: string; width: number; height: number; }
+    type Shape = Circle | Rect;
+    export class Vec2 {
+      x: number;
+      y: number;
+      constructor(x: number, y: number) { this.x = x; this.y = y; }
+    }
+    export function makeCircle(r: number): Circle { return { kind: "c", radius: r }; }
+    export function makeRect(w: number, h: number): Rect { return { kind: "r", width: w, height: h }; }
+    export function tag(s: Shape, prefix: string): string {
+      const joined = prefix + s.kind;
+      if (joined === "rc" || joined < "z") {
+        return joined[0] + String.fromCharCode(joined.charCodeAt(0));
+      }
+      return joined.length > 0 ? joined : "";
+    }
+  `));
+  const ops = generatedSites(unit).map(s => s.operation);
+  assert.ok(ops.includes("load:kind@kind,radius|TD;kind,width,height|TDD"), ops.join(","));
+  assert.ok(ops.includes("Add:String"), ops.join(","));
+  assert.ok(ops.includes("EqualStrict:String"), ops.join(","));
+  assert.ok(ops.includes("LessThan:String"), ops.join(","));
+  assert.ok(ops.includes("elem-load:String"), ops.join(","));
+  assert.ok(ops.includes("load-method:String.prototype.charCodeAt"), ops.join(","));
+  assert.ok(ops.includes("load:length@String"), ops.join(","));
+  const vecShape = unit.ir.shapes.find(s => s.name === "Vec2");
+  assert.deepEqual(vecShape?.fields.map(f => f.name), ["x", "y"]);
 });

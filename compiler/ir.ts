@@ -10,9 +10,9 @@ export type TypedArrayName =
   | "Int16Array" | "Uint16Array"
   | "Int32Array" | "Uint32Array"
   | "Float32Array" | "Float64Array";
-export type ElementReceiverKind = TypedArrayName | "ArrayNumber" | "ArrayAny";
+export type ElementReceiverKind = TypedArrayName | "ArrayNumber" | "ArrayAny" | "String";
 export type Site = Located & { anchor: number } & (
-  | { kind: "binary" | "compare"; op: string; operands: string[]; prediction: "Number" | null }
+  | { kind: "binary" | "compare"; op: string; operands: string[]; prediction: "Number" | "String" | null }
   | { kind: "unary"; op: string; operand: string; prediction: "Number" | null }
   | { kind: "load" | "store"; key: string; prediction: FieldRepresentation | null;
       receiverShape?: string;

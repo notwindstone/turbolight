@@ -361,7 +361,7 @@ index 93f22899..4ea7376a 100644
        int const num_gp_parameters = ParamField::decode(param_counts);
        int const num_fp_parameters = FPParamField::decode(param_counts);
 diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
-index 2e589c6d..9767156b 100644
+index 2e589c6d..e9fedf5e 100644
 --- a/src/compiler/bytecode-graph-builder.cc
 +++ b/src/compiler/bytecode-graph-builder.cc
 @@ -5,7 +5,10 @@
@@ -416,7 +416,7 @@ index 2e589c6d..9767156b 100644
  
    // Generator merge environments are snapshots of the current resume
    // environment, tracing back through loop headers to the resume switch of a
-@@ -542,6 +558,139 @@ class BytecodeGraphBuilder {
+@@ -542,6 +558,149 @@ class BytecodeGraphBuilder {
  
    ObserveNodeInfo const observe_node_info_;
  
@@ -455,10 +455,15 @@ index 2e589c6d..9767156b 100644
 +    // reading SharedFunctionInfo::DebugNameCStr() is always thread-safe.
 +    if (!local_isolate_->is_main_thread()) return hint;
 +    if (auto* sites = TurbolightSites::current) {
-+      if (hint == BinaryOperationHint::kNone &&
-+          sites->Matches(*shared_info_.object(),
-+                         bytecode_iterator().current_offset(), op_name)) {
-+        return BinaryOperationHint::kNumber;
++      if (hint == BinaryOperationHint::kNone) {
++        const std::string* op = sites->Find(
++            *shared_info_.object(), bytecode_iterator().current_offset());
++        if (op != nullptr) {
++          if (*op == op_name) return BinaryOperationHint::kNumber;
++          if (*op == std::string(op_name) + ":String") {
++            return BinaryOperationHint::kString;
++          }
++        }
 +      }
 +      return hint;
 +    }
@@ -484,10 +489,15 @@ index 2e589c6d..9767156b 100644
 +    if (!TurbolightHints::IsEnabled()) return hint;
 +    if (!local_isolate_->is_main_thread()) return hint;
 +    if (auto* sites = TurbolightSites::current) {
-+      if (hint == CompareOperationHint::kNone &&
-+          sites->Matches(*shared_info_.object(),
-+                         bytecode_iterator().current_offset(), op_name)) {
-+        return CompareOperationHint::kNumber;
++      if (hint == CompareOperationHint::kNone) {
++        const std::string* op = sites->Find(
++            *shared_info_.object(), bytecode_iterator().current_offset());
++        if (op != nullptr) {
++          if (*op == op_name) return CompareOperationHint::kNumber;
++          if (*op == std::string(op_name) + ":String") {
++            return CompareOperationHint::kString;
++          }
++        }
 +      }
 +      return hint;
 +    }
@@ -556,7 +566,7 @@ index 2e589c6d..9767156b 100644
    static constexpr int kBinaryOperationHintIndex = 1;
    static constexpr int kCompareOperationHintIndex = 1;
    static constexpr int kCountOperationHintIndex = 0;
-@@ -602,6 +751,11 @@ class BytecodeGraphBuilder::Environment : public ZoneObject {
+@@ -602,6 +761,11 @@ class BytecodeGraphBuilder::Environment : public ZoneObject {
    void SetContext(Node* new_context) { context_ = new_context; }
  
    Environment* Copy();
@@ -568,7 +578,7 @@ index 2e589c6d..9767156b 100644
    void Merge(Environment* other, const BytecodeLivenessState* liveness);
  
    void FillWithOsrValues();
-@@ -1098,6 +1252,7 @@ BytecodeGraphBuilder::BytecodeGraphBuilder(
+@@ -1098,6 +1262,7 @@ BytecodeGraphBuilder::BytecodeGraphBuilder(
        skip_first_stack_and_tierup_check_(
            flags & BytecodeGraphBuilderFlag::kSkipFirstStackAndTierupCheck),
        merge_environments_(local_zone),
@@ -576,7 +586,7 @@ index 2e589c6d..9767156b 100644
        generator_merge_environments_(local_zone),
        cached_parameters_(local_zone),
        exception_handlers_(local_zone),
-@@ -1482,17 +1637,42 @@ void BytecodeGraphBuilder::VisitSingleBytecode() {
+@@ -1482,17 +1647,42 @@ void BytecodeGraphBuilder::VisitSingleBytecode() {
              current_offset);
    SwitchToMergeEnvironment(current_offset);
  
@@ -622,7 +632,7 @@ index 2e589c6d..9767156b 100644
    }
  }
  
-@@ -1521,6 +1701,31 @@ void BytecodeGraphBuilder::VisitBytecodes() {
+@@ -1521,6 +1711,31 @@ void BytecodeGraphBuilder::VisitBytecodes() {
      AdvanceToOsrEntryAndPeelLoops();
    } else {
      BuildFunctionEntryStackCheck();
@@ -654,7 +664,7 @@ index 2e589c6d..9767156b 100644
    }
  
    for (; !bytecode_iterator().done(); bytecode_iterator().Advance()) {
-@@ -1629,6 +1834,17 @@ Node* BytecodeGraphBuilder::BuildLoadGlobal(NameRef name,
+@@ -1629,6 +1844,17 @@ Node* BytecodeGraphBuilder::BuildLoadGlobal(NameRef name,
  void BytecodeGraphBuilder::VisitLdaGlobal() {
    PrepareEagerCheckpoint();
    NameRef name = MakeRefForConstantPoolOperand<Name>(0);
@@ -672,7 +682,7 @@ index 2e589c6d..9767156b 100644
    uint32_t feedback_slot_index = bytecode_iterator().GetFeedbackSlotOperand(1);
    Node* node =
        BuildLoadGlobal(name, feedback_slot_index, TypeofMode::kNotInside);
-@@ -2105,11 +2321,70 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
+@@ -2105,11 +2331,75 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
    Node* object =
        environment()->LookupRegister(bytecode_iterator().GetRegisterOperand(0));
    NameRef name = MakeRefForConstantPoolOperand<Name>(1);
@@ -701,6 +711,7 @@ index 2e589c6d..9767156b 100644
 +        ZoneVector<MapRef> maps(graph_zone());
 +        Tagged<NativeContext> nc = *isolate()->native_context();
 +        std::string_view intrinsic_owner = ctor_name;
++        bool is_string = ctor_name == "String";
 +        if (ctor_name == "Map") {
 +          maps.push_back(MakeRef(broker(), nc->js_map_map()));
 +        } else if (ctor_name == "Set") {
@@ -715,16 +726,20 @@ index 2e589c6d..9767156b 100644
 +          maps.push_back(MakeRef(broker(), nc->js_array_packed_elements_map()));
 +          intrinsic_owner = "Array";
 +        }
-+        if (!maps.empty()) {
++        if (is_string || !maps.empty()) {
 +          for (const auto& intrinsic : sites->intrinsics) {
 +            if (intrinsic.parent < 0 || intrinsic.name != method_name) continue;
 +            const auto& proto = sites->intrinsics[intrinsic.parent];
 +            if (proto.parent < 0 || std::string_view(proto.name) != "prototype") continue;
 +            if (sites->intrinsics[proto.parent].name != intrinsic_owner) continue;
-+            NewNode(simplified()->CheckMaps(
-+                        CheckMapsFlag::kNone,
-+                        ZoneRefSet<Map>(maps.begin(), maps.end(), graph_zone())),
-+                    object);
++            if (is_string) {
++              NewNode(simplified()->CheckString(FeedbackSource()), object);
++            } else {
++              NewNode(simplified()->CheckMaps(
++                          CheckMapsFlag::kNone,
++                          ZoneRefSet<Map>(maps.begin(), maps.end(), graph_zone())),
++                      object);
++            }
 +            environment()->BindAccumulator(
 +                jsgraph()->HeapConstantNoHole(intrinsic.value));
 +            return;
@@ -744,7 +759,7 @@ index 2e589c6d..9767156b 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2157,7 +2432,9 @@ void BytecodeGraphBuilder::VisitGetKeyedProperty() {
+@@ -2157,7 +2447,9 @@ void BytecodeGraphBuilder::VisitGetKeyedProperty() {
    const Operator* op = javascript()->LoadProperty(feedback);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -755,7 +770,7 @@ index 2e589c6d..9767156b 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2199,6 +2476,36 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+@@ -2199,6 +2491,36 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
    NameRef name = MakeRefForConstantPoolOperand<Name>(1);
    FeedbackSource feedback = CreateFeedbackSourceForOperand(2);
  
@@ -792,7 +807,7 @@ index 2e589c6d..9767156b 100644
    const Operator* op;
    if (store_mode == NamedStoreMode::kDefineOwn) {
      DCHECK_EQ(FeedbackSlotKind::kDefineNamedOwn,
-@@ -2218,7 +2525,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+@@ -2218,7 +2540,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
    }
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -808,7 +823,7 @@ index 2e589c6d..9767156b 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2249,7 +2563,9 @@ void BytecodeGraphBuilder::VisitGetPrivateField() {
+@@ -2249,7 +2578,9 @@ void BytecodeGraphBuilder::VisitGetPrivateField() {
    const Operator* op = javascript()->LoadProperty(feedback);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -819,7 +834,7 @@ index 2e589c6d..9767156b 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2290,7 +2606,9 @@ void BytecodeGraphBuilder::VisitSetPrivateField() {
+@@ -2290,7 +2621,9 @@ void BytecodeGraphBuilder::VisitSetPrivateField() {
    const Operator* op = javascript()->SetKeyedProperty(language_mode, source);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -830,7 +845,7 @@ index 2e589c6d..9767156b 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2348,7 +2666,9 @@ void BytecodeGraphBuilder::VisitSetKeyedProperty() {
+@@ -2348,7 +2681,9 @@ void BytecodeGraphBuilder::VisitSetKeyedProperty() {
    const Operator* op = javascript()->SetKeyedProperty(language_mode, source);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -841,7 +856,7 @@ index 2e589c6d..9767156b 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2383,7 +2703,9 @@ void BytecodeGraphBuilder::VisitDefineKeyedOwnProperty() {
+@@ -2383,7 +2718,9 @@ void BytecodeGraphBuilder::VisitDefineKeyedOwnProperty() {
        javascript()->DefineKeyedOwnProperty(language_mode, source);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -852,7 +867,7 @@ index 2e589c6d..9767156b 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2571,11 +2893,58 @@ void BytecodeGraphBuilder::VisitCreateObjectLiteral() {
+@@ -2571,11 +2908,58 @@ void BytecodeGraphBuilder::VisitCreateObjectLiteral() {
    int literal_flags =
        interpreter::CreateObjectLiteralFlags::FlagsBits::decode(bytecode_flags);
    int number_of_properties = constant_properties.boilerplate_properties_count();
@@ -911,7 +926,7 @@ index 2e589c6d..9767156b 100644
    environment()->BindAccumulator(literal, Environment::kAttachFrameState);
  }
  
-@@ -2640,6 +3009,442 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
+@@ -2640,6 +3024,442 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
    return all;
  }
  
@@ -1354,7 +1369,7 @@ index 2e589c6d..9767156b 100644
  void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
                                       Node* const* args, size_t arg_count,
                                       FeedbackSource feedback) {
-@@ -2652,13 +3457,118 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+@@ -2652,13 +3472,118 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
    SpeculationMode speculation_mode = GetSpeculationMode(feedback);
    CallFeedbackRelation call_feedback_relation =
        ComputeCallFeedbackRelation(feedback);
@@ -1474,7 +1489,7 @@ index 2e589c6d..9767156b 100644
  }
  
  Node* const* BytecodeGraphBuilder::ProcessCallVarArgs(
-@@ -3232,37 +4142,42 @@ CallFeedbackRelation BytecodeGraphBuilder::ComputeCallFeedbackRelation(
+@@ -3232,37 +4157,42 @@ CallFeedbackRelation BytecodeGraphBuilder::ComputeCallFeedbackRelation(
  }
  
  void BytecodeGraphBuilder::VisitBitwiseNot() {
@@ -1527,7 +1542,7 @@ index 2e589c6d..9767156b 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Add(hint));
  }
  
-@@ -3289,79 +4204,90 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
+@@ -3289,79 +4219,90 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
  }
  
  void BytecodeGraphBuilder::VisitSub() {
@@ -1640,7 +1655,7 @@ index 2e589c6d..9767156b 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->ShiftRightLogical(hint));
  }
  
-@@ -3389,86 +4315,98 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
+@@ -3389,86 +4330,98 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitAddSmi() {
@@ -1763,7 +1778,7 @@ index 2e589c6d..9767156b 100644
    BuildBinarySmiOpWithEmbeddedFeedback(javascript()->ShiftRightLogical(hint));
  }
  
-@@ -3599,45 +4537,51 @@ void BytecodeGraphBuilder::BuildCompareOpWithEmbeddedFeedback(
+@@ -3599,45 +4552,51 @@ void BytecodeGraphBuilder::BuildCompareOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitTestEqual() {
@@ -1827,7 +1842,7 @@ index 2e589c6d..9767156b 100644
    BuildCompareOpWithEmbeddedFeedback(
        javascript()->GreaterThanOrEqual(type_hint));
  }
-@@ -4225,8 +5169,9 @@ void BytecodeGraphBuilder::VisitIllegal() {
+@@ -4225,8 +5184,9 @@ void BytecodeGraphBuilder::VisitIllegal() {
  }
  
  void BytecodeGraphBuilder::SwitchToMergeEnvironment(int current_offset) {
@@ -1839,7 +1854,7 @@ index 2e589c6d..9767156b 100644
      mark_as_needing_eager_checkpoint(true);
      if (environment() != nullptr) {
        it->second->Merge(environment(),
-@@ -4290,7 +5235,8 @@ void BytecodeGraphBuilder::MergeIntoSuccessorEnvironment(int target_offset) {
+@@ -4290,7 +5250,8 @@ void BytecodeGraphBuilder::MergeIntoSuccessorEnvironment(int target_offset) {
      PrepareEagerCheckpoint();
    }
    BuildLoopExitsForBranch(target_offset);
@@ -2243,7 +2258,7 @@ index 9c7d7c3a..1c851122 100644
    // without elements up to the number of properties that the stubs can handle.
    if ((p.flags() & AggregateLiteral::kIsShallow) != 0 &&
 diff --git a/src/compiler/js-native-context-specialization.cc b/src/compiler/js-native-context-specialization.cc
-index 8e22134c..30dcd327 100644
+index 8e22134c..3df7ca58 100644
 --- a/src/compiler/js-native-context-specialization.cc
 +++ b/src/compiler/js-native-context-specialization.cc
 @@ -4,7 +4,9 @@
@@ -2265,7 +2280,7 @@ index 8e22134c..30dcd327 100644
  #include "src/compiler/type-cache.h"
  #include "src/flags/flags.h"
  #include "src/handles/handles.h"
-@@ -2582,10 +2586,245 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
+@@ -2582,10 +2586,311 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
    }
  
    switch (feedback->kind()) {
@@ -2285,6 +2300,16 @@ index 8e22134c..30dcd327 100644
 +          if (op != nullptr && op->starts_with(prefix)) {
 +            std::string_view receiver_kind =
 +                std::string_view(*op).substr(prefix.size());
++            if (receiver_kind == "String" && access_mode == AccessMode::kLoad) {
++              ElementAccessFeedback static_feedback(
++                  zone(), KeyedAccessMode::FromTurbolight(access_mode),
++                  broker()->GetFeedbackSlotKind(source));
++              ElementAccessFeedback::TransitionGroup str(zone());
++              str.push_back(MakeRef(
++                  broker(), ReadOnlyRoots(isolate()).seq_one_byte_string_map()));
++              static_feedback.AddGroup(std::move(str));
++              return ReduceElementAccess(node, key, value, static_feedback);
++            }
 +            if (receiver_kind == "ArrayNumber" || receiver_kind == "ArrayAny") {
 +              Tagged<NativeContext> nc = *isolate()->native_context();
 +              ElementAccessFeedback static_feedback(
@@ -2425,6 +2450,62 @@ index 8e22134c..30dcd327 100644
 +                broker()->GetFeedbackSlotKind(source));
 +            return ReduceNamedAccess(node, value, static_feedback, access_mode,
 +                                     source, key);
++          }
++          if (!resolved_map.has_value() && receiver_shape == "String" &&
++              access_mode == AccessMode::kLoad && prop_name == "length") {
++            ZoneVector<MapRef> maps(zone());
++            maps.push_back(MakeRef(
++                broker(), ReadOnlyRoots(isolate()).seq_one_byte_string_map()));
++            ZoneVector<OptionalObjectRef> handlers(1, zone());
++            NamedAccessFeedback static_feedback(
++                broker(), *static_name, maps, handlers,
++                broker()->GetFeedbackSlotKind(source));
++            return ReduceNamedAccess(node, value, static_feedback, access_mode,
++                                     source, key);
++          }
++          if (!resolved_map.has_value() && !receiver_shape.empty() && current &&
++              receiver_shape.find(';') != std::string_view::npos) {
++            ZoneVector<MapRef> maps(zone());
++            bool all_ok = true;
++            size_t pos = 0;
++            while (pos <= receiver_shape.size() && maps.size() < 4) {
++              size_t sep = receiver_shape.find(';', pos);
++              std::string_view part = sep == std::string_view::npos
++                                          ? receiver_shape.substr(pos)
++                                          : receiver_shape.substr(pos, sep - pos);
++              Handle<Map> shape_map;
++              if (!TurbolightResolveShapeMap(isolate(), native_context().object(),
++                                             part, current->layout_cache)
++                       .ToHandle(&shape_map)) {
++                all_ok = false;
++                break;
++              }
++              MapRef mref = MakeRef(broker(), *shape_map);
++              if (mref.is_deprecated() || mref.is_dictionary_map()) {
++                all_ok = false;
++                break;
++              }
++              PropertyAccessInfo ai = broker()->GetPropertyAccessInfo(
++                  mref, *static_name, access_mode, {});
++              if ((!ai.IsDataField() && !ai.IsFastDataConstant()) ||
++                  ai.holder().has_value() ||
++                  (!ai.field_representation().IsDouble() &&
++                   !ai.field_representation().IsTagged())) {
++                all_ok = false;
++                break;
++              }
++              maps.push_back(mref);
++              if (sep == std::string_view::npos) break;
++              pos = sep + 1;
++            }
++            if (all_ok && !maps.empty()) {
++              ZoneVector<OptionalObjectRef> handlers(maps.size(), zone());
++              NamedAccessFeedback static_feedback(
++                  broker(), *static_name, maps, handlers,
++                  broker()->GetFeedbackSlotKind(source));
++              return ReduceNamedAccess(node, value, static_feedback, access_mode,
++                                       source, key);
++            }
 +          }
 +          if (!resolved_map.has_value() && !receiver_shape.empty() && current) {
 +            Handle<Map> shape_map;
@@ -2741,10 +2822,10 @@ index ce2d91e3..b7cfc53f 100644
        case IrOpcode::kArgumentsLengthState:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..5b850ff7
+index 00000000..a9cdc576
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,2746 @@
+@@ -0,0 +1,2748 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -3433,6 +3514,7 @@ index 00000000..5b850ff7
 +      op = Bytecodes::ToString(bc);
 +      if (op.starts_with("Test")) op.erase(0, 4);
 +      if (op.ends_with("Smi")) op.resize(op.size() - 3);
++      if (expected == op + ":String") op = expected;
 +    }
 +    if (op != expected) {
 +      update_prev();
@@ -3616,7 +3698,8 @@ index 00000000..5b850ff7
 +    {"has", 11}, {"delete", 11},
 +    {"Set", -1}, {"prototype", 16}, {"has", 17}, {"add", 17},
 +    {"delete", 17},
-+    {"push", 9}, {"pop", 9}};
++    {"push", 9}, {"pop", 9},
++    {"String", -1}, {"prototype", 23}, {"charCodeAt", 24}};
 +
 +Handle<JSReceiver> ResolveIntrinsic(Isolate* isolate, uint32_t index) {
 +  const auto& spec = kIntrinsics[index];

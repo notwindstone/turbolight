@@ -1544,3 +1544,37 @@ test("fast JS Array ops and array literals stay native and handle transitions an
   // n=4, delta=0.5: a=[0,0.5,1], popped=1.5, smi=16, dbl=4, tags.length=2, nested[1][0]=3 -> 1.5+16+4+1.5+2+3=28
   assert.equal(result.stdout, "35\n28\n");
 });
+
+test("polymorphic unions and string operations stay native and deopt cleanly on guard failure", t => {
+  const { run } = compileFixture(t, `
+    interface Circle { kind: string; radius: number; }
+    interface Rect { kind: string; width: number; height: number; }
+    type Shape = Circle | Rect;
+    export function makeCircle(r: number): Circle { return { kind: "c", radius: r }; }
+    export function makeRect(w: number, h: number): Rect { return { kind: "r", width: w, height: h }; }
+    export function describe(s: Shape, prefix: string): number {
+      const label = prefix + s.kind;
+      let score = label.length + label.charCodeAt(0);
+      if (label === "ac") score += 100;
+      if (label < "b") score += 10;
+      if (label[1] === "r") score += 5;
+      return score;
+    }
+    export function run(kind: string, prefix: string) {
+      if (kind === "other") {
+        const extra = { kind: "x", extra: 1 } as unknown as Shape;
+        return describe(extra, prefix);
+      }
+      const shape: Shape = kind === "c" ? makeCircle(3) : makeRect(4, 5);
+      return describe(shape, prefix);
+    }
+  `, "--module", "run", ["--no-inline"]);
+  const result = run('["c","a"]', '["r","a"]', '["other","a"]');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
+    .map(m => m[1]), ["1", "1", "0"], result.stderr);
+  // "ac": len=2, charCodeAt(0)=97, ==="ac" (+100), <"b" (+10) -> 209
+  // "ar": len=2, charCodeAt(0)=97, <"b" (+10), [1]==="r" (+5) -> 114
+  // "ax": len=2, charCodeAt(0)=97, <"b" (+10) -> 109
+  assert.equal(result.stdout, "209\n114\n109\n");
+});
