@@ -1802,7 +1802,7 @@ index 2e589c6d..7874c31c 100644
    if (merge_environment == nullptr) {
      // Append merge nodes to the environment. We may merge here with another
 diff --git a/src/compiler/compilation-dependencies.cc b/src/compiler/compilation-dependencies.cc
-index 514f6b79..586876ee 100644
+index 514f6b79..7bfb4c38 100644
 --- a/src/compiler/compilation-dependencies.cc
 +++ b/src/compiler/compilation-dependencies.cc
 @@ -3,6 +3,10 @@
@@ -1838,18 +1838,6 @@ index 514f6b79..586876ee 100644
        DependentCode::InstallDependency(isolate, code, entry->key, entry->value);
      }
      deps_.Invalidate();
-@@ -1313,6 +1325,11 @@ bool CompilationDependencies::DependOnEmptyContextExtension(
- }
- 
- bool CompilationDependencies::DependOnProtector(PropertyCellRef cell) {
-+#ifdef TURBOLIGHT_HOST
-+  // The destination isolate owns its own protectors. Keep builtin paths
-+  // until images can validate and register these dependencies at load.
-+  if (TurbolightAot::IsEmitting()) return false;
-+#endif
-   cell.CacheAsProtector(broker_);
-   if (cell.value(broker_).AsSmi() != Protectors::kProtectorValid) return false;
-   RecordDependency(zone_->New<ProtectorDependency>(cell));
 diff --git a/src/compiler/js-create-lowering.cc b/src/compiler/js-create-lowering.cc
 index f59eb176..b9c0512a 100644
 --- a/src/compiler/js-create-lowering.cc
@@ -2531,10 +2519,10 @@ index ce2d91e3..b7cfc53f 100644
        case IrOpcode::kArgumentsLengthState:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..d23a1947
+index 00000000..9b99afc6
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,2585 @@
+@@ -0,0 +1,2710 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2572,6 +2560,7 @@ index 00000000..d23a1947
 +#include "src/codegen/reloc-info-inl.h"
 +#include "src/common/globals.h"
 +#include "src/execution/isolate-inl.h"
++#include "src/execution/protectors.h"
 +#include "src/heap/factory-inl.h"
 +#include "src/heap/heap-inl.h"
 +#include "src/heap/heap-write-barrier-inl.h"
@@ -2580,6 +2569,7 @@ index 00000000..d23a1947
 +#include "src/objects/contexts-inl.h"
 +#include "src/objects/deoptimization-data-inl.h"
 +#include "src/objects/dependent-code-inl.h"
++#include "src/objects/property-cell-inl.h"
 +#include "src/objects/descriptor-array-inl.h"
 +#include "src/objects/field-index-inl.h"
 +#include "src/objects/instruction-stream-inl.h"
@@ -3289,8 +3279,92 @@ index 00000000..d23a1947
 +  kCatchContextMap,
 +  kCatchScope,
 +  kTypedArrayMap,
++  kProtectorCell,
 +
 +};
++
++enum class ProtectorKind : uint8_t {
++  kArrayBufferDetaching = 0,
++  kArrayBufferMutable,
++  kArrayIterator,
++  kArraySpecies,
++  kIsConcatSpreadable,
++  kNoDateTimeConfigurationChange,
++  kNoElements,
++  kNoProfiling,
++  kNoUndetectableObjects,
++  kMapIterator,
++  kRegExpSpecies,
++  kPromiseHook,
++  kPromiseThen,
++  kPromiseResolve,
++  kPromiseSpecies,
++  kSetIterator,
++  kStringIterator,
++  kStringLength,
++  kStringWrapperToPrimitive,
++  kTypedArraySpecies,
++};
++
++MaybeHandle<PropertyCell> ResolveProtectorCell(Isolate* isolate, uint8_t kind) {
++  Factory* f = isolate->factory();
++  switch (static_cast<ProtectorKind>(kind)) {
++    case ProtectorKind::kArrayBufferDetaching:
++      return f->array_buffer_detaching_protector();
++    case ProtectorKind::kArrayBufferMutable:
++      return f->array_buffer_mutable_protector();
++    case ProtectorKind::kArrayIterator:
++      return f->array_iterator_protector();
++    case ProtectorKind::kArraySpecies:
++      return f->array_species_protector();
++    case ProtectorKind::kIsConcatSpreadable:
++      return f->is_concat_spreadable_protector();
++    case ProtectorKind::kNoDateTimeConfigurationChange:
++      return f->no_date_time_configuration_change_protector();
++    case ProtectorKind::kNoElements:
++      return f->no_elements_protector();
++    case ProtectorKind::kNoProfiling:
++      return f->no_profiling_protector();
++    case ProtectorKind::kNoUndetectableObjects:
++      return f->no_undetectable_objects_protector();
++    case ProtectorKind::kMapIterator:
++      return f->map_iterator_protector();
++    case ProtectorKind::kRegExpSpecies:
++      return f->regexp_species_protector();
++    case ProtectorKind::kPromiseHook:
++      return f->promise_hook_protector();
++    case ProtectorKind::kPromiseThen:
++      return f->promise_then_protector();
++    case ProtectorKind::kPromiseResolve:
++      return f->promise_resolve_protector();
++    case ProtectorKind::kPromiseSpecies:
++      return f->promise_species_protector();
++    case ProtectorKind::kSetIterator:
++      return f->set_iterator_protector();
++    case ProtectorKind::kStringIterator:
++      return f->string_iterator_protector();
++    case ProtectorKind::kStringLength:
++      return f->string_length_protector();
++    case ProtectorKind::kStringWrapperToPrimitive:
++      return f->string_wrapper_to_primitive_protector();
++    case ProtectorKind::kTypedArraySpecies:
++      return f->typed_array_species_protector();
++  }
++  return {};
++}
++
++#ifndef TURBOLIGHT_RUNTIME
++std::optional<uint8_t> FindProtectorKind(Isolate* isolate, Tagged<Object> obj) {
++  if (!IsPropertyCell(obj)) return std::nullopt;
++  for (uint8_t i = 0; i <= static_cast<uint8_t>(ProtectorKind::kTypedArraySpecies); ++i) {
++    Handle<PropertyCell> cell;
++    if (ResolveProtectorCell(isolate, i).ToHandle(&cell) && *cell == obj) {
++      return i;
++    }
++  }
++  return std::nullopt;
++}
++#endif  // TURBOLIGHT_RUNTIME
 +
 +// Append only. Indices are symbolic references in frozen native images.
 +// Restrict constant folding to data properties of the locked global roots.
@@ -3746,6 +3820,11 @@ index 00000000..d23a1947
 +    WriteMapShape(w, shape);
 +    return true;
 +  }
++  if (auto protector = FindProtectorKind(isolate, obj)) {
++    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kProtectorCell));
++    w->WriteU8(*protector);
++    return true;
++  }
 +  if (IsHeapNumber(obj)) {
 +    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kHeapNumber));
 +    w->WriteU64(Cast<HeapNumber>(obj)->value_as_bits());
@@ -4078,6 +4157,19 @@ index 00000000..d23a1947
 +        return {};
 +      }
 +      return map;
++    }
++    case ObjectRefKind::kProtectorCell: {
++      uint8_t protector_kind = 0;
++      if (!r->ReadU8(&protector_kind)) {
++        *error_out = "Truncated kProtectorCell";
++        return {};
++      }
++      Handle<PropertyCell> cell;
++      if (!ResolveProtectorCell(isolate, protector_kind).ToHandle(&cell)) {
++        *error_out = "Invalid ProtectorKind in AOT artifact";
++        return {};
++      }
++      return cell;
 +    }
 +    case ObjectRefKind::kString: {
 +      std::string s;
@@ -4468,8 +4560,8 @@ index 00000000..d23a1947
 +  }
 +  w.WriteU32(static_cast<uint32_t>(code_deps.size()));
 +  for (const auto& d : code_deps) {
-+    if (!IsMap(*d.object)) {
-+      *error_out = "Unsupported non-Map dependency in AOT artifact";
++    if (!IsMap(*d.object) && !FindProtectorKind(isolate, *d.object).has_value()) {
++      *error_out = "Unsupported dependency object in AOT artifact";
 +      return false;
 +    }
 +    if (!SerializeObjectRef(isolate, function, sites, *d.object, &w, error_out)) {
@@ -4934,7 +5026,7 @@ index 00000000..d23a1947
 +
 +  // 7. Read & validate dependencies BEFORE allocating/installing Code
 +  struct ResolvedDep {
-+    Handle<Map> map;
++    Handle<HeapObject> object;
 +    DependentCode::DependencyGroups groups;
 +  };
 +  uint32_t dep_count = 0;
@@ -4944,12 +5036,13 @@ index 00000000..d23a1947
 +  }
 +  std::vector<ResolvedDep> deps;
 +  deps.reserve(dep_count);
++  bool protector_invalid = false;
 +  for (uint32_t i = 0; i < dep_count; ++i) {
-+    Handle<Object> map_obj;
++    Handle<Object> dep_obj;
 +    // Note: if kPrototypeCheckGroup is set, we validate is_stable below too.
 +    if (!DeserializeObjectRef(isolate, function, &r, false, error_out)
-+             .ToHandle(&map_obj) ||
-+        !IsMap(*map_obj)) {
++             .ToHandle(&dep_obj) ||
++        (!IsMap(*dep_obj) && !IsPropertyCell(*dep_obj))) {
 +      return false;
 +    }
 +    uint32_t groups_bits = 0;
@@ -4958,17 +5051,31 @@ index 00000000..d23a1947
 +      return false;
 +    }
 +    auto groups = static_cast<DependentCode::DependencyGroups>(groups_bits);
-+    Handle<Map> map = Cast<Map>(map_obj);
-+    if ((groups & DependentCode::kPrototypeCheckGroup) && !map->is_stable()) {
-+      *error_out = "Dependency map is no longer stable";
-+      return false;
++    if (IsMap(*dep_obj)) {
++      Handle<Map> map = Cast<Map>(dep_obj);
++      if ((groups & DependentCode::kPrototypeCheckGroup) && !map->is_stable()) {
++        *error_out = "Dependency map is no longer stable";
++        return false;
++      }
++      deps.push_back({map, groups});
++    } else {
++      Handle<PropertyCell> cell = Cast<PropertyCell>(dep_obj);
++      if (cell->value() != Smi::FromInt(Protectors::kProtectorValid)) {
++        protector_invalid = true;
++      }
++      deps.push_back({cell, groups});
 +    }
-+    deps.push_back({map, groups});
 +  }
 +
 +  if (!r.eof()) {
 +    *error_out = "Trailing unconsumed bytes in artifact";
 +    return false;
++  }
++
++  if (protector_invalid) {
++    // A required protector is already invalidated in the destination isolate.
++    // Keep the interpreter entry cleanly.
++    return true;
 +  }
 +
 +  // 8. Allocate TrustedByteArray for reloc_info, InstructionStream, and Code
@@ -5101,7 +5208,13 @@ index 00000000..d23a1947
 +
 +  // 9. Install DependentCode dependencies for runtime invalidation.
 +  for (const auto& d : deps) {
-+    DependentCode::InstallDependency(isolate, code, d.map, d.groups);
++    if (IsMap(*d.object)) {
++      DependentCode::InstallDependency(isolate, code, Cast<Map>(d.object),
++                                       d.groups);
++    } else {
++      DependentCode::InstallDependency(
++          isolate, code, Cast<PropertyCell>(d.object), d.groups);
++    }
 +  }
 +
 +  // 10. Install optimized Code onto target JSFunction!

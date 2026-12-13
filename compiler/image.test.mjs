@@ -1434,3 +1434,18 @@ test("typed-array guards deoptimize cleanly on OOB, detached buffers, wrong rece
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "2.5,9.5\nundefined,1.5\nundefined,undefined\n20,99\n3.5\n");
 });
+
+test("protector dependencies deoptimize typed-array code when ArrayBuffer is detached", t => {
+  const { run } = compileFixture(t, `
+    export function readAt(a: Float64Array, i: number) { return a[i]; }
+    export function run(detach: boolean) {
+      const a = new Float64Array(4);
+      a[0] = 1.5; a[1] = 2.5;
+      if (detach) (a.buffer as unknown as { transfer(): ArrayBuffer }).transfer();
+      return String(readAt(a, 1));
+    }
+  `, "--module", "run", ["--no-inline"]);
+  const result = run("[false]", "[true]", "[false]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "2.5\nundefined\n2.5\n");
+});
