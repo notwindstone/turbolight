@@ -1680,3 +1680,32 @@ test("expanded frozen Math, String, Array, Number, and TypedArray.length builtin
   // x=20: m=10+12+31=53, ... -> 175
   assert.equal(result.stdout, "170\n175\n");
 });
+
+test("for..of on fast arrays and for..in on objects stay native and handle deopt cleanly", t => {
+  const { run } = compileFixture(t, `
+    export function sumOf(a: number[]): number {
+      let total = 0;
+      for (const x of a) total += x;
+      return total;
+    }
+    export function countKeys(obj: { a: number; b: number }): number {
+      let n = 0;
+      for (const k in obj) n += k.length;
+      return n;
+    }
+    export function run(mode: number) {
+      const nums: number[] = [1.5, 2.5, 3.5];
+      const obj = { a: 1, b: 2 };
+      if (mode < 0) {
+        const s = new Set<number>([10, 20]) as unknown as number[];
+        return sumOf(s);
+      }
+      return sumOf(nums) + countKeys(obj);
+    }
+  `, "--module", "run", ["--no-inline"]);
+  const result = run("[1]", "[2]", "[-1]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
+    .map(m => m[1]), ["1", "1", "0"], result.stderr);
+  assert.equal(result.stdout, "9.5\n9.5\n30\n");
+});

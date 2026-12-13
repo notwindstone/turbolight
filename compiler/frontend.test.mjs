@@ -468,3 +468,17 @@ test("expanded Math, String, Array, Number, and TypedArray.length hints emit cle
     assert.ok(ops.includes(expected), ops.join(","));
   }
 });
+
+test("for..of on default-lib arrays emits for-of hints", t => {
+  const unit = compileUnit(source(t, `
+    export function sum(a: number[], b: string[]) {
+      let total = 0;
+      for (const x of a) total += x;
+      for (const s of b) total += s.length;
+      return total;
+    }
+  `));
+  const ops = generatedSites(unit).map(s => s.operation);
+  assert.ok(ops.includes("for-of:ArrayNumber"), ops.join(","));
+  assert.ok(ops.includes("for-of:ArrayAny"), ops.join(","));
+});

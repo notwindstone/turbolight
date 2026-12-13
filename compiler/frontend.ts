@@ -311,6 +311,14 @@ export function compileUnit(input: string): Unit {
         if (decl && ts.isFunctionDeclaration(decl) && decl.body && decl.getSourceFile() === source)
           calls.push({ target: id(decl), span: span(node) });
       }
+      if (ts.isForOfStatement(node)) {
+        const arr = arrayKind(node.expression);
+        if (arr) {
+          sites.push({ kind: "for-of", anchor: node.expression.getStart(source), span: span(node), arrayKind: arr });
+        }
+        ts.forEachChild(node, walk);
+        return;
+      }
       if (ts.isForStatement(node)) {
         walk(node.initializer);
         walk(node.condition);

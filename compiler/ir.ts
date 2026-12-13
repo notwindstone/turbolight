@@ -21,6 +21,7 @@ export type Site = Located & { anchor: number } & (
   | { kind: "element-load" | "element-store"; typedArray: ElementReceiverKind; op?: string;
       prediction: "Number" | null }
   | { kind: "empty-array"; elementsKind: "Double" }
+  | { kind: "for-of"; arrayKind: "ArrayNumber" | "ArrayAny" }
   | { kind: "allocation"; object: number;
       fields: (Located & { name: string; prediction: FieldRepresentation })[] }
 );

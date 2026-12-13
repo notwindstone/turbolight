@@ -113,6 +113,8 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
         if (layout.includes("T")) operation += "|" + layout;
       } else if (site.kind === "empty-array") {
         operation = "empty-array:" + site.elementsKind;
+      } else if (site.kind === "for-of") {
+        operation = "for-of:" + site.arrayKind;
       } else if (site.kind === "element-load" || site.kind === "element-store") {
         if (!site.prediction) return;
         operation = site.kind === "element-load"
@@ -135,6 +137,9 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
       if (deferResults && ts.isCallExpression(node) && ts.isIdentifier(node.expression) &&
           deferred.has(original(node.getStart(js)) ?? -1)) {
         result.push({ end: scope.end, pos: node.getStart(js), operation: "defer-result" });
+      }
+      if (ts.isForOfStatement(node)) {
+        bind("for-of", node.expression.getStart(js), node.expression.getStart(js));
       }
       if (ts.isBinaryExpression(node)) {
         const op = node.operatorToken.getStart(js);
