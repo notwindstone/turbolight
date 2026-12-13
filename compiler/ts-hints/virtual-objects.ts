@@ -3,11 +3,9 @@ import { unwrap, type FunctionId, type Numeric } from "./ast.ts";
 import type { UseInfo } from "./escape.ts";
 import { at, type AggregateLeaf, type ModuleIR, type NumericLeaf, type ObjectUse, type ObjectRecipe,
   type Program, type Recipe, type Span, type ValueType, type VirtualObject } from "./ir.ts";
+import { binaryOpFor, encodeConstant, inputOp, isBinaryOperator, LeafLimit, LeafOp, RecipeRef } from "./leaf-isa.ts";
 
 type Owner = ts.FunctionDeclaration | undefined;
-function arithmetic(op: string): op is "+" | "-" | "*" | "/" {
-  return ["+", "-", "*", "/"].includes(op);
-}
 
 // The frontend describes an allocation site. Every dynamic evaluation gets
 // a fresh identity. Bytecode owns sequencing, control flow and frame states.
@@ -51,7 +49,7 @@ export function createVirtualObjects(source: ts.SourceFile, checker: ts.TypeChec
     else if (n.kind === ts.SyntaxKind.TrueKeyword || n.kind === ts.SyntaxKind.FalseKeyword)
       operation = { op: "boolean", value: n.kind === ts.SyntaxKind.TrueKeyword };
     else if (ts.isBinaryExpression(n) && type === "number" &&
-        numeric(n.left) && numeric(n.right) && arithmetic(operator)) {
+        numeric(n.left) && numeric(n.right) && isBinaryOperator(operator)) {
       operation = { op: "binary", operator,
         left: value(n.left, owner), right: value(n.right, owner) };
     } else {
@@ -134,10 +132,11 @@ export function flatten(ir: ModuleIR, root: VirtualObject) {
   const tree: ObjectRecipe[] = [];
   const scalars: number[] = [];
   const paths: string[] = [];
-  let budget = 1024;
+  let budget: number = LeafLimit.MaxTreeFields;
   function collect(object: VirtualObject, prefix: string, depth: number): number | undefined {
     const keys = at(shapes, object.shape).keys;
-    if (!keys.length || keys.length > 252 || depth > 64 || (budget -= keys.length) < 0) return;
+    if (!keys.length || keys.length > LeafLimit.MaxAggregateFields ||
+        depth > LeafLimit.MaxPathDepth || (budget -= keys.length) < 0) return;
     const refs: number[] = [];
     for (const [i, index] of object.fields.entries()) {
       const field = at(values, index);
@@ -147,17 +146,17 @@ export function flatten(ir: ModuleIR, root: VirtualObject) {
         if (child === undefined) return;
         refs.push(child);
       } else if (field.op === "boolean") {
-        refs.push(field.value ? -253 : -254);
+        refs.push(field.value ? RecipeRef.True : RecipeRef.False);
       } else {
         refs.push(scalars.length);
         paths.push(path);
         scalars.push(index);
       }
     }
-    if (tree.length >= 252) return;
+    if (tree.length >= LeafLimit.MaxAggregateFields) return;
     return -tree.push({ keys, refs });
   }
-  if (collect(root, "", 0) === undefined || !scalars.length || scalars.length > 252) return;
+  if (collect(root, "", 0) === undefined || !scalars.length || scalars.length > LeafLimit.MaxAggregateFields) return;
   const structured = tree.length > 1 || scalars.length !== root.fields.length;
   return { tree: structured ? tree : undefined, scalars, paths };
 }
@@ -171,7 +170,7 @@ export function returnLeaf(ir: ModuleIR, object: VirtualObject, inputs: string,
   const { scalars, tree } = layout;
   const { values, shapes } = ir.virtualObjects;
   const outputs = scalars.map(i => at(values, i).type === "number" ? "D" : "T").join("");
-  const compact = !tree && !specialize && inputs.length <= 8 && !inputs.includes("T") && outputs === "DD";
+  const compact = !tree && !specialize && inputs.length <= LeafLimit.MaxCompactInputs && !inputs.includes("T") && outputs === "DD";
   const program: Program = [];
   let depth = 0;
   function emit(index: number): boolean {
@@ -179,23 +178,23 @@ export function returnLeaf(ir: ModuleIR, object: VirtualObject, inputs: string,
     if (value.type !== "number" && value.op !== "parameter") return false;
     if (value.op === "binary") {
       if (!emit(value.left) || !emit(value.right)) return false;
-      program.push(9 + "+-*/".indexOf(value.operator));
+      program.push(binaryOpFor(value.operator));
       --depth;
     } else if (value.op === "parameter") {
       if (inputs[value.index] !== (value.type === "number" ? "D" : "T")) return false;
-      program.push(value.index + (compact ? 0 : 16));
+      program.push(inputOp(value.index, compact));
       ++depth;
     } else if (value.op === "number") {
-      const bits = Buffer.alloc(8);
-      bits.writeDoubleLE(Number(value.text));
-      program.push(bits.toString("hex"));
+      program.push(encodeConstant(Number(value.text)));
       ++depth;
     } else return false;
-    return compact ? depth <= 6 && program.length <= 128 : program.length < 32768;
+    return compact
+      ? depth <= LeafLimit.MaxCompactStackDepth && program.length <= LeafLimit.MaxCompactProgram
+      : program.length < LeafLimit.MaxAggregateProgram;
   }
   for (const index of scalars) {
     if (!emit(index)) return;
-    if (!compact) program.push(13);
+    if (!compact) program.push(LeafOp.Result);
   }
   const result = { object: object.id, fields: at(shapes, object.shape).keys, span: object.span };
   return compact ? { program, result } : { program, inputs, outputs, result, ...(tree && { tree }) };

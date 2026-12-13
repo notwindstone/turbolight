@@ -5,6 +5,7 @@ import { merge, SummaryGraph } from "./summaries.ts";
 
 import { hasBody, unwrap, type FunctionBody, type FunctionId, type Numeric } from "./ast.ts";
 import { at, type Allocation, type FunctionIR, type ModuleIR, type Program, type Span, type Summary } from "./ir.ts";
+import { aggregateInputOp, binaryOp, encodeConstant, inputOp, LeafLimit, LeafOp } from "./leaf-isa.ts";
 import { flatten, returnLeaf, type createVirtualObjects } from "./virtual-objects.ts";
 
 interface Edge {
@@ -194,7 +195,7 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
       for (const suffix of source) {
         const path = prefix + suffix;
         // Recursive calls on children can otherwise grow paths indefinitely.
-        if (paths.size >= 1024 || path.split(".").length > 64) {
+        if (paths.size >= 1024 || path.split(".").length > LeafLimit.MaxPathDepth) {
           info.effects.add("unknown-path");
           break;
         }
@@ -251,7 +252,6 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
                       mode: "registers" | "aggregate" = "registers") {
     const wide = mode !== "registers";
     // Emit a postfix sequence alongside the tagged sibling expression.
-    // 0..7 select fields, 8 carries a binary64 constant, 9..12 combine two values.
     const program: Program = [];
     let depth = 0, peak = 0;
     function operand(op: number | string, text: string) {
@@ -262,25 +262,28 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
     function expression(n: ts.Expression): string | undefined {
       if (ts.isParenthesizedExpression(n)) return expression(n.expression);
       if (ts.isNumericLiteral(n)) {
-        const bits = Buffer.alloc(8);
-        bits.writeDoubleLE(Number(n.text));
-        return operand(bits.toString("hex"), n.getText(source));
+        return operand(encodeConstant(Number(n.text)), n.getText(source));
       }
       const index = indexOf(n);
-      if (index >= 0) return operand(index + (wide ? 16 : 0), "$" + index);
-      if (ts.isBinaryExpression(n) && ["+", "-", "*", "/"].includes(n.operatorToken.getText(source))) {
-        const left = expression(n.left), right = expression(n.right);
-        if (left && right) {
-          const op = n.operatorToken.getText(source);
-          program.push(9 + "+-*/".indexOf(op));
-          --depth;
-          return "(" + left + " " + op + " " + right + ")";
+      if (index >= 0) return operand(inputOp(index, !wide), "$" + index);
+      if (ts.isBinaryExpression(n)) {
+        const token = n.operatorToken.getText(source);
+        const op = binaryOp(token);
+        if (op !== undefined) {
+          const left = expression(n.left), right = expression(n.right);
+          if (left && right) {
+            program.push(op);
+            --depth;
+            return "(" + left + " " + token + " " + right + ")";
+          }
         }
       }
       return undefined;
     }
     const body = expression(root);
-    const fits = wide ? program.length < 32768 : peak <= 6 && program.length <= 128;
+    const fits = wide
+      ? program.length < LeafLimit.MaxAggregateProgram
+      : peak <= LeafLimit.MaxCompactStackDepth && program.length <= LeafLimit.MaxCompactProgram;
     return { body, program: body && fits ? program : undefined };
   }
 
@@ -289,7 +292,7 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
     const expression = singleReturn(decl);
     if (dynamicScope || !exported.has(fn.id) || decl.asteriskToken ||
         decl.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) ||
-        !params.length || params.length > 252 || !params.every(p =>
+        !params.length || params.length > LeafLimit.MaxAggregateFields || !params.every(p =>
           ts.isIdentifier(p.name) && p.name.text !== "this" && !p.initializer &&
           !p.dotDotDotToken && !p.questionToken)) continue;
     const inputs = params.map(p => numeric(p.name) ? "D" : "T").join("");
@@ -337,7 +340,7 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
       const leaf = pathProgram(bindings[0], checker, numeric, ir).compile([value]);
       if (leaf && (consumers.has(fn) || leaf.paths.some(path => path.length > 1)))
         fn.pathLeaf = { ...leaf, outputs: "D" };
-    } else if (inputs.length <= 8 && !inputs.includes("T")) {
+    } else if (inputs.length <= LeafLimit.MaxCompactInputs && !inputs.includes("T")) {
       const { program } = arithmetic(value, indexOf);
       if (program) fn.numericLeaf = { arity: params.length, program };
     }
@@ -405,9 +408,9 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
     }
     const layout = objects.fields(object);
     const inputs = layout.map(f => f.value.type === "number" ? "D" : "T").join("");
-    const wide = inputs.length > 8 || inputs.includes("T");
+    const wide = inputs.length > LeafLimit.MaxCompactInputs || inputs.includes("T");
     const fields = layout.map(f => f.name);
-    if (!fields.length || fields.length > 252 || [...info.reads].some(k => !fields.includes(k)))
+    if (!fields.length || fields.length > LeafLimit.MaxAggregateFields || [...info.reads].some(k => !fields.includes(k)))
       return skip("unsupported-fields");
 
     const parameter = symbol(arg.name);
@@ -416,7 +419,7 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
     const direct = field(unwrap(expression));
     if (inputs[direct] === "T") {
       return { ...result, caller: caller.id, target: target.id, fields, call: span(call),
-        inputs, outputs: "T", program: [16 + direct, 13] };
+        inputs, outputs: "T", program: [aggregateInputOp(direct), LeafOp.Result] };
     }
     const { body, program } = arithmetic(expression, n => {
       const index = field(n);
@@ -426,7 +429,7 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
     const boundary = { caller: caller.id, target: target.id, fields, body, call: span(call) };
     if (wide) {
       if (!program) return skip("unsupported-expression");
-      program.push(13);
+      program.push(LeafOp.Result);
       return { ...result, inputs, outputs: "D", program, ...boundary };
     }
     return { ...result, ...(program && { program }), ...boundary };

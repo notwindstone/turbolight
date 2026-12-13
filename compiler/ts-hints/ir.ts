@@ -1,5 +1,6 @@
 // The persisted frontend IR contains source coordinates and IDs, never AST nodes.
 import type { SourceMapPayload } from "node:module";
+import type { BinaryOperator } from "./leaf-isa.ts";
 
 export type Span = [start: number, end: number];
 type Located = { span: Span };
@@ -18,7 +19,7 @@ export type Recipe =
   | { op: "parameter"; index: number }
   | { op: "number" | "string"; text: string }
   | { op: "boolean"; value: boolean }
-  | { op: "binary"; operator: "+" | "-" | "*" | "/"; left: number; right: number }
+  | { op: "binary"; operator: BinaryOperator; left: number; right: number }
   | { op: "evaluate" };
 
 export type ObjectUse = Located & (

@@ -2,6 +2,7 @@ import { SourceMap } from "node:module";
 import ts from "typescript";
 import { at } from "./ir.ts";
 import type { AggregateLeaf, NumericLeaf, Site, Span, Unit, Writeback } from "./ir.ts";
+import { decodeConstant, LeafOp, WritebackReturnKind } from "./leaf-isa.ts";
 
 type Scope = { end: number; sites: Map<string, Site | null> } | { end: number; scalar: true };
 type GeneratedSite = { end: number; pos: number; operation: string; span?: Span };
@@ -109,7 +110,7 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
 // accidentally applying positions to a different script in the same isolate.
 export function encodeSites(javascript: string, sites: GeneratedSite[], calls: CallPlan[] = []) {
   const version = calls.some(c => c.writebacks) ? "TLSA" :
-    calls.some(c => c.paths && (c.result || c.program?.includes(15))) ? "TLS9" :
+    calls.some(c => c.paths && (c.result || c.program?.includes(LeafOp.SelectLessThan))) ? "TLS9" :
     calls.some(c => c.paths) ? "TLS8" : calls.some(c => "tree" in c && c.tree) ? "TLS7" :
     calls.some(c => c.demands?.length) ? "TLS6" : calls.some(c => c.inputs) ? "TLS5" : calls.some(c => c.result) ? "TLS4" :
     calls.some(c => c.program) ? "TLS3" : calls.length ? "TLS2" : "TLS1";
@@ -150,8 +151,8 @@ export function encodeSites(javascript: string, sites: GeneratedSite[], calls: C
         u32(program.length);
         for (const op of program) {
           if (typeof op === "string") {
-            u32(8);
-            chunks.push(Buffer.from(op, "hex"));
+            u32(LeafOp.Constant);
+            chunks.push(decodeConstant(op));
           } else u32(op);
         }
         if (version >= "TLS6" && call.inputs !== undefined) {
@@ -181,7 +182,7 @@ export function encodeSites(javascript: string, sites: GeneratedSite[], calls: C
           if (version === "TLSA") {
             u32(call.writebacks?.length ?? 0);
             if (call.writebacks?.length && call.returns) {
-              u32({ number: 0, argument: 1, undefined: 2 }[call.returns]);
+              u32(WritebackReturnKind[call.returns]);
               for (const index of call.writebacks) u32(index);
             }
           }
