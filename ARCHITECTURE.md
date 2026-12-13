@@ -98,7 +98,7 @@ compiled native frames requires the additional machinery below.
 | 1 | Logical virtual object IR with stable allocation identities, ordered shapes, typed initial values, uses and effects | Implemented |
 | 2 | Fixed layouts of arbitrary field count and mixed representations | Implemented |
 | 3 | Calling convention for aggregate arguments and results in registers and stack slots | Implemented on x64 for closed leaves |
-| 4 | Nested virtual objects and dead-field elimination | Flat result pruning implemented |
+| 4 | Nested virtual objects and dead-field elimination | Nested results and top-level field pruning implemented |
 | 5 | Composition through several independently compiled functions | Deferred |
 | 6 | Interprocedural mutation and alias analysis | Deferred |
 | 7 | Deferred materialization and coordinated deoptimization of affected frames | Deferred |
@@ -130,6 +130,26 @@ unknown use cannot be optimized on the strength of the annotations alone.
 Getters, spreads, computed keys, duplicate names and prototype overrides
 have no fixed-layout recipe. The site binder consumes the same field order
 as the escape analysis and private call lowering.
+
+### Nested results
+
+For a closed return expression, a field can reference a child allocation.
+TLS7 adds an inline-only flag and a postorder tree to each typed program.
+Each scalar and child occurs once. The reader rejects forward references,
+duplicate children and missing fields. A layout can repeat without sharing
+an identity. Boolean constants use the corresponding V8 roots.
+
+For a separate call, the private helper returns the selected scalar leaves.
+For an inline call, TurboFan decides whether to inline. When it does, the
+builder guards the parameters at the original function entry and lowers
+the same pure recipes. Both paths construct the object graph from the
+leaves up. A load of a child supplies a map prediction for the next guarded
+access. Escape analysis can remove the entire tree or preserve a child
+for an observable use. Opaque initializers keep the ordinary JS path.
+
+The generic path can reference an inlined helper's literal boilerplate.
+The image records its linked export, source extent and constant pool index.
+The loader checks the declaration and literal kind before installation.
 
 ### Fixed layouts with mixed fields
 

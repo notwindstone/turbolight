@@ -3,7 +3,7 @@ import { merge, SummaryGraph } from "./summaries.ts";
 
 import { hasBody, unwrap, type FunctionBody, type FunctionId, type Numeric } from "./ast.ts";
 import { at, type Allocation, type FunctionIR, type ModuleIR, type Program, type Span, type Summary } from "./ir.ts";
-import { returnLeaf, type createVirtualObjects } from "./virtual-objects.ts";
+import { flatten, returnLeaf, type createVirtualObjects } from "./virtual-objects.ts";
 
 interface Edge {
   target: FunctionIR;
@@ -251,14 +251,16 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
     if (ts.isObjectLiteralExpression(value)) {
       const object = objects.lookup(value);
       if (!object) continue;
-      const keys = at(ir.virtualObjects.shapes, object.shape).keys;
+      const layout = flatten(ir, object);
+      if (!layout) continue;
       for (const [caller, fields] of demands.get(fn) ?? []) {
         if (!fields) continue;
-        const mask = keys.map(k => fields.has(k) ? "1" : "0").join("");
+        const mask = layout.paths.map(path =>
+          fields.has(at(path.split("."), 0)) ? "1" : "0").join("");
         if (mask.includes("0") && mask.includes("1"))
           (fn.resultDemand ??= []).push({ caller, mask });
       }
-      const leaf = returnLeaf(ir, object, inputs, !!fn.resultDemand);
+      const leaf = returnLeaf(ir, object, inputs, layout, !!fn.resultDemand);
       if (leaf?.inputs !== undefined) fn.aggregateLeaf = leaf;
       else if (leaf) fn.numericLeaf = { arity: params.length, ...leaf };
     } else if (inputs.length <= 8 && !inputs.includes("T")) {

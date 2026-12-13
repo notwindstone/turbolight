@@ -15,6 +15,7 @@ BUN = ROOT / "tools/bun-linux-x64/bun"
 RUNNER = ROOT / "v8/out/x64.release/runtime/dist/tlrun"
 DRIVER = ROOT / "compiler/ts-hints/compile.mjs"
 FIXTURES = {
+    "nested": "field-demand=1100 parameters=2 results=2",
     "wide": "field-demand=100000001 parameters=2 results=2",
     "escape": "unboxed-call=score",
     "returns": "unboxed-call=step",
@@ -66,6 +67,8 @@ def benchmark(name, directory, rounds):
     print(f"\n{name}: build_ms  image_bytes")
     source = ROOT / "benchmarks" / name / "fixture.ts"
     for label, flags in CONFIGS.items():
+        if label == "inline" and name == "nested":
+            flags = []
         dest = directory / label
         start = perf_counter()
         build = execute(NODE, DRIVER, "--explain", *flags, source, "--module", "run", "[]", dest)

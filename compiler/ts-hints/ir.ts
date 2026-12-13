@@ -14,6 +14,7 @@ export type Site = Located & { anchor: number } & (
 
 export type ValueType = "number" | "string" | "boolean" | "reference" | "unknown";
 export type Recipe =
+  | { op: "object"; object: number }
   | { op: "parameter"; index: number }
   | { op: "number" | "string"; text: string }
   | { op: "boolean"; value: boolean }
@@ -55,7 +56,8 @@ export interface Summary {
 export type Program = (number | string)[];
 type Result = Located & { object: number; fields: string[] };
 export type NumericLeaf = { arity: number; program: Program; result?: Result; inputs?: never };
-export type AggregateLeaf = { inputs: string; outputs: string; program: Program; result: Result };
+export type ObjectRecipe = { keys: string[]; refs: number[] };
+export type AggregateLeaf = { tree?: ObjectRecipe[]; inputs: string; outputs: string; program: Program; result: Result };
 
 type Call = Located & { target: string };
 export interface FunctionIR extends Located {

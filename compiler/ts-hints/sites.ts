@@ -1,10 +1,11 @@
 import { SourceMap } from "node:module";
 import ts from "typescript";
+import { at } from "./ir.ts";
 import type { AggregateLeaf, NumericLeaf, Site, Span, Unit } from "./ir.ts";
 
 type Scope = { end: number; sites: Map<string, Site | null> } | { end: number; scalar: true };
 type GeneratedSite = { end: number; pos: number; operation: string; span?: Span };
-type CallPlan = { demands?: { caller: number; mask: string }[]; end: number; pos: number; target: number; entry: number } & (
+type CallPlan = { inlineOnly?: boolean; demands?: { caller: number; mask: string }[]; end: number; pos: number; target: number; entry: number } & (
   | { program?: never; result?: never; inputs?: never }
   | NumericLeaf
   | (Omit<AggregateLeaf, "result"> & { result?: AggregateLeaf["result"]; arity?: number })
@@ -102,7 +103,8 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
 // Little-endian, length-prefixed build input. The exact module text prevents
 // accidentally applying positions to a different script in the same isolate.
 export function encodeSites(javascript: string, sites: GeneratedSite[], calls: CallPlan[] = []) {
-  const version = calls.some(c => c.demands?.length) ? "TLS6" : calls.some(c => c.inputs) ? "TLS5" : calls.some(c => c.result) ? "TLS4" :
+  const version = calls.some(c => "tree" in c && c.tree) ? "TLS7" :
+    calls.some(c => c.demands?.length) ? "TLS6" : calls.some(c => c.inputs) ? "TLS5" : calls.some(c => c.result) ? "TLS4" :
     calls.some(c => c.program) ? "TLS3" : calls.length ? "TLS2" : "TLS1";
   const chunks = [Buffer.from(version)];
   function u32(n: number) {
@@ -145,11 +147,22 @@ export function encodeSites(javascript: string, sites: GeneratedSite[], calls: C
             chunks.push(Buffer.from(op, "hex"));
           } else u32(op);
         }
-        if (version === "TLS6" && call.inputs !== undefined) {
+        if (version >= "TLS6" && call.inputs !== undefined) {
           u32(call.demands?.length ?? 0);
           for (const { caller, mask } of call.demands ?? []) {
             u32(caller);
             string(mask);
+          }
+          if (version >= "TLS7") {
+            u32(Number(!!call.inlineOnly));
+            u32(call.tree?.length ?? 0);
+            for (const { keys, refs } of call.tree ?? []) {
+              u32(keys.length);
+              for (const [i, key] of keys.entries()) {
+                string(key);
+                u32(at(refs, i) >>> 0);
+              }
+            }
           }
         }
       }
@@ -199,8 +212,9 @@ export function prepareSites(unit: Unit, names: string[], enabled: boolean, unbo
   const ends = new Map<string, number>();
   const sites = generatedSites(unit, ends, new Set(entries.values()));
   const calls: CallPlan[] = [];
-  if (enabled && unboxed) {
+  if (enabled) {
     for (const fn of ir.functions) {
+      if (!unboxed && !fn.aggregateLeaf?.tree) continue;
       const leaf = fn.aggregateLeaf ?? fn.numericLeaf;
       const target = ends.get(fn.id);
       if (leaf && selected.has(fn.id) && target !== undefined) {
@@ -216,7 +230,7 @@ export function prepareSites(unit: Unit, names: string[], enabled: boolean, unbo
           const end = ends.get(caller);
           return end && selected.has(caller) ? [{ caller: end, mask }] : [];
         });
-        calls.push({ end: 0, pos, target, entry: 0, ...leaf, ...(demands && { demands }) });
+        calls.push({ end: 0, pos, target, entry: 0, ...leaf, ...(!unboxed && { inlineOnly: true }), ...(demands && { demands }) });
       }
     }
   }

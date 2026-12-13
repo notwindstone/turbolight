@@ -1,7 +1,7 @@
 import ts from "typescript";
 import { unwrap, type FunctionId, type Numeric } from "./ast.ts";
 import type { UseInfo } from "./escape.ts";
-import { at, type AggregateLeaf, type ModuleIR, type NumericLeaf, type ObjectUse,
+import { at, type AggregateLeaf, type ModuleIR, type NumericLeaf, type ObjectUse, type ObjectRecipe,
   type Program, type Recipe, type Span, type ValueType, type VirtualObject } from "./ir.ts";
 
 type Owner = ts.FunctionDeclaration | undefined;
@@ -42,7 +42,9 @@ export function createVirtualObjects(source: ts.SourceFile, checker: ts.TypeChec
     const index = parameterIndex(n, owner);
     let operation: Recipe;
     const operator = ts.isBinaryExpression(n) ? n.operatorToken.getText(source) : "";
-    if (index >= 0) operation = { op: "parameter", index };
+    const child = ts.isObjectLiteralExpression(n) && byNode.get(n);
+    if (child) operation = { op: "object", object: child.id };
+    else if (index >= 0) operation = { op: "parameter", index };
     else if (ts.isNumericLiteral(n)) operation = { op: "number", text: n.text };
     else if (ts.isStringLiteral(n)) operation = { op: "string", text: n.text };
     else if (n.kind === ts.SyntaxKind.TrueKeyword || n.kind === ts.SyntaxKind.FalseKeyword)
@@ -123,15 +125,51 @@ export function createVirtualObjects(source: ts.SourceFile, checker: ts.TypeChec
   return { declare, lookup: (node: ts.ObjectLiteralExpression) => byNode.get(node), fields, recordUses };
 }
 
+// Postorder preserves separate identities for siblings with the same shape.
+// Negative references name earlier objects, nonnegative ones name scalars.
+export function flatten(ir: ModuleIR, root: VirtualObject) {
+  const { values, shapes, objects } = ir.virtualObjects;
+  const tree: ObjectRecipe[] = [];
+  const scalars: number[] = [];
+  const paths: string[] = [];
+  let budget = 1024;
+  function collect(object: VirtualObject, prefix: string, depth: number): number | undefined {
+    const keys = at(shapes, object.shape).keys;
+    if (!keys.length || keys.length > 252 || depth > 64 || (budget -= keys.length) < 0) return;
+    const refs: number[] = [];
+    for (const [i, index] of object.fields.entries()) {
+      const field = at(values, index);
+      const path = prefix + at(keys, i);
+      if (field.op === "object") {
+        const child = collect(at(objects, field.object), path + ".", depth + 1);
+        if (child === undefined) return;
+        refs.push(child);
+      } else if (field.op === "boolean") {
+        refs.push(field.value ? -253 : -254);
+      } else {
+        refs.push(scalars.length);
+        paths.push(path);
+        scalars.push(index);
+      }
+    }
+    if (tree.length >= 252) return;
+    return -tree.push({ keys, refs });
+  }
+  if (collect(root, "", 0) === undefined || !scalars.length || scalars.length > 252) return;
+  const structured = tree.length > 1 || scalars.length !== root.fields.length;
+  return { tree: structured ? tree : undefined, scalars, paths };
+}
+
 // Lower closed return recipes to the compact numeric ABI or typed TLS5.
 // Tagged fields may only forward existing inputs. Computations that could
 // need a JS conversion or a heap reference keep their original JS call.
-export function returnLeaf(ir: ModuleIR, object: VirtualObject | undefined, inputs: string, specialize = false):
+export function returnLeaf(ir: ModuleIR, object: VirtualObject, inputs: string,
+                           layout: NonNullable<ReturnType<typeof flatten>>, specialize: boolean):
     AggregateLeaf | Omit<NumericLeaf, "arity"> | undefined {
-  if (!object || !object.fields.length || object.fields.length > 252) return;
+  const { scalars, tree } = layout;
   const { values, shapes } = ir.virtualObjects;
-  const outputs = object.fields.map(i => at(values, i).type === "number" ? "D" : "T").join("");
-  const compact = !specialize && inputs.length <= 8 && !inputs.includes("T") && outputs === "DD";
+  const outputs = scalars.map(i => at(values, i).type === "number" ? "D" : "T").join("");
+  const compact = !tree && !specialize && inputs.length <= 8 && !inputs.includes("T") && outputs === "DD";
   const program: Program = [];
   let depth = 0;
   function emit(index: number): boolean {
@@ -153,10 +191,10 @@ export function returnLeaf(ir: ModuleIR, object: VirtualObject | undefined, inpu
     } else return false;
     return compact ? depth <= 6 && program.length <= 128 : program.length < 32768;
   }
-  for (const index of object.fields) {
+  for (const index of scalars) {
     if (!emit(index)) return;
     if (!compact) program.push(13);
   }
   const result = { object: object.id, fields: at(shapes, object.shape).keys, span: object.span };
-  return compact ? { program, result } : { program, inputs, outputs, result };
+  return compact ? { program, result } : { program, inputs, outputs, result, ...(tree && { tree }) };
 }

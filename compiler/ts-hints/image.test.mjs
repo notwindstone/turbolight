@@ -452,9 +452,9 @@ test("replacing a scalar call target materializes the object for Ignition", t =>
   assert.match(result.stderr, /native=0 feedback=0 unchanged=1/);
 });
 
-for (const abi of ["tagged", "unboxed", "pair-return", "wide", "wide-pruned"]) {
+for (const abi of ["tagged", "unboxed", "pair-return", "wide", "wide-pruned", "nested"]) {
   test(`non-inlined ${abi} calls eliminate the object in machine code`, t => {
-    const dirName = abi.startsWith("wide") ? "wide" : abi === "pair-return" ? "returns" : "escape";
+    const dirName = abi === "nested" ? "nested" : abi.startsWith("wide") ? "wide" : abi === "pair-return" ? "returns" : "escape";
     const fixture = fs.readFileSync(path.join(root, "benchmarks", dirName, "fixture.ts"), "utf8");
     const options = ["--no-inline"];
     if (abi === "wide") options.push("--no-field-pruning");
@@ -480,7 +480,7 @@ for (const abi of ["tagged", "unboxed", "pair-return", "wide", "wide-pruned"]) {
       assert.match(caller, /JSFunction __tl_scalar_/);
       assert.doesNotMatch(caller, /AllocateInYoungGeneration/);
     } else {
-      assert.deepEqual(ir.nativeEntries, ["run", dirName === "escape" ? "score" : "step"]);
+      assert.deepEqual(ir.nativeEntries, ["run", dirName === "nested" ? "particle" : dirName === "escape" ? "score" : "step"]);
       assert.doesNotMatch(caller, /JSFunction __tl_scalar_/);
       // Follow the relative call and inspect the private callee.
       const destinations = [...caller.matchAll(/call (0x[0-9a-f]+) +<\+0x[0-9a-f]+>/g)]
@@ -489,7 +489,10 @@ for (const abi of ["tagged", "unboxed", "pair-return", "wide", "wide-pruned"]) {
       const [dest] = destinations;
       const leaf = caller.split("\n" + dest + " ")[1]?.split(/\bretl?\b/)[0];
       assert.ok(leaf);
-      if (abi === "wide") {
+      if (abi === "nested") {
+        assert.match(leaf, /mulsd xmm0/);
+        assert.doesNotMatch(caller, /Map\[24\]|CreateObjectLiteral|GetProperty/);
+      } else if (abi === "wide") {
         assert.match(leaf, /movsd xmm\d+,\[rsp\+0x8\]/);
         assert.match(leaf, /mulsd[\s\S]*movsd \[rsp\+0x10\],xmm\d+/);
         assert.doesNotMatch(caller, /Map\[48\]/);
@@ -881,3 +884,45 @@ test("pruned private results preserve argument effects, guards and public fields
     print(JSON.stringify(Turbolight.loadImage(arguments[0]).pack(4, "name", 3)));
   `, "--", image], { env: frozenEnv, encoding: "utf8" }), '{"extra":28,"tag":"name","value":4}\n');
 });
+
+test("nested returns preserve sibling identity, mutation, booleans and GC roots", t => {
+  const { image, diagnostics, run } = compileFixture(t, `
+    export function pack(x: number, ref: object) {
+      return {a: {p: {x, ref}}, b: {x, ref}, active: true, hidden: false};
+    }
+    let previous: ReturnType<typeof pack> | undefined;
+    export function run(x: number) {
+      const ref = {x};
+      const value = pack(x, ref);
+      const old = previous;
+      previous = value;
+      value.a.p.x = x + 1;
+      return value.a.p.x + "," + value.b.x + "," + (value.a.p !== value.b) + "," +
+        (value.b.ref === ref) + "," + value.active + "," + value.hidden + "," + old?.a.p.x;
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /aggregate-call=pack inputs=DT outputs=DTDT/);
+  const result = run("[3]", "[6]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "4,3,true,true,true,false,undefined\n7,6,true,true,true,false,4\n");
+  assert.equal(result.stderr.match(/native=1 feedback=0 unchanged=1/g)?.length, 2);
+  enableGcForImage(image);
+  assert.equal(execFileSync(host, [...flags, "--expose-gc", "-e", `
+    const app = Turbolight.loadImage(arguments[0]);
+    print(app.run(3));
+    gc();
+    print(app.run(6));
+  `, "--", image], { env: frozenEnv, encoding: "utf8" }), result.stdout);
+});
+
+for (const options of [[], ["--no-scalar-calls"]]) {
+  test(`inline nested literals preserve fallback semantics with ${options[0] ?? "recipes"}`, t => {
+    const source = fs.readFileSync(path.join(root, "benchmarks/nested/fixture.ts"), "utf8");
+    const { run } = compileFixture(t, source, "--module", "run", options);
+    const result = run("[2,0.1]", '[5,"4"]');
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "45.199099004500006\n44.997754044839584\n");
+    assert.match(result.stderr, /inlinees=1\n/);
+    assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
+  });
+}
