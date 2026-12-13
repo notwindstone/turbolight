@@ -361,7 +361,7 @@ index 93f22899..4ea7376a 100644
        int const num_gp_parameters = ParamField::decode(param_counts);
        int const num_fp_parameters = FPParamField::decode(param_counts);
 diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
-index 2e589c6d..6368b40f 100644
+index 2e589c6d..ca9ac8f9 100644
 --- a/src/compiler/bytecode-graph-builder.cc
 +++ b/src/compiler/bytecode-graph-builder.cc
 @@ -5,7 +5,10 @@
@@ -530,7 +530,7 @@ index 2e589c6d..6368b40f 100644
 +        if (*callee.owner != *shared_info_.object() || !callee.numeric_leaf ||
 +            callee.result_literal.is_null()) continue;
 +        const auto& plan = *callee.numeric_leaf;
-+        if (plan.tree.empty() || !plan.code.empty()) continue;
++        if (plan.tree.empty() || !plan.code.empty() || !plan.paths.empty()) continue;
 +        PrepareEagerCheckpoint();
 +        std::vector<Node*> inputs(plan.arity + 1);
 +        for (int i = 0; i < plan.arity; ++i) {
@@ -648,13 +648,22 @@ index 2e589c6d..6368b40f 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2571,11 +2783,44 @@ void BytecodeGraphBuilder::VisitCreateObjectLiteral() {
+@@ -2571,11 +2783,53 @@ void BytecodeGraphBuilder::VisitCreateObjectLiteral() {
    int literal_flags =
        interpreter::CreateObjectLiteralFlags::FlagsBits::decode(bytecode_flags);
    int number_of_properties = constant_properties.boilerplate_properties_count();
-+  if (auto* sites = TurbolightSites::current;
-+      sites && *sites->owner == *shared_info_.object() && broker()->IsMainThread() &&
-+      sites->argument_literals.contains(bytecode_iterator().current_offset())) {
++  // An inlined transform keeps the original initializer bytecodes, including
++  // branches. Resolve its literal offsets in the inlinee's own bytecode.
++  auto* literal_sites = TurbolightSites::current;
++  if (literal_sites && *literal_sites->owner != *shared_info_.object()) {
++    const auto& callees = literal_sites->callees;
++    auto match = std::find_if(callees.begin(), callees.end(), [&](const auto& entry) {
++      return *entry.owner == *shared_info_.object();
++    });
++    literal_sites = match == callees.end() ? nullptr : &*match;
++  }
++  if (literal_sites && broker()->IsMainThread() &&
++      literal_sites->argument_literals.contains(bytecode_iterator().current_offset())) {
 +    if (Node* object = BuildArgumentObject(constant_properties.object(), literal_flags, 0)) {
 +      environment()->BindAccumulator(object);
 +      return;
@@ -693,7 +702,7 @@ index 2e589c6d..6368b40f 100644
    environment()->BindAccumulator(literal, Environment::kAttachFrameState);
  }
  
-@@ -2640,6 +2885,381 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
+@@ -2640,6 +2894,390 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
    return all;
  }
  
@@ -853,6 +862,15 @@ index 2e589c6d..6368b40f 100644
 +        stack.push_back(inputs[1 + op.opcode - 16]);
 +      } else if (op.opcode == 8) {
 +        stack.push_back(jsgraph()->ConstantNoHole(base::bit_cast<double>(op.bits)));
++      } else if (op.opcode == 14) {
++        stack.back() = NewNode(simplified()->NumberSqrt(), stack.back());
++      } else if (op.opcode == 15) {
++        size_t base = stack.size() - 4;
++        Node* test = NewNode(simplified()->NumberLessThan(),
++                             stack[base], stack[base + 1]);
++        stack[base] = NewNode(common()->Select(MachineRepresentation::kTagged),
++                              test, stack[base + 2], stack[base + 3]);
++        stack.resize(base + 1);
 +      } else {
 +        Node* right = stack.back();
 +        stack.pop_back();
@@ -1075,7 +1093,7 @@ index 2e589c6d..6368b40f 100644
  void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
                                       Node* const* args, size_t arg_count,
                                       FeedbackSource feedback) {
-@@ -2650,6 +3270,42 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+@@ -2650,6 +3288,42 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
  
    CallFrequency frequency = ComputeCallFrequency(feedback);
    SpeculationMode speculation_mode = GetSpeculationMode(feedback);
@@ -1118,7 +1136,7 @@ index 2e589c6d..6368b40f 100644
    CallFeedbackRelation call_feedback_relation =
        ComputeCallFeedbackRelation(feedback);
    const Operator* op =
-@@ -2657,7 +3313,34 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+@@ -2657,7 +3331,34 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
                           speculation_mode, call_feedback_relation);
    DCHECK(IrOpcode::IsFeedbackCollectingOpcode(op->opcode()));
  
@@ -1153,7 +1171,7 @@ index 2e589c6d..6368b40f 100644
    environment()->BindAccumulator(node, Environment::kAttachFrameState);
  }
  
-@@ -3260,9 +3943,10 @@ void BytecodeGraphBuilder::VisitNegate() {
+@@ -3260,9 +3961,10 @@ void BytecodeGraphBuilder::VisitNegate() {
  }
  
  void BytecodeGraphBuilder::VisitAdd() {
@@ -1166,7 +1184,7 @@ index 2e589c6d..6368b40f 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Add(hint));
  }
  
-@@ -3289,23 +3973,26 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
+@@ -3289,23 +3991,26 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
  }
  
  void BytecodeGraphBuilder::VisitSub() {
@@ -1199,7 +1217,7 @@ index 2e589c6d..6368b40f 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Divide(hint));
  }
  
-@@ -3389,30 +4076,34 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
+@@ -3389,30 +4094,34 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitAddSmi() {
@@ -1242,7 +1260,7 @@ index 2e589c6d..6368b40f 100644
    BuildBinarySmiOpWithEmbeddedFeedback(javascript()->Divide(hint));
  }
  
-@@ -3614,30 +4305,34 @@ void BytecodeGraphBuilder::VisitTestEqualStrict() {
+@@ -3614,30 +4323,34 @@ void BytecodeGraphBuilder::VisitTestEqualStrict() {
  }
  
  void BytecodeGraphBuilder::VisitTestLessThan() {
@@ -1753,7 +1771,7 @@ index 8e22134c..19eb54d3 100644
        return NoChange();
      case ProcessedFeedback::kNamedAccess:
 diff --git a/src/compiler/pipeline.cc b/src/compiler/pipeline.cc
-index 9c2d3510..3e67a0f6 100644
+index 9c2d3510..e7ddfa86 100644
 --- a/src/compiler/pipeline.cc
 +++ b/src/compiler/pipeline.cc
 @@ -3,6 +3,10 @@
@@ -1790,7 +1808,7 @@ index 9c2d3510..3e67a0f6 100644
                                    Isolate* isolate,
                                    CallDescriptor* call_descriptor,
                                    TFGraph* graph,
-@@ -3407,6 +3416,106 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
+@@ -3407,6 +3416,120 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
  
  }  // namespace
  
@@ -1855,6 +1873,20 @@ index 9c2d3510..3e67a0f6 100644
 +      stack.push_back(m.Parameter(demand.empty() ? i : parameter[i]));
 +    } else if (op.opcode == 8) {
 +      stack.push_back(m.Float64Constant(base::bit_cast<double>(op.bits)));
++    } else if (op.opcode == 15) {
++      // Both arms are pure arithmetic on guarded doubles. Keep JS ordered
++      // comparison semantics for NaN and preserve the selected signed zero.
++      size_t base = stack.size() - 4;
++      RawMachineLabel yes, no, join;
++      m.Branch(m.Float64LessThan(stack[base], stack[base + 1]), &yes, &no);
++      m.Bind(&yes);
++      m.Goto(&join);
++      m.Bind(&no);
++      m.Goto(&join);
++      m.Bind(&join);
++      stack[base] = m.Phi(MachineRepresentation::kFloat64,
++                          stack[base + 2], stack[base + 3]);
++      stack.resize(base + 1);
 +    } else if (op.opcode == 14) {
 +      stack.back() = m.Float64Sqrt(stack.back());
 +    } else if (op.opcode == 13) {
@@ -1897,7 +1929,7 @@ index 9c2d3510..3e67a0f6 100644
  // static
  MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
      OptimizedCompilationInfo* info, Isolate* isolate,
-@@ -3415,7 +3524,7 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
+@@ -3415,7 +3538,7 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
  #if V8_ENABLE_WEBASSEMBLY
    DCHECK(!info->IsWasm() && !info->IsWasmBuiltin());
  #endif
@@ -1906,7 +1938,7 @@ index 9c2d3510..3e67a0f6 100644
        info, isolate, call_descriptor, graph, options, schedule,
        [](turboshaft::Pipeline& turboshaft_pipeline, turboshaft::PipelineData&) {
          return turboshaft_pipeline.FinalizeCode();
-@@ -3430,7 +3539,7 @@ wasm::WasmCompilationResult Pipeline::GenerateWasmCodeForTesting(
+@@ -3430,7 +3553,7 @@ wasm::WasmCompilationResult Pipeline::GenerateWasmCodeForTesting(
      Schedule* schedule) {
    DCHECK(info->IsWasm());
    options.is_wasm = true;
@@ -1948,10 +1980,10 @@ index ce2d91e3..b7cfc53f 100644
        case IrOpcode::kArgumentsLengthState:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..b9e380be
+index 00000000..2853ec46
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,2374 @@
+@@ -0,0 +1,2379 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2137,7 +2169,7 @@ index 00000000..b9e380be
 +
 +// TLS5 adds typed leaves. Each result ends with 13. Inputs start at 16,
 +// keeping constants and arithmetic identical to the compact numeric ABI.
-+bool ReadAggregate(BinaryReader& reader, TurbolightSites::ScalarCall& plan) {
++bool ReadAggregate(BinaryReader& reader, TurbolightSites::ScalarCall& plan, bool branches) {
 +  uint32_t count;
 +  if (!reader.ReadString(&plan.inputs) || !reader.ReadString(&plan.outputs) ||
 +      plan.inputs.empty() || plan.inputs.size() > 252 ||
@@ -2159,6 +2191,8 @@ index 00000000..b9e380be
 +      stack += 'D';
 +    } else if (op.opcode >= 9 && op.opcode <= 12 && stack.ends_with("DD")) {
 +      stack.pop_back();
++    } else if (branches && op.opcode == 15 && stack.ends_with("DDDD")) {
++      stack.resize(stack.size() - 3);
 +    } else if (op.opcode == 14 && stack.ends_with("D")) {
 +      plan.needs_sqrt = true;
 +    } else if (op.opcode == 13 && stack.size() == 1 &&
@@ -2220,7 +2254,8 @@ index 00000000..b9e380be
 +       std::memcmp(magic, "TLS5", 4) != 0 &&
 +       std::memcmp(magic, "TLS6", 4) != 0 &&
 +       std::memcmp(magic, "TLS7", 4) != 0 &&
-+       std::memcmp(magic, "TLS8", 4) != 0) ||
++       std::memcmp(magic, "TLS8", 4) != 0 &&
++       std::memcmp(magic, "TLS9", 4) != 0) ||
 +      !reader.ReadString(&source) || !IsString(script_source) ||
 +      Cast<String>(script_source)->ToStdString() != source ||
 +      !reader.ReadU32(&count)) {
@@ -2254,7 +2289,7 @@ index 00000000..b9e380be
 +        }
 +        if (!reader.ReadI32(&plan.arity)) return false;
 +        if (magic[3] >= '5' && !plan.arity) {
-+          if (!ReadAggregate(reader, plan)) return false;
++          if (!ReadAggregate(reader, plan, magic[3] >= '9')) return false;
 +          if (magic[3] >= '6') {
 +            uint32_t variants;
 +            if (!reader.ReadU32(&variants) || variants > 4096 ||
@@ -2280,9 +2315,11 @@ index 00000000..b9e380be
 +          if (magic[3] >= '8') {
 +            uint32_t paths;
 +            if (!reader.ReadU32(&paths) ||
-+                (paths && (paths != plan.inputs.size() || end || pos ||
++                (paths && (paths != plan.inputs.size() || end ||
++                           (pos && magic[3] < '9') ||
 +                           plan.inputs.find('T') != std::string::npos ||
-+                           plan.outputs != "D"))) return false;
++                           (pos ? plan.outputs.find('T') != std::string::npos
++                                : plan.outputs != "D")))) return false;
 +            for (uint32_t j = 0; j < paths; ++j) {
 +              uint32_t depth;
 +              if (!reader.ReadU32(&depth) || !depth || depth > 64) return false;

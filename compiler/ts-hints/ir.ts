@@ -59,7 +59,7 @@ export type Program = (number | string)[];
 type Result = Located & { object: number; fields: string[] };
 export type NumericLeaf = { arity: number; program: Program; result?: Result; inputs?: never };
 export type ObjectRecipe = { keys: string[]; refs: number[] };
-export type AggregateLeaf = { tree?: ObjectRecipe[]; inputs: string; outputs: string; program: Program; result: Result };
+export type AggregateLeaf = { paths?: string[][]; tree?: ObjectRecipe[]; inputs: string; outputs: string; program: Program; result: Result };
 
 type Call = Located & { target: string };
 export interface FunctionIR extends Located {

@@ -1,3 +1,4 @@
+import { pathProgram } from "./paths.ts";
 import ts from "typescript";
 import { merge, SummaryGraph } from "./summaries.ts";
 
@@ -167,6 +168,7 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
   }
   const allocations = literals.map(node => ({ node, fn: owner(node), info: describe(node, owner(node)) }));
   const resultUses = new Map(calls.map(call => [call, describe(call, owner(call))]));
+  const consumers = new Set([...resultUses.values()].flatMap(info => info.edges.map(e => e.target)));
   // Propagate effects across direct calls to a fixed point, including cycles.
   const graph = new SummaryGraph<UseInfo, ts.CallExpression>();
   for (const info of all) {
@@ -222,7 +224,7 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
   const exported = new Set(ir.exports.map(e => e.id));
   // Only parameter reads, literals and arithmetic can run in a leaf.
   function arithmetic(root: ts.Expression, indexOf: (n: ts.Expression) => number,
-                      mode: "registers" | "aggregate" | "paths" = "registers") {
+                      mode: "registers" | "aggregate" = "registers") {
     const wide = mode !== "registers";
     // Emit a postfix sequence alongside the tagged sibling expression.
     // 0..7 select fields, 8 carries a binary64 constant, 9..12 combine two values.
@@ -239,21 +241,6 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
         const bits = Buffer.alloc(8);
         bits.writeDoubleLE(Number(n.text));
         return operand(bits.toString("hex"), n.getText(source));
-      }
-      if (mode === "paths" && ts.isCallExpression(n) && n.arguments.length === 1 &&
-          ir.builtinCalls.some(b => b.target === "Math.sqrt" && b.span[0] === n.getStart(source) && b.span[1] === n.end)) {
-        const input = expression(at(n.arguments, 0));
-        if (!input) return;
-        program.push(14);
-        return "Math.sqrt(" + input + ")";
-      }
-      if (mode === "paths" && ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.AsteriskAsteriskToken &&
-          ts.isNumericLiteral(n.right) && Number(n.right.text) === 2) {
-        const field = indexOf(unwrap(n.left));
-        if (field < 0) return;
-        program.push(16 + field, 16 + field, 11);
-        ++depth;
-        return "($" + field + " ** 2)";
       }
       const index = indexOf(n);
       if (index >= 0) return operand(index + (wide ? 16 : 0), "$" + index);
@@ -300,27 +287,24 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
         if (mask.includes("0") && mask.includes("1"))
           (fn.resultDemand ??= []).push({ caller, mask });
       }
+      if (inputs === "T" && bindings[0]) {
+        const transform = pathProgram(bindings[0], checker, numeric, ir)
+          .compile(layout.scalars.map(objects.expression));
+        if (transform) {
+          const result = { object: object.id, fields: at(ir.virtualObjects.shapes, object.shape).keys,
+            span: object.span };
+          fn.aggregateLeaf = { ...transform, result, outputs: "D".repeat(layout.scalars.length),
+            ...(layout.tree && { tree: layout.tree }) };
+          continue;
+        }
+      }
       const leaf = returnLeaf(ir, object, inputs, layout, !!fn.resultDemand);
       if (leaf?.inputs !== undefined) fn.aggregateLeaf = leaf;
       else if (leaf) fn.numericLeaf = { arity: params.length, ...leaf };
     } else if (inputs === "T" && bindings[0]) {
-      // Only a closed expression over numeric data fields can bypass the
-      // public helper. The backend guards each path before the private call.
-      const paths: string[][] = [];
-      const { program } = arithmetic(value, n => {
-        if (!numeric(n)) return -1;
-        const path: string[] = [];
-        while (ts.isPropertyAccessExpression(n) && !n.questionDotToken && ts.isIdentifier(n.name)) {
-          path.unshift(n.name.text);
-          n = unwrap(n.expression);
-        }
-        if (!path.length || path.length > 64 || !ts.isIdentifier(n) || symbol(n) !== bindings[0]) return -1;
-        const index = paths.findIndex(p => p.join(".") === path.join("."));
-        return index >= 0 ? index : paths.push(path) - 1;
-      }, "paths");
-      if (program && paths.length <= 252 && paths.some(path => path.length > 1)) {
-        fn.pathLeaf = { paths, program: [...program, 13], inputs: "D".repeat(paths.length), outputs: "D" };
-      }
+      const leaf = pathProgram(bindings[0], checker, numeric, ir).compile([value]);
+      if (leaf && (consumers.has(fn) || leaf.paths.some(path => path.length > 1)))
+        fn.pathLeaf = { ...leaf, outputs: "D" };
     } else if (inputs.length <= 8 && !inputs.includes("T")) {
       const { program } = arithmetic(value, indexOf);
       if (program) fn.numericLeaf = { arity: params.length, program };
@@ -345,9 +329,10 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
     if (decl.parameters.length !== 1 || !arg || !expression)
       return skip("unsupported-helper");
     if (!object) return skip("unsupported-fields");
-    if (target.pathLeaf) {
+    const paths = target.pathLeaf?.paths ?? target.aggregateLeaf?.paths;
+    if (paths) {
       const ids = new Set<number>();
-      for (const path of target.pathLeaf.paths) {
+      for (const path of paths) {
         let current = object;
         for (const [i, key] of path.entries()) {
           ids.add(current.id);

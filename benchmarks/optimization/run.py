@@ -14,7 +14,10 @@ NODE = ROOT / "tools/node-v26.15.0-linux-x64/bin/node"
 BUN = ROOT / "tools/bun-linux-x64/bun"
 RUNNER = ROOT / "v8/out/x64.release/runtime/dist/tlrun"
 DRIVER = ROOT / "compiler/ts-hints/compile.mjs"
+INLINE_COUNTS = {"paths": 2, "composition": 3}
 FIXTURES = {
+    "composition": ("aggregate-call=particle inputs=DD", "aggregate-call=advance inputs=DD",
+                    "aggregate-call=score inputs=DD outputs=D", "field-demand=110 parameters=2 results=2"),
     "paths": ("field-demand=1100 parameters=2 results=2",
               "aggregate-call=distance inputs=DD outputs=D"),
     "nested": ("field-demand=1100 parameters=2 results=2",),
@@ -51,7 +54,7 @@ def execute(*command, cwd=ROOT):
 def measure(directory, label, name):
     if label in CONFIGS:
         trace = execute(RUNNER, "--trace", directory / label / "app.tli", *ARGS)
-        expected = (2 if name == "paths" else 1) if label == "inline" else 0
+        expected = INLINE_COUNTS.get(name, 1) if label == "inline" else 0
         times = [int(x) / 1e6 for x in re.findall(
             r"call_ns=(\d+) native=1 feedback=0 unchanged=1", trace.stderr)]
         if (len(times) != len(ARGS) or "initializer_native=1\n" not in trace.stderr
@@ -69,7 +72,7 @@ def benchmark(name, directory, rounds):
     print(f"\n{name}: build_ms  image_bytes")
     source = ROOT / "benchmarks" / name / "fixture.ts"
     for label, flags in CONFIGS.items():
-        if label == "inline" and name in ("nested", "paths"):
+        if label == "inline" and name in ("nested", "paths", "composition"):
             flags = []
         dest = directory / label
         start = perf_counter()

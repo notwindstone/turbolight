@@ -99,7 +99,7 @@ compiled native frames requires the additional machinery below.
 | 2 | Fixed layouts of arbitrary field count and mixed representations | Implemented |
 | 3 | Calling convention for aggregate arguments and results in registers and stack slots | Implemented on x64 for closed leaves |
 | 4 | Nested virtual objects and dead-field elimination | Implemented for fixed trees and closed numeric consumers |
-| 5 | Composition through several independently compiled functions | Deferred |
+| 5 | Composition through several independently compiled functions | Implemented for chains of closed numeric transforms |
 | 6 | Interprocedural mutation and alias analysis | Deferred |
 | 7 | Deferred materialization and coordinated deoptimization of affected frames | Deferred |
 | 8 | Local, caller and ancestor stack allocation of objects | Deferred |
@@ -108,7 +108,7 @@ A stack argument slot in priority 3 carries a value. A stack object in
 priority 8 has an address, identity, lifetime and GC obligations. Keep these
 decisions separate.
 
-Priority 5 is next. The [Turboshaft optimization plan](#turboshaft-optimization-plan)
+Priority 6 is next. The [Turboshaft optimization plan](#turboshaft-optimization-plan)
 uses its field analysis to specialize calls across function boundaries.
 
 ### Logical objects in the frontend
@@ -178,9 +178,25 @@ level and loads current values before the call. A replaced child, accessor
 or nonnumeric value can force a return to Ignition with the original argument.
 V8 can remove redundant guards, loads and allocations.
 
-An opaque wrapper can transmit demand without qualifying for a private
-entry. General composition through such wrappers and across branches is
-part of priority 5. Unknown uses keep the complete recovery graph.
+### Composition across calls
+
+The [composition example](benchmarks/composition/fixture.ts) links a producer,
+an object-to-object transform and a consumer. The compiler builds a separate
+private machine graph for each function. The caller checks each live target.
+An intermediate result can supply the paths for the next private call.
+Each call keeps its own checkpoint and the public helper retains its bytecode.
+
+TLS9 permits both input paths and a result tree in the same program.
+Opcode 15 selects between two numeric expressions with an ordered less-than
+comparison. Both arms must consist of pure operations on guarded numbers.
+The caller can reconstruct a discarded field with the same comparison.
+Inlined transforms execute the original bytecode graph. The builder identifies
+their literal sites by the inlinee and bytecode offset together.
+
+A transform currently needs one object parameter and one literal return.
+An opaque wrapper can transmit demand without qualifying for a private entry.
+Arbitrary control flow, recursive private calls and effects keep ordinary
+JS calls. Unknown uses retain the complete recovery graph.
 
 ### Fixed layouts with mixed fields
 

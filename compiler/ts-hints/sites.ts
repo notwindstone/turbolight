@@ -103,7 +103,8 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
 // Little-endian, length-prefixed build input. The exact module text prevents
 // accidentally applying positions to a different script in the same isolate.
 export function encodeSites(javascript: string, sites: GeneratedSite[], calls: CallPlan[] = []) {
-  const version = calls.some(c => c.paths) ? "TLS8" : calls.some(c => "tree" in c && c.tree) ? "TLS7" :
+  const version = calls.some(c => c.paths && (c.result || c.program?.includes(15))) ? "TLS9" :
+    calls.some(c => c.paths) ? "TLS8" : calls.some(c => "tree" in c && c.tree) ? "TLS7" :
     calls.some(c => c.demands?.length) ? "TLS6" : calls.some(c => c.inputs) ? "TLS5" : calls.some(c => c.result) ? "TLS4" :
     calls.some(c => c.program) ? "TLS3" : calls.length ? "TLS2" : "TLS1";
   const chunks = [Buffer.from(version)];
@@ -220,20 +221,31 @@ export function prepareSites(unit: Unit, names: string[], enabled: boolean, unbo
   const sites = generatedSites(unit, ends, new Set(entries.values()));
   const calls: CallPlan[] = [];
   if (enabled) {
+    const starts = new Set<number>();
     if (unboxed) {
-      const starts = new Set(ir.allocations.flatMap(a => a.argumentObjects ?? [])
-        .map(id => at(ir.virtualObjects.objects, id).span[0]));
-      for (const site of sites) {
-        if (site.span && starts.has(site.span[0]))
-          site.operation = site.operation.replace(/^literal:/, "argument:");
+      for (const a of ir.allocations)
+        for (const id of a.argumentObjects ?? []) starts.add(at(ir.virtualObjects.objects, id).span[0]);
+    } else {
+      // Preserve actual initializer evaluation inside inlined transforms.
+      for (const fn of ir.functions) {
+        const leaf = fn.aggregateLeaf;
+        if (!leaf?.paths || !selected.has(fn.id)) continue;
+        const [start, end] = leaf.result.span;
+        for (const object of ir.virtualObjects.objects)
+          if (object.owner === fn.id && object.span[0] >= start && object.span[1] <= end)
+            starts.add(object.span[0]);
       }
+    }
+    for (const site of sites) {
+      if (site.span && starts.has(site.span[0]))
+        site.operation = site.operation.replace(/^literal:/, "argument:");
     }
     for (const fn of ir.functions) {
       const target = ends.get(fn.id);
       if (!selected.has(fn.id) || target === undefined) continue;
       if (unboxed && fn.pathLeaf)
         calls.push({ end: 0, pos: 0, target, entry: 0, ...fn.pathLeaf });
-      if (!unboxed && !fn.aggregateLeaf?.tree) continue;
+      if (!unboxed && (!fn.aggregateLeaf?.tree || fn.aggregateLeaf.paths)) continue;
       const leaf = fn.aggregateLeaf ?? fn.numericLeaf;
       if (leaf) {
         const { result } = leaf;

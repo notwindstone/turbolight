@@ -452,9 +452,9 @@ test("replacing a scalar call target materializes the object for Ignition", t =>
   assert.match(result.stderr, /native=0 feedback=0 unchanged=1/);
 });
 
-for (const abi of ["tagged", "unboxed", "pair-return", "wide", "wide-pruned", "nested", "paths"]) {
+for (const abi of ["tagged", "unboxed", "pair-return", "wide", "wide-pruned", "nested", "paths", "composition"]) {
   test(`non-inlined ${abi} calls eliminate the object in machine code`, t => {
-    const dirName = ["paths", "nested"].includes(abi) ? abi : abi.startsWith("wide") ? "wide" : abi === "pair-return" ? "returns" : "escape";
+    const dirName = ["paths", "nested", "composition"].includes(abi) ? abi : abi.startsWith("wide") ? "wide" : abi === "pair-return" ? "returns" : "escape";
     const fixture = fs.readFileSync(path.join(root, "benchmarks", dirName, "fixture.ts"), "utf8");
     const options = ["--no-inline"];
     if (abi === "wide") options.push("--no-field-pruning");
@@ -480,16 +480,21 @@ for (const abi of ["tagged", "unboxed", "pair-return", "wide", "wide-pruned", "n
       assert.match(caller, /JSFunction __tl_scalar_/);
       assert.doesNotMatch(caller, /AllocateInYoungGeneration/);
     } else {
-      assert.deepEqual(ir.nativeEntries, abi === "paths" ? ["run", "particle", "distance"] : ["run", dirName === "nested" ? "particle" : dirName === "escape" ? "score" : "step"]);
+      assert.deepEqual(ir.nativeEntries, abi === "composition" ? ["run", "score", "advance", "particle"]
+        : abi === "paths" ? ["run", "particle", "distance"] : ["run", dirName === "nested" ? "particle" : dirName === "escape" ? "score" : "step"]);
       assert.doesNotMatch(caller, /JSFunction __tl_scalar_/);
       // Follow the relative call and inspect the private callee.
       const destinations = [...caller.matchAll(/call (0x[0-9a-f]+) +<\+0x[0-9a-f]+>/g)]
         .map(match => match[1]);
-      assert.equal(new Set(destinations).size, abi === "paths" ? 2 : 1, "peeled and loop calls must share a leaf");
+      assert.equal(new Set(destinations).size, abi === "composition" ? 3 : abi === "paths" ? 2 : 1, "peeled and loop calls must share a leaf");
       const [dest] = destinations;
       const leaf = caller.split("\n" + dest + " ")[1]?.split(/\bretl?\b/)[0];
       assert.ok(leaf);
-      if (abi === "paths") {
+      if (abi === "composition") {
+        assert.match(caller, /ucomisd/);
+        assert.match(caller, /subsd/);
+        assert.doesNotMatch(caller, /Map\[|CreateObjectLiteral|GetProperty/);
+      } else if (abi === "paths") {
         assert.match(leaf, /mulsd/);
         const consumer = caller.split("\n" + destinations[1] + " ")[1]?.split(/\bretl?\b/)[0];
         assert.match(consumer, /mulsd[\s\S]*addsd[\s\S]*sqrtsd/);
@@ -986,4 +991,36 @@ test("compatibility mode calls the current Math.sqrt implementation", t => {
   const result = run("[9]");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "13\n");
+});
+
+test("flat transforms compose across calls and preserve both conditional arms", t => {
+  const { diagnostics, run } = compileFixture(t, `
+    export function make(x: number) { return {x, y: x + 1}; }
+    export function step(p: ReturnType<typeof make>) {
+      return {x: p.x < 0 ? 0 - p.y : p.y * 2, y: p.x + 3};
+    }
+    export function take(p: ReturnType<typeof step>) { return p.x; }
+    export function run(x: number) { return take(step(make(x))); }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /aggregate-call=step inputs=DD outputs=DD/);
+  assert.match(diagnostics, /aggregate-call=take inputs=D outputs=D/);
+  const result = run("[-4]", "[2]", '["1"]');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "3\n6\n22\n");
+});
+
+test("a failed transform guard preserves getter evaluation and the untaken arm", t => {
+  const { run } = compileFixture(t, `
+    let reads = 0;
+    export function choose(p: {x: number, y: number}) {
+      return {v: p.x < 0 ? p.y : p.x, extra: p.x};
+    }
+    export function run(x: number) {
+      const p = {x, get y() { ++reads; return 7; }};
+      return choose(p).v + "," + reads;
+    }
+  `, "--module", "run", ["--no-inline"]);
+  const result = run("[3]", "[-2]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "3,0\n7,1\n");
 });

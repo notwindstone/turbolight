@@ -16,6 +16,7 @@ stages of dead-field elimination in one round.
 | [returns](../returns/fixture.ts) | A helper returns two numbers in separate registers. |
 | [wide](../wide/fixture.ts) | The caller reads two of nine result fields. |
 | [nested](../nested/fixture.ts) | The caller reads two fields of a nested result. |
+| [composition](../composition/fixture.ts) | A conditional transform connects a producer and a consumer. |
 | [paths](../paths/fixture.ts) | A separate helper reads two fields of a nested result. |
 
 Each fixture uses the same JavaScript in all five runs.

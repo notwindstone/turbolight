@@ -14,6 +14,7 @@ function arithmetic(op: string): op is "+" | "-" | "*" | "/" {
 export function createVirtualObjects(source: ts.SourceFile, checker: ts.TypeChecker,
                                      ir: ModuleIR, id: FunctionId, numeric: Numeric) {
   const { shapes, objects, values } = ir.virtualObjects;
+  const expressions: ts.Expression[] = [];
   const layouts = new Map<string, number>();
   const byNode = new Map<ts.ObjectLiteralExpression, VirtualObject>();
   const span = (n: ts.Node): Span => [n.getStart(source), n.end];
@@ -57,6 +58,7 @@ export function createVirtualObjects(source: ts.SourceFile, checker: ts.TypeChec
       // Preserve the actual bytecode value even for expressions with effects.
       operation = { op: "evaluate" };
     }
+    expressions.push(node);
     return values.push({ type, span: span(node), ...operation }) - 1;
   }
 
@@ -122,7 +124,7 @@ export function createVirtualObjects(source: ts.SourceFile, checker: ts.TypeChec
     object.effects = [...info.effects].sort();
   }
 
-  return { declare, lookup: (node: ts.ObjectLiteralExpression) => byNode.get(node), fields, recordUses };
+  return { declare, expression: (i: number) => at(expressions, i), lookup: (node: ts.ObjectLiteralExpression) => byNode.get(node), fields, recordUses };
 }
 
 // Postorder preserves separate identities for siblings with the same shape.
