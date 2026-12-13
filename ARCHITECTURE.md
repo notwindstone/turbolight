@@ -100,7 +100,7 @@ compiled native frames requires the additional machinery below.
 | 3 | Calling convention for aggregate arguments and results in registers and stack slots | Implemented on x64 for closed leaves |
 | 4 | Nested virtual objects and dead-field elimination | Implemented for fixed trees and closed numeric consumers |
 | 5 | Composition through several independently compiled functions | Implemented for chains of closed numeric transforms |
-| 6 | Interprocedural mutation and alias analysis | Deferred |
+| 6 | Interprocedural mutation and alias analysis | Implemented for guarded numeric updates and immutable aliases |
 | 7 | Deferred materialization and coordinated deoptimization of affected frames | Deferred |
 | 8 | Local, caller and ancestor stack allocation of objects | Deferred |
 
@@ -108,7 +108,7 @@ A stack argument slot in priority 3 carries a value. A stack object in
 priority 8 has an address, identity, lifetime and GC obligations. Keep these
 decisions separate.
 
-Priority 6 is next. The [Turboshaft optimization plan](#turboshaft-optimization-plan)
+Priority 7 is next. The [Turboshaft optimization plan](#turboshaft-optimization-plan)
 uses its field analysis to specialize calls across function boundaries.
 
 ### Logical objects in the frontend
@@ -197,6 +197,37 @@ A transform currently needs one object parameter and one literal return.
 An opaque wrapper can transmit demand without qualifying for a private entry.
 Arbitrary control flow, recursive private calls and effects keep ordinary
 JS calls. Unknown uses retain the complete recovery graph.
+
+### Mutations and alias identity
+
+A summary records the path from an argument to each read or write.
+For example, if a caller passes `p.child` to a helper that updates `x`,
+the caller records a write to `child.x`. A constant alias can refer to
+the root or a child. Recursive paths beyond 64 keys or summary sets beyond
+1,024 paths produce an unknown effect. An unknown effect prevents pruning.
+
+In the [mutation example](benchmarks/mutation/fixture.ts), the helper
+updates the same field twice through a child alias. The frontend substitutes
+the latest expression for each read. A private helper computes the final
+values in registers. TLSA adds an ordered list of destination path indices
+and a return kind. The JS call can return a number, the original argument
+or `undefined`. A caller can still observe the original object through any
+other reference.
+
+Before the call the caller checks each map, numeric operand and writable
+data field. If two paths name the same key and one writes it, their owners
+must be distinct. A failed check resumes the original call before the first
+store. For example, a setter can observe earlier writes or throw. After a
+successful call the caller stores the results into the original tagged
+slots or mutable double boxes. No speculative check occurs between stores.
+Escape analysis can remove the storage when the object stays virtual.
+
+This lowering accepts one object argument, constant aliases and straight-line
+numeric assignments. It excludes callbacks, arbitrary control flow and
+unknown side effects. Expression substitution has a fixed budget. The
+ordinary JS entry remains available for every helper. The image resolves
+a captured local's function scope and context map from the loaded function
+and native context.
 
 ### Fixed layouts with mixed fields
 

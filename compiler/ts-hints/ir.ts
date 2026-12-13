@@ -51,7 +51,7 @@ export interface Summary {
   reads: string[];
   writes: string[];
   effects: string[];
-  targets: { id: string; parameter: number }[];
+  targets: { id: string; parameter: number; path?: string }[];
 }
 
 // A string in a postfix program contains the bytes of a binary64 constant.
@@ -62,6 +62,7 @@ export type ObjectRecipe = { keys: string[]; refs: number[] };
 export type AggregateLeaf = { paths?: string[][]; tree?: ObjectRecipe[]; inputs: string; outputs: string; program: Program; result: Result };
 
 type Call = Located & { target: string };
+export type Writeback = { writebacks: number[]; returns: "number" | "argument" | "undefined" };
 export interface FunctionIR extends Located {
   id: string;
   name: string;
@@ -70,6 +71,7 @@ export interface FunctionIR extends Located {
   parameters: Summary[];
   numericLeaf?: NumericLeaf;
   aggregateLeaf?: AggregateLeaf;
+  mutationLeaf?: Writeback & { inputs: string; outputs: string; paths: string[][]; program: Program };
   pathLeaf?: { inputs: string; outputs: "D"; paths: string[][]; program: Program };
   resultDemand?: { caller: string; mask: string }[];
 }

@@ -452,9 +452,9 @@ test("replacing a scalar call target materializes the object for Ignition", t =>
   assert.match(result.stderr, /native=0 feedback=0 unchanged=1/);
 });
 
-for (const abi of ["tagged", "unboxed", "pair-return", "wide", "wide-pruned", "nested", "paths", "composition"]) {
+for (const abi of ["tagged", "unboxed", "pair-return", "wide", "wide-pruned", "nested", "paths", "composition", "mutation"]) {
   test(`non-inlined ${abi} calls eliminate the object in machine code`, t => {
-    const dirName = ["paths", "nested", "composition"].includes(abi) ? abi : abi.startsWith("wide") ? "wide" : abi === "pair-return" ? "returns" : "escape";
+    const dirName = ["paths", "nested", "composition", "mutation"].includes(abi) ? abi : abi.startsWith("wide") ? "wide" : abi === "pair-return" ? "returns" : "escape";
     const fixture = fs.readFileSync(path.join(root, "benchmarks", dirName, "fixture.ts"), "utf8");
     const options = ["--no-inline"];
     if (abi === "wide") options.push("--no-field-pruning");
@@ -481,16 +481,20 @@ for (const abi of ["tagged", "unboxed", "pair-return", "wide", "wide-pruned", "n
       assert.doesNotMatch(caller, /AllocateInYoungGeneration/);
     } else {
       assert.deepEqual(ir.nativeEntries, abi === "composition" ? ["run", "score", "advance", "particle"]
+        : abi === "mutation" ? ["run", "particle", "advance"]
         : abi === "paths" ? ["run", "particle", "distance"] : ["run", dirName === "nested" ? "particle" : dirName === "escape" ? "score" : "step"]);
       assert.doesNotMatch(caller, /JSFunction __tl_scalar_/);
       // Follow the relative call and inspect the private callee.
       const destinations = [...caller.matchAll(/call (0x[0-9a-f]+) +<\+0x[0-9a-f]+>/g)]
         .map(match => match[1]);
-      assert.equal(new Set(destinations).size, abi === "composition" ? 3 : abi === "paths" ? 2 : 1, "peeled and loop calls must share a leaf");
+      assert.equal(new Set(destinations).size, abi === "composition" ? 3 : ["paths", "mutation"].includes(abi) ? 2 : 1, "peeled and loop calls must share a leaf");
       const [dest] = destinations;
       const leaf = caller.split("\n" + dest + " ")[1]?.split(/\bretl?\b/)[0];
       assert.ok(leaf);
-      if (abi === "composition") {
+      if (abi === "mutation") {
+        assert.match(caller, /mulsd[\s\S]*addsd/);
+        assert.doesNotMatch(caller, /Map\[|CreateObjectLiteral|GetProperty|SetProperty/);
+      } else if (abi === "composition") {
         assert.match(caller, /ucomisd/);
         assert.match(caller, /subsd/);
         assert.doesNotMatch(caller, /Map\[|CreateObjectLiteral|GetProperty/);
@@ -846,24 +850,13 @@ test("the largest in-object return preserves the last stack slot", t => {
   assert.equal(result.stderr.match(/native=1 feedback=0 unchanged=1/g)?.length, 2);
 });
 
-test("the compiler rejects ill-typed and incomplete aggregate recipes", t => {
-  const { image, ir } = compileFixture(t, `
-    export function pack(x: number, tag: string) { return {x, tag}; }
-    export function run(x: number) { return pack(x, "ok").x; }
-  `, "--module", "run", ["--no-field-pruning", "--no-inline"]);
+function rejectPlans(image, ir, plans) {
   const dir = path.dirname(image);
   const input = path.join(dir, "module.mjs");
   const source = fs.readFileSync(input, "utf8");
   const sites = path.join(dir, "bad-sites");
-  const [leaf] = ir.generatedScalarCalls;
-  assert.deepEqual(leaf.program, [16, 13, 17, 13]);
-  for (const program of [
-    [18, 13, 17, 13],     // missing input
-    [16, 17, 9, 13, 17, 13], // arithmetic on a tagged value
-    [16, 13, 16, 13],     // wrong output representation
-    [16, 13, 17],         // missing result delimiter
-  ]) {
-    fs.writeFileSync(sites, encodeSites(source, ir.generatedSites, [{ ...leaf, program }]));
+  for (const plan of plans) {
+    fs.writeFileSync(sites, encodeSites(source, ir.generatedSites, [plan]));
     const child = spawnSync(host, ["--no-enable-lazy-source-positions", "-e", `
       const app = Turbolight.cacheModule(read(arguments[0]), arguments[1]);
       Turbolight.emitAot(app.run, arguments[2]);
@@ -873,6 +866,21 @@ test("the compiler rejects ill-typed and incomplete aggregate recipes", t => {
     assert.notEqual(child.status, 0);
     assert.match(child.stdout + child.stderr, /Invalid Turbolight sites/);
   }
+}
+
+test("the compiler rejects ill-typed and incomplete aggregate recipes", t => {
+  const { image, ir } = compileFixture(t, `
+    export function pack(x: number, tag: string) { return {x, tag}; }
+    export function run(x: number) { return pack(x, "ok").x; }
+  `, "--module", "run", ["--no-field-pruning", "--no-inline"]);
+  const [leaf] = ir.generatedScalarCalls;
+  assert.deepEqual(leaf.program, [16, 13, 17, 13]);
+  rejectPlans(image, ir, [
+    [18, 13, 17, 13],     // missing input
+    [16, 17, 9, 13, 17, 13], // arithmetic on a tagged value
+    [16, 13, 16, 13],     // wrong output representation
+    [16, 13, 17],         // missing result delimiter
+  ].map(program => ({ ...leaf, program })));
 });
 
 test("pruned private results preserve argument effects, guards and public fields", t => {
@@ -1023,4 +1031,152 @@ test("a failed transform guard preserves getter evaluation and the untaken arm",
   const result = run("[3]", "[-2]");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "3,0\n7,1\n");
+});
+
+test("mutation returns the original alias and later deopt sees the final stores", t => {
+  const { diagnostics, run } = compileFixture(t, `
+    export function update(p: {x:number, y:number}) {
+      const q = p;
+      p.x += q.y;
+      q.y *= p.x;
+      ++q.x;
+      return q;
+    }
+    export function run(x: number, y: number, z: number) {
+      const p = {x, y};
+      const alias = p;
+      const result = update(alias);
+      const n = z + 1;
+      return (p === result) + "," + alias.x + "," + result.y + "," + n;
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /writebacks=2 function=update/);
+  const result = run("[3,2,1]", '[4,3,"x"]');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "true,6,10,2\ntrue,8,21,x1\n");
+  assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
+});
+
+test("paths that converge on the same field resume the original ordered writes", t => {
+  const { diagnostics, run } = compileFixture(t, `
+    export function make(x: number) { return {a: {x}, b: {x: x + 1}}; }
+    export function change(p: ReturnType<typeof make>) {
+      const left = p.a;
+      left.x += 2;
+      p.b.x *= left.x;
+      return p.a.x + p.b.x;
+    }
+    export function run(x: number, share: boolean) {
+      const p = make(x);
+      if (share) p.b = p.a;
+      const n = change(p);
+      return n + "," + p.a.x + "," + p.b.x;
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /writebacks=2 function=change/);
+  const result = run("[3,false]", "[3,true]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "25,5,20\n50,25,25\n");
+  assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
+});
+
+for (const capture of [false, true]) {
+  test(`an accessor observes earlier writes (captured receiver: ${capture})`, t => {
+    const { diagnostics, run } = compileFixture(t, `
+      export function change(p: {x:number, y:number}) {
+        p.x += 1;
+        p.y += p.x;
+      }
+      export function run(x: number, accessor: boolean) {
+        const p = {x, y: 1};
+        let seen = 0;
+        if (accessor) Object.defineProperty(p, "y", {
+          get(this: {x:number}) { ++seen; return ${capture ? "p" : "this"}.x; }, set(value) { seen += value; }
+        });
+        const result = change(p);
+        return p.x + "," + seen + "," + result;
+      }
+    `, "--module", "run", ["--explain", "--no-inline"]);
+    if (!capture) assert.match(diagnostics, /writebacks=2 function=change/);
+    const result = run("[3,false]", "[3,true]");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "4,0,undefined\n4,9,undefined\n");
+  });
+}
+
+test("failed number checks preserve changes before a throwing conversion", t => {
+  const { diagnostics, run } = compileFixture(t, `
+    export function change(p: {x:number, y:number}) {
+      p.x++;
+      p.y *= p.x;
+    }
+    export function run(x: number) {
+      const p = {x, y: 2};
+      if (x < 0) p.y = {valueOf() { throw 7; }} as unknown as number;
+      try { change(p); } catch (e) { return p.x + "," + e; }
+      return p.x + "," + p.y;
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /writebacks=2 function=change/);
+  const result = run("[2]", "[-3]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "3,6\n-2,7\n");
+});
+
+test("frozen receivers keep strict assignment errors and no partial private stores", t => {
+  const { diagnostics, run } = compileFixture(t, `
+    export function update(p: {x:number, y:number}) { p.x++; p.y += p.x; }
+    export function run(x: number) {
+      const p = {x, y: 1};
+      if (x < 0) Object.freeze(p);
+      else if (x === 0) Object.defineProperty(p, "y", { writable: false });
+      try { update(p); } catch (e) { return (e instanceof TypeError) + "," + p.x + "," + p.y; }
+      return p.x + "," + p.y;
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /writebacks=2 function=update/);
+  for (const [input, expected] of [["[-2]", "true,-2,1"], ["[0]", "true,1,1"]]) {
+    const result = run("[3]", input);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "4,5\n" + expected + "\n");
+  }
+});
+
+test("published aliases survive collection and preserve signed zero after writeback", t => {
+  const { image, diagnostics } = compileFixture(t, `
+    export function make(x: number) { return {x, y: x + 1}; }
+    let previous: ReturnType<typeof make> | undefined;
+    export function update(p: ReturnType<typeof make>) { p.x *= 0; return p; }
+    export function run(x: number) {
+      const p = make(x);
+      const old = previous;
+      previous = p;
+      const result = update(p);
+      return (result === previous) + "," + (1 / p.x) + "," + (old && 1 / old.x);
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /writebacks=1 function=update/);
+  enableGcForImage(image);
+  assert.equal(execFileSync(host, [...flags, "--expose-gc", "-e", `
+    const app = Turbolight.loadImage(arguments[0]);
+    print(app.run(-4));
+    gc();
+    print(app.run(2));
+  `, "--", image], { env: frozenEnv, encoding: "utf8" }), "true,-Infinity,undefined\ntrue,Infinity,-Infinity\n");
+});
+
+test("the site reader rejects ambiguous and invalid writeback indices", t => {
+  const { image, ir } = compileFixture(t, `
+    export function change(p: {x:number, y:number}) { p.x++; p.y += p.x; }
+    export function run(x: number) { const p = {x, y: 1}; change(p); return p.y; }
+  `, "--module", "run", ["--no-inline"]);
+  const [leaf] = ir.generatedScalarCalls;
+  assert.deepEqual(leaf.writebacks, [0, 1]);
+  rejectPlans(image, ir, [
+    { ...leaf, writebacks: [0, 0] },
+    { ...leaf, writebacks: [0, 2] },
+    { ...leaf, returns: "number" },
+    { ...leaf, paths: [[], ["y"]] },
+    { ...leaf, writebacks: [] },
+  ]);
 });

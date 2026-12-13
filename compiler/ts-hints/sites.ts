@@ -1,11 +1,11 @@
 import { SourceMap } from "node:module";
 import ts from "typescript";
 import { at } from "./ir.ts";
-import type { AggregateLeaf, NumericLeaf, Site, Span, Unit } from "./ir.ts";
+import type { AggregateLeaf, NumericLeaf, Site, Span, Unit, Writeback } from "./ir.ts";
 
 type Scope = { end: number; sites: Map<string, Site | null> } | { end: number; scalar: true };
 type GeneratedSite = { end: number; pos: number; operation: string; span?: Span };
-type CallPlan = { paths?: string[][]; inlineOnly?: boolean; demands?: { caller: number; mask: string }[]; end: number; pos: number; target: number; entry: number } & (
+type CallPlan = Partial<Writeback> & { paths?: string[][]; inlineOnly?: boolean; demands?: { caller: number; mask: string }[]; end: number; pos: number; target: number; entry: number } & (
   | { program?: never; result?: never; inputs?: never }
   | NumericLeaf
   | (Omit<AggregateLeaf, "result"> & { result?: AggregateLeaf["result"]; arity?: number })
@@ -103,7 +103,8 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
 // Little-endian, length-prefixed build input. The exact module text prevents
 // accidentally applying positions to a different script in the same isolate.
 export function encodeSites(javascript: string, sites: GeneratedSite[], calls: CallPlan[] = []) {
-  const version = calls.some(c => c.paths && (c.result || c.program?.includes(15))) ? "TLS9" :
+  const version = calls.some(c => c.writebacks) ? "TLSA" :
+    calls.some(c => c.paths && (c.result || c.program?.includes(15))) ? "TLS9" :
     calls.some(c => c.paths) ? "TLS8" : calls.some(c => "tree" in c && c.tree) ? "TLS7" :
     calls.some(c => c.demands?.length) ? "TLS6" : calls.some(c => c.inputs) ? "TLS5" : calls.some(c => c.result) ? "TLS4" :
     calls.some(c => c.program) ? "TLS3" : calls.length ? "TLS2" : "TLS1";
@@ -170,6 +171,13 @@ export function encodeSites(javascript: string, sites: GeneratedSite[], calls: C
             for (const path of call.paths ?? []) {
               u32(path.length);
               for (const key of path) string(key);
+            }
+          }
+          if (version === "TLSA") {
+            u32(call.writebacks?.length ?? 0);
+            if (call.writebacks?.length && call.returns) {
+              u32({ number: 0, argument: 1, undefined: 2 }[call.returns]);
+              for (const index of call.writebacks) u32(index);
             }
           }
         }
@@ -243,6 +251,8 @@ export function prepareSites(unit: Unit, names: string[], enabled: boolean, unbo
     for (const fn of ir.functions) {
       const target = ends.get(fn.id);
       if (!selected.has(fn.id) || target === undefined) continue;
+      if (unboxed && fn.mutationLeaf)
+        calls.push({ end: 0, pos: 0, target, entry: 0, ...fn.mutationLeaf });
       if (unboxed && fn.pathLeaf)
         calls.push({ end: 0, pos: 0, target, entry: 0, ...fn.pathLeaf });
       if (!unboxed && (!fn.aggregateLeaf?.tree || fn.aggregateLeaf.paths)) continue;

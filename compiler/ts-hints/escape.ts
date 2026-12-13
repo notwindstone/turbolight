@@ -7,6 +7,7 @@ import { at, type Allocation, type FunctionIR, type ModuleIR, type Program, type
 import { flatten, returnLeaf, type createVirtualObjects } from "./virtual-objects.ts";
 
 interface Edge {
+  prefix: string;
   target: FunctionIR;
   declaration: FunctionBody;
   index: number;
@@ -83,30 +84,39 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
     all.push(info);
     if (dynamicScope) info.effects.add("dynamic-scope");
     const seen = new Set<ts.Symbol>();
-    function binding(name: ts.Identifier): void {
+    function binding(name: ts.Identifier, prefix = ""): void {
       const key = symbol(name);
       if (!key) { info.effects.add("unknown"); return; }
       if (seen.has(key)) return;
       seen.add(key);
-      info.aliases.push(name);
-      for (const use of references.get(key) ?? []) visit(use);
+      if (!prefix) info.aliases.push(name);
+      for (const use of references.get(key) ?? []) visit(use, prefix);
     }
-    function visit(use: ts.Expression): void {
+    function visit(use: ts.Expression, prefix = ""): void {
       const p = use.parent;
       if (owner(use) !== fn) { info.effects.add("capture"); return; }
       if (immutable(p) && p.initializer === use) {
-        binding(p.name);
+        binding(p.name, prefix);
         return;
       }
-      info.uses.push(use);
+      if (!prefix) info.uses.push(use);
       if (ts.isPropertyAccessExpression(p) && p.expression === use) {
         let access = p;
-        let path = access.name.text;
+        let path = prefix + access.name.text;
         while (ts.isPropertyAccessExpression(access.parent) && access.parent.expression === access) {
           access = access.parent;
           path += "." + access.name.text;
         }
         const parent = access.parent;
+        // An immutable child alias refers to a subobject, not the root.
+        // Transfer its uses under the original path, including call edges.
+        if ((immutable(parent) && parent.initializer === access ||
+             ts.isCallExpression(parent) && parent.arguments.includes(access)) &&
+            checker.getTypeAtLocation(access).flags & ts.TypeFlags.Object) {
+          info.reads.add(at(path.split("."), 0));
+          visit(access, path + ".");
+          return;
+        }
         const update = ts.isPostfixUnaryExpression(parent) ||
           ts.isPrefixUnaryExpression(parent) &&
           [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(parent.operator);
@@ -114,12 +124,12 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
           parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
           parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
         if (assign || update || ts.isDeleteExpression(parent)) {
-          info.writes.add(p.name.text);
+          info.writes.add(at(path.split("."), 0));
           info.writePaths.add(path);
         }
         if (!(assign && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) &&
             !ts.isDeleteExpression(parent)) {
-          info.reads.add(p.name.text);
+          info.reads.add(at(path.split("."), 0));
           info.readPaths.add(path);
         }
         if ((ts.isCallExpression(parent) && parent.expression === access) ||
@@ -134,7 +144,7 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
           (decl.parameters[0]?.name.getText(source) === "this" ? 1 : 0);
         const parameter = decl.parameters[index];
         if (target && parameter && !p.arguments.some(ts.isSpreadElement) && !parameter.dotDotDotToken) {
-          info.edges.push({ target, declaration: decl, index, call: p, argument: use });
+          info.edges.push({ prefix, target, declaration: decl, index, call: p, argument: use });
         } else info.effects.add("unknown-call");
       } else if (ts.isReturnStatement(p)) info.effects.add("return");
       else if (ts.isThrowStatement(p)) info.effects.add("throw");
@@ -170,18 +180,30 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
   const resultUses = new Map(calls.map(call => [call, describe(call, owner(call))]));
   const consumers = new Set([...resultUses.values()].flatMap(info => info.edges.map(e => e.target)));
   // Propagate effects across direct calls to a fixed point, including cycles.
-  const graph = new SummaryGraph<UseInfo, ts.CallExpression>();
+  const graph = new SummaryGraph<UseInfo, Edge>();
   for (const info of all) {
     for (const edge of info.edges) {
-      graph.depend(info, at(params.get(edge.target) ?? [], edge.index), edge.call);
+      graph.depend(info, at(params.get(edge.target) ?? [], edge.index), edge);
     }
   }
-  graph.solve((info, from, call) => {
-    const reads = merge(info.reads, from.reads);
-    const writes = merge(info.writes, from.writes);
-    const readPaths = merge(info.readPaths, from.readPaths);
-    const writePaths = merge(info.writePaths, from.writePaths);
+  graph.solve((info, from, { call, prefix }) => {
     const before = info.effects.size;
+    function transfer(paths: Set<string>, fields: Set<string>, source: Set<string>) {
+      const size = paths.size;
+      for (const suffix of source) {
+        const path = prefix + suffix;
+        // Recursive calls on children can otherwise grow paths indefinitely.
+        if (paths.size >= 1024 || path.split(".").length > 64) {
+          info.effects.add("unknown-path");
+          break;
+        }
+        paths.add(path);
+        fields.add(at(path.split("."), 0));
+      }
+      return paths.size !== size;
+    }
+    const reads = transfer(info.readPaths, info.reads, from.readPaths);
+    const writes = transfer(info.writePaths, info.writes, from.writePaths);
     for (let value of from.effects) {
       if (value === "return") {
         if (ts.isExpressionStatement(call.parent)) continue;
@@ -189,14 +211,15 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
       }
       info.effects.add(value);
     }
-    return reads || writes || readPaths || writePaths || before !== info.effects.size;
+    return reads || writes || before !== info.effects.size;
   });
   const report = (info: UseInfo): Summary => ({
     reads: [...info.reads].sort(), writes: [...info.writes].sort(),
     ...([...info.readPaths].some(p => p.includes(".")) && { readPaths: [...info.readPaths].sort() }),
     ...([...info.writePaths].some(p => p.includes(".")) && { writePaths: [...info.writePaths].sort() }),
     effects: [...info.effects].sort(),
-    targets: info.edges.map(({ target, index }) => ({ id: target.id, parameter: index })),
+    targets: info.edges.map(({ target, index, prefix }) => ({ id: target.id, parameter: index,
+      ...(prefix && { path: prefix.slice(0, -1) }) })),
   });
   for (const [fn, summaries] of params) fn.parameters = summaries.map(report);
 
@@ -263,12 +286,20 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
   for (const [decl, fn] of declarations) {
     const params = decl.parameters;
     const expression = singleReturn(decl);
-    if (dynamicScope || !exported.has(fn.id) || !expression ||
+    if (dynamicScope || !exported.has(fn.id) || decl.asteriskToken ||
+        decl.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) ||
         !params.length || params.length > 252 || !params.every(p =>
           ts.isIdentifier(p.name) && p.name.text !== "this" && !p.initializer &&
           !p.dotDotDotToken && !p.questionToken)) continue;
     const inputs = params.map(p => numeric(p.name) ? "D" : "T").join("");
     const bindings = params.map(p => symbol(p.name));
+    if (!expression) {
+      if (inputs === "T" && bindings[0]) {
+        const leaf = pathProgram(bindings[0], checker, numeric, ir).mutation(decl.body);
+        if (leaf) fn.mutationLeaf = leaf;
+      }
+      continue;
+    }
     const indexOf = (n: ts.Expression) => ts.isIdentifier(n) ? bindings.indexOf(symbol(n)) : -1;
     const value = unwrap(expression);
     if (ts.isObjectLiteralExpression(value)) {
@@ -316,12 +347,29 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
     objects.recordUses(node, info);
     const result = { span: span(node), ...(object && { object: object.id }), ...report(info) };
     const skip = (reason: string) => ({ ...result, reason });
+    // A mutation plan uses real object nodes and rechecks current maps at
+    // every call, so further uses and escaping aliases are permitted.
+    if (object && info.edges.some(e => e.target.mutationLeaf && e.index === 0 && !e.prefix)) {
+      const ids = new Set([object.id]);
+      for (const { target } of info.edges) {
+        for (const path of target.mutationLeaf?.paths ?? []) {
+          let current = object;
+          for (const key of path.slice(0, -1)) {
+            const field = objects.fields(current).find(f => f.name === key)?.value;
+            if (field?.op !== "object") break;
+            current = at(ir.virtualObjects.objects, field.object);
+            ids.add(current.id);
+          }
+        }
+      }
+      return { ...result, argumentObjects: [...ids], reason: "guarded-mutation" };
+    }
     if (info.effects.size) return skip([...info.effects].join(","));
     if (info.writes.size) return skip("mutation");
     if (info.edges.length !== 1 || info.uses.length !== 1) return skip("not-single-call");
     const { call, target, declaration: decl } = at(info.edges, 0);
     const caller = hasBody(fn) && declarations.get(fn);
-    if (!caller || !exported.has(caller.id) || !exported.has(target.id) ||
+    if (at(info.edges, 0).prefix || !caller || !exported.has(caller.id) || !exported.has(target.id) ||
         caller === target || call.arguments.length !== 1 || call.questionDotToken)
       return skip("unsupported-boundary");
     const expression = singleReturn(decl);

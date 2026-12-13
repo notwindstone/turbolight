@@ -39,11 +39,16 @@ For some nested objects, Turbolight passes only the fields that a function reads
 In the [distance example](benchmarks/paths/fixture.ts), two numbers replace the object at the call.
 This optimization requires a fixed layout and a simple numeric expression.
 
+Turbolight also supports [chains of functions](benchmarks/composition/fixture.ts)
+and [numeric field updates](benchmarks/mutation/fixture.ts).
+If two variables refer to the same object, both see the changes.
+A getter, a setter, or a change to the object layout can cause a return to the interpreter.
+
 ## Next steps
 
-1. Extend field analysis to functions with branches and more calls.
-2. Track changes to an object when several variables refer to it.
-3. Delay object allocation until the program needs the object.
+1. Delay object allocation until the program needs the object.
+2. Restore all affected function calls together when execution returns to the interpreter.
+3. Use stack memory for objects with a known lifetime.
 
 The [Turboshaft plan](ARCHITECTURE.md#turboshaft-optimization-plan) also covers
 specialized functions and faster loops. For example, one processor instruction

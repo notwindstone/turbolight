@@ -16,6 +16,7 @@ stages of dead-field elimination in one round.
 | [returns](../returns/fixture.ts) | A helper returns two numbers in separate registers. |
 | [wide](../wide/fixture.ts) | The caller reads two of nine result fields. |
 | [nested](../nested/fixture.ts) | The caller reads two fields of a nested result. |
+| [mutation](../mutation/fixture.ts) | A helper writes through a child alias. The caller reads the result through another reference. |
 | [composition](../composition/fixture.ts) | A conditional transform connects a producer and a consumer. |
 | [paths](../paths/fixture.ts) | A separate helper reads two fields of a nested result. |
 

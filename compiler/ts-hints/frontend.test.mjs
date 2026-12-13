@@ -257,3 +257,24 @@ test("recursive summaries propagate nested reads and writes to result demands", 
   assert.deepEqual(fn("make").resultDemand, [{ caller: fn("run").id, mask: "100" }]);
   assert.equal(fn("relay").pathLeaf, undefined);
 });
+
+test("summaries retain the path to a mutated child and bound recursive paths", t => {
+  const { ir } = compileUnit(source(t, `
+    type Tree = { x: number; child: Tree };
+    export function increment(p: Tree) { const other = p; other.x++; }
+    export function parent(p: Tree) { const a = p.child; increment(a); }
+    export function grandparent(p: Tree) { parent(p.child); }
+    export function recurse(p: Tree): void { p.x++; recurse(p.child); }
+    export function unsafe(p: Tree) { const unused = p.child; p.x++; }
+    export function capture(p: Tree) { const old = p.x; p.x++; return old; }
+    export function unknown(p: Tree) { p.x++; parent(p); }
+  `));
+  const fn = name => ir.functions.find(f => f.name === name);
+  assert.deepEqual(fn("parent").parameters[0].writePaths, ["child.x"]);
+  assert.deepEqual(fn("grandparent").parameters[0].writePaths, ["child.child.x"]);
+  assert.deepEqual(fn("grandparent").parameters[0].writes, ["child"]);
+  assert.deepEqual(fn("recurse").parameters[0].effects, ["unknown-path"]);
+  assert.deepEqual(fn("increment").mutationLeaf.writebacks, [0]);
+  for (const name of ["unsafe", "capture", "unknown", "recurse"])
+    assert.equal(fn(name).mutationLeaf, undefined);
+});

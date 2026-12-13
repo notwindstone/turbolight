@@ -361,7 +361,7 @@ index 93f22899..4ea7376a 100644
        int const num_gp_parameters = ParamField::decode(param_counts);
        int const num_fp_parameters = FPParamField::decode(param_counts);
 diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
-index 2e589c6d..ca9ac8f9 100644
+index 2e589c6d..c0e429db 100644
 --- a/src/compiler/bytecode-graph-builder.cc
 +++ b/src/compiler/bytecode-graph-builder.cc
 @@ -5,7 +5,10 @@
@@ -395,7 +395,7 @@ index 2e589c6d..ca9ac8f9 100644
  #include "src/interpreter/bytecode-array-iterator.h"
  #include "src/interpreter/bytecode-flags-and-tokens.h"
  #include "src/interpreter/bytecode-register.h"
-@@ -542,6 +551,121 @@ class BytecodeGraphBuilder {
+@@ -542,6 +551,126 @@ class BytecodeGraphBuilder {
  
    ObserveNodeInfo const observe_node_info_;
  
@@ -410,8 +410,13 @@ index 2e589c6d..ca9ac8f9 100644
 +  Node* AllocateAggregate(Handle<Map> layout, std::vector<Node*>& slots);
 +  Node* BuildArgumentObject(Handle<ObjectBoilerplateDescription> boiler,
 +                            int flags, int depth);
++  struct PathAccess {
++    Node* owner = nullptr;
++    Node* storage = nullptr;
++    const Operator* store = nullptr;
++  };
 +  Node* ReadArgumentPath(const TurbolightSites& sites, Node* root,
-+                         const std::vector<std::string>& path);
++                         const std::vector<std::string>& path, PathAccess& access);
 +  Node* BuildAggregateResult(
 +      Node* call, Handle<Map> result_map, const TurbolightSites::ScalarCall& plan,
 +      const std::vector<Node*>& inputs);
@@ -517,7 +522,7 @@ index 2e589c6d..ca9ac8f9 100644
    static constexpr int kBinaryOperationHintIndex = 1;
    static constexpr int kCompareOperationHintIndex = 1;
    static constexpr int kCountOperationHintIndex = 0;
-@@ -1521,6 +1645,31 @@ void BytecodeGraphBuilder::VisitBytecodes() {
+@@ -1521,6 +1650,31 @@ void BytecodeGraphBuilder::VisitBytecodes() {
      AdvanceToOsrEntryAndPeelLoops();
    } else {
      BuildFunctionEntryStackCheck();
@@ -549,7 +554,7 @@ index 2e589c6d..ca9ac8f9 100644
    }
  
    for (; !bytecode_iterator().done(); bytecode_iterator().Advance()) {
-@@ -1629,6 +1778,17 @@ Node* BytecodeGraphBuilder::BuildLoadGlobal(NameRef name,
+@@ -1629,6 +1783,17 @@ Node* BytecodeGraphBuilder::BuildLoadGlobal(NameRef name,
  void BytecodeGraphBuilder::VisitLdaGlobal() {
    PrepareEagerCheckpoint();
    NameRef name = MakeRefForConstantPoolOperand<Name>(0);
@@ -567,7 +572,7 @@ index 2e589c6d..ca9ac8f9 100644
    uint32_t feedback_slot_index = bytecode_iterator().GetFeedbackSlotOperand(1);
    Node* node =
        BuildLoadGlobal(name, feedback_slot_index, TypeofMode::kNotInside);
-@@ -2105,11 +2265,26 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
+@@ -2105,11 +2270,26 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
    Node* object =
        environment()->LookupRegister(bytecode_iterator().GetRegisterOperand(0));
    NameRef name = MakeRefForConstantPoolOperand<Name>(1);
@@ -595,7 +600,7 @@ index 2e589c6d..ca9ac8f9 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2199,6 +2374,36 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+@@ -2199,6 +2379,36 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
    NameRef name = MakeRefForConstantPoolOperand<Name>(1);
    FeedbackSource feedback = CreateFeedbackSourceForOperand(2);
  
@@ -632,7 +637,7 @@ index 2e589c6d..ca9ac8f9 100644
    const Operator* op;
    if (store_mode == NamedStoreMode::kDefineOwn) {
      DCHECK_EQ(FeedbackSlotKind::kDefineNamedOwn,
-@@ -2218,7 +2423,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+@@ -2218,7 +2428,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
    }
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -648,7 +653,7 @@ index 2e589c6d..ca9ac8f9 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2571,11 +2783,53 @@ void BytecodeGraphBuilder::VisitCreateObjectLiteral() {
+@@ -2571,11 +2788,53 @@ void BytecodeGraphBuilder::VisitCreateObjectLiteral() {
    int literal_flags =
        interpreter::CreateObjectLiteralFlags::FlagsBits::decode(bytecode_flags);
    int number_of_properties = constant_properties.boilerplate_properties_count();
@@ -702,7 +707,7 @@ index 2e589c6d..ca9ac8f9 100644
    environment()->BindAccumulator(literal, Environment::kAttachFrameState);
  }
  
-@@ -2640,6 +2894,390 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
+@@ -2640,6 +2899,435 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
    return all;
  }
  
@@ -755,7 +760,7 @@ index 2e589c6d..ca9ac8f9 100644
 +// reload each slot at the call: aliases can change a child after construction.
 +Node* BytecodeGraphBuilder::ReadArgumentPath(
 +    const TurbolightSites& sites, Node* root,
-+    const std::vector<std::string>& path) {
++    const std::vector<std::string>& path, PathAccess& slot) {
 +  Node* value = root;
 +  Node* prediction = root;
 +  for (size_t depth = 0; depth < path.size(); ++depth) {
@@ -776,13 +781,24 @@ index 2e589c6d..ca9ac8f9 100644
 +    value = NewNode(simplified()->CheckHeapObject(), value);
 +    NewNode(simplified()->CheckMaps(CheckMapsFlag::kNone, ZoneRefSet<Map>(map)), value);
 +    auto access = AccessBuilder::ForJSObjectInObjectProperty(map, index);
++    bool writable = depth + 1 == path.size() && !details.IsReadOnly() &&
++                    details.constness() == PropertyConstness::kMutable;
++    if (depth + 1 == path.size()) slot.owner = value;
 +    if (details.representation().IsDouble()) {
 +      if (depth + 1 != path.size()) return nullptr;
 +      access.type = Type::Any();
 +      Node* box = NewNode(simplified()->LoadField(access), value);
++      if (writable) {
++        slot.storage = box;
++        slot.store = simplified()->StoreField(AccessBuilder::ForHeapNumberValue());
++      }
 +      return NewNode(simplified()->LoadField(AccessBuilder::ForHeapNumberValue()), box);
 +    }
 +    if (!details.representation().IsTagged()) return nullptr;
++    if (writable) {
++      slot.storage = value;
++      slot.store = simplified()->StoreField(access);
++    }
 +    value = NewNode(simplified()->LoadField(access), value);
 +    if (depth + 1 != path.size()) {
 +      auto child = sites.children.find(prediction);
@@ -917,6 +933,7 @@ index 2e589c6d..ca9ac8f9 100644
 +#if V8_TARGET_ARCH_X64
 +  std::vector<Node*> inputs;
 +  const TurbolightSites::ScalarCall* plan;
++  std::vector<PathAccess> slots;
 +  if (callee.numeric_leaf && !callee.numeric_leaf->paths.empty()) {
 +    plan = &*callee.numeric_leaf;
 +    if (arg_count != JSCallNode::ArityForArgc(1) ||
@@ -924,9 +941,21 @@ index 2e589c6d..ca9ac8f9 100644
 +    Node* root = args[JSCallNode::ArgumentIndex(0)];
 +    inputs.push_back(nullptr);
 +    for (const auto& path : plan->paths) {
-+      Node* field = ReadArgumentPath(sites, root, path);
++      Node* field = ReadArgumentPath(sites, root, path, slots.emplace_back());
 +      if (!field) return false;
 +      inputs.push_back(field);
++    }
++    // Distinct paths can converge after a child replacement. If one
++    // writes the same key, the ordinary call must sequence those accesses.
++    for (uint32_t i : plan->writebacks) {
++      if (!slots[i].store) return false;
++      for (size_t j = 0; j < slots.size(); ++j) {
++        if (i == j || plan->paths[i].back() != plan->paths[j].back()) continue;
++        Node* same = NewNode(simplified()->ReferenceEqual(),
++                             slots[i].owner, slots[j].owner);
++        NewNode(simplified()->CheckIf(DeoptimizeReason::kWrongMap),
++                NewNode(simplified()->BooleanNot(), same));
++      }
 +    }
 +  } else if (callee.numeric_leaf) {
 +    plan = &*callee.numeric_leaf;
@@ -1017,7 +1046,28 @@ index 2e589c6d..ca9ac8f9 100644
 +  }
 +  Node* call = MakeNode(common()->Call(desc), plan->parameters() + 1,
 +                        selected.empty() ? inputs.data() : selected.data());
-+  if (plan->result_literal_pos) {
++  if (!plan->writebacks.empty()) {
++    // All checks precede this no-throw leaf. No speculative operations or
++    // checkpoints may split the stores and replay a partial update.
++    using Kind = TurbolightSites::ScalarCall::ReturnKind;
++    auto output = [&](int index) {
++      Node* value = plan->results() == 1
++          ? call : NewNode(common()->Projection(index), call);
++      return NewNode(common()->TypeGuard(Type::Number()), value);
++    };
++    int index = 0;
++    for (uint32_t i : plan->writebacks) {
++      NewNode(slots[i].store, slots[i].storage, output(index++));
++    }
++    Node* result = plan->return_kind == Kind::kNumber ? output(index)
++        : plan->return_kind == Kind::kArgument ? args[JSCallNode::ArgumentIndex(0)]
++                                              : jsgraph()->UndefinedConstant();
++    environment()->BindAccumulator(result);
++    if (std::getenv("TURBOLIGHT_EXPLAIN")) {
++      std::cerr << "writebacks=" << index << " function="
++                << callee.owner->DebugNameCStr().get() << std::endl;
++    }
++  } else if (plan->result_literal_pos) {
 +    environment()->BindAccumulator(BuildAggregateResult(call, result_map, *plan, inputs));
 +  } else if (plan->outputs == "T") {
 +    environment()->BindAccumulator(call);
@@ -1093,7 +1143,7 @@ index 2e589c6d..ca9ac8f9 100644
  void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
                                       Node* const* args, size_t arg_count,
                                       FeedbackSource feedback) {
-@@ -2650,6 +3288,42 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+@@ -2650,6 +3338,42 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
  
    CallFrequency frequency = ComputeCallFrequency(feedback);
    SpeculationMode speculation_mode = GetSpeculationMode(feedback);
@@ -1136,7 +1186,7 @@ index 2e589c6d..ca9ac8f9 100644
    CallFeedbackRelation call_feedback_relation =
        ComputeCallFeedbackRelation(feedback);
    const Operator* op =
-@@ -2657,7 +3331,34 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+@@ -2657,7 +3381,34 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
                           speculation_mode, call_feedback_relation);
    DCHECK(IrOpcode::IsFeedbackCollectingOpcode(op->opcode()));
  
@@ -1171,7 +1221,7 @@ index 2e589c6d..ca9ac8f9 100644
    environment()->BindAccumulator(node, Environment::kAttachFrameState);
  }
  
-@@ -3260,9 +3961,10 @@ void BytecodeGraphBuilder::VisitNegate() {
+@@ -3260,9 +4011,10 @@ void BytecodeGraphBuilder::VisitNegate() {
  }
  
  void BytecodeGraphBuilder::VisitAdd() {
@@ -1184,7 +1234,7 @@ index 2e589c6d..ca9ac8f9 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Add(hint));
  }
  
-@@ -3289,23 +3991,26 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
+@@ -3289,23 +4041,26 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
  }
  
  void BytecodeGraphBuilder::VisitSub() {
@@ -1217,7 +1267,7 @@ index 2e589c6d..ca9ac8f9 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Divide(hint));
  }
  
-@@ -3389,30 +4094,34 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
+@@ -3389,30 +4144,34 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitAddSmi() {
@@ -1260,7 +1310,7 @@ index 2e589c6d..ca9ac8f9 100644
    BuildBinarySmiOpWithEmbeddedFeedback(javascript()->Divide(hint));
  }
  
-@@ -3614,30 +4323,34 @@ void BytecodeGraphBuilder::VisitTestEqualStrict() {
+@@ -3614,30 +4373,34 @@ void BytecodeGraphBuilder::VisitTestEqualStrict() {
  }
  
  void BytecodeGraphBuilder::VisitTestLessThan() {
@@ -1600,7 +1650,7 @@ index 9c7d7c3a..63e9262b 100644
    // without elements up to the number of properties that the stubs can handle.
    if ((p.flags() & AggregateLiteral::kIsShallow) != 0 &&
 diff --git a/src/compiler/js-native-context-specialization.cc b/src/compiler/js-native-context-specialization.cc
-index 8e22134c..19eb54d3 100644
+index 8e22134c..ea5e68c6 100644
 --- a/src/compiler/js-native-context-specialization.cc
 +++ b/src/compiler/js-native-context-specialization.cc
 @@ -4,7 +4,9 @@
@@ -1621,7 +1671,7 @@ index 8e22134c..19eb54d3 100644
  #include "src/compiler/type-cache.h"
  #include "src/flags/flags.h"
  #include "src/handles/handles.h"
-@@ -2582,10 +2585,147 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
+@@ -2582,10 +2585,149 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
    }
  
    switch (feedback->kind()) {
@@ -1660,8 +1710,9 @@ index 8e22134c..19eb54d3 100644
 +        }
 +        Node* receiver = NodeProperties::GetValueInput(node, 0);
 +        auto* current = TurbolightSites::current;
-+        bool nested = current && access_mode == AccessMode::kLoad &&
-+                      current->result_maps.contains(receiver);
++        bool nested = current && current->result_maps.contains(receiver) &&
++                      (access_mode == AccessMode::kLoad ||
++                       access_mode == AccessMode::kStore);
 +        if (field_hint || nested) {
 +          OptionalMapRef resolved_map;
 +          HeapObjectMatcher m(receiver);
@@ -1741,7 +1792,8 @@ index 8e22134c..19eb54d3 100644
 +                    node, value, static_feedback, access_mode, source, key);
 +                // A child map is only a prediction. A replacement child or
 +                // mutation must still pass the next ordinary V8 map guard.
-+                if (nested && reduction.Changed() && reduction.replacement()) {
++                if (nested && access_mode == AccessMode::kLoad &&
++                    reduction.Changed() && reduction.replacement()) {
 +                  auto children = current->children.find(receiver);
 +                  if (children != current->children.end() &&
 +                      children->second.contains(prop_name)) {
@@ -1980,10 +2032,10 @@ index ce2d91e3..b7cfc53f 100644
        case IrOpcode::kArgumentsLengthState:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..2853ec46
+index 00000000..da024bab
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,2379 @@
+@@ -0,0 +1,2421 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2176,7 +2228,6 @@ index 00000000..2853ec46
 +      plan.outputs.empty() || plan.outputs.size() > 252 ||
 +      plan.inputs.find_first_not_of("DT") != std::string::npos ||
 +      plan.outputs.find_first_not_of("DT") != std::string::npos ||
-+      (!plan.result_literal_pos && plan.outputs.size() != 1) ||
 +      !reader.ReadU32(&count) || count > 32768) return false;
 +  plan.arity = static_cast<int>(plan.inputs.size());
 +  std::string stack;
@@ -2255,7 +2306,8 @@ index 00000000..2853ec46
 +       std::memcmp(magic, "TLS6", 4) != 0 &&
 +       std::memcmp(magic, "TLS7", 4) != 0 &&
 +       std::memcmp(magic, "TLS8", 4) != 0 &&
-+       std::memcmp(magic, "TLS9", 4) != 0) ||
++       std::memcmp(magic, "TLS9", 4) != 0 &&
++       std::memcmp(magic, "TLSA", 4) != 0) ||
 +      !reader.ReadString(&source) || !IsString(script_source) ||
 +      Cast<String>(script_source)->ToStdString() != source ||
 +      !reader.ReadU32(&count)) {
@@ -2318,8 +2370,7 @@ index 00000000..2853ec46
 +                (paths && (paths != plan.inputs.size() || end ||
 +                           (pos && magic[3] < '9') ||
 +                           plan.inputs.find('T') != std::string::npos ||
-+                           (pos ? plan.outputs.find('T') != std::string::npos
-+                                : plan.outputs != "D")))) return false;
++                           plan.outputs.find('T') != std::string::npos))) return false;
 +            for (uint32_t j = 0; j < paths; ++j) {
 +              uint32_t depth;
 +              if (!reader.ReadU32(&depth) || !depth || depth > 64) return false;
@@ -2332,6 +2383,25 @@ index 00000000..2853ec46
 +              }
 +            }
 +          }
++          if (magic[3] == 'A') {
++            uint32_t writes;
++            if (!reader.ReadU32(&writes) || writes > plan.paths.size()) return false;
++            if (writes) {
++              uint32_t kind;
++              if (end || pos || !reader.ReadU32(&kind) || kind > 2 ||
++                  plan.outputs.size() != writes + (kind == 0)) return false;
++              plan.return_kind = static_cast<TurbolightSites::ScalarCall::ReturnKind>(kind);
++              std::unordered_set<uint32_t> seen;
++              for (uint32_t j = 0; j < writes; ++j) {
++                uint32_t index;
++                if (!reader.ReadU32(&index) || index >= plan.paths.size() ||
++                    !seen.insert(index).second) return false;
++                plan.writebacks.push_back(index);
++              }
++            }
++          }
++          if (!plan.result_literal_pos && plan.writebacks.empty() &&
++              plan.outputs.size() != 1) return false;
 +          if (plan.needs_sqrt && plan.paths.empty()) return false;
 +#if V8_TARGET_ARCH_X64
 +          if (!inline_only && !plan.Compile(isolate)) continue;
@@ -2598,6 +2668,8 @@ index 00000000..2853ec46
 +  kLiteralBoilerplate,
 +  kUtf16String,
 +  kExportLiteralBoilerplate,
++  kFunctionScope,
++  kFunctionContextMap,
 +
 +};
 +
@@ -2873,6 +2945,17 @@ index 00000000..2853ec46
 +    return true;
 +  }
 +  // Interpreted frame translations reference the target in the literal array.
++  // A local accessor can capture the object whose mutation is guarded.
++  // Resolve its enclosing function context from the loaded bytecode.
++  if (obj == isolate->native_context()->function_context_map()) {
++    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kFunctionContextMap));
++    return true;
++  }
++  if (obj == function->shared()->scope_info()) {
++    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kFunctionScope));
++    w->WriteI32(function->shared()->scope_info()->ContextLength());
++    return true;
++  }
 +  if (obj == function->shared()) {
 +    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kTargetSharedFunctionInfo));
 +    return true;
@@ -3088,6 +3171,17 @@ index 00000000..2853ec46
 +      }
 +      *error_out = "Unknown frozen intrinsic";
 +      return {};
++    }
++    case ObjectRefKind::kFunctionContextMap:
++      return handle(isolate->native_context()->function_context_map(), isolate);
++    case ObjectRefKind::kFunctionScope: {
++      int32_t length;
++      auto scope = function->shared()->scope_info();
++      if (!r->ReadI32(&length) || length != scope->ContextLength()) {
++        *error_out = "Incompatible function context";
++        return {};
++      }
++      return handle(scope, isolate);
 +    }
 +    case ObjectRefKind::kSelf:
 +      return function;
@@ -4866,10 +4960,10 @@ index 00000000..1378f9d8
 +}  // namespace v8
 diff --git a/src/compiler/turbolight-hints.h b/src/compiler/turbolight-hints.h
 new file mode 100644
-index 00000000..eb0302e5
+index 00000000..c111f546
 --- /dev/null
 +++ b/src/compiler/turbolight-hints.h
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,172 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -4936,6 +5030,11 @@ index 00000000..eb0302e5
 +    std::vector<ObjectRecipe> tree;
 +    // A public object parameter can have several private numeric arguments.
 +    std::vector<std::vector<std::string>> paths;
++    // A mutation leaf returns updated values in writeback order, then
++    // optionally one numeric JS result. The caller owns all actual stores.
++    std::vector<uint32_t> writebacks;
++    enum class ReturnKind { kNumber, kArgument, kUndefined };
++    ReturnKind return_kind = ReturnKind::kNumber;
 +    bool needs_sqrt = false;
 +    int target_end;
 +    int entry_end;

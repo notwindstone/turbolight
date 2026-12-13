@@ -14,8 +14,9 @@ NODE = ROOT / "tools/node-v26.15.0-linux-x64/bin/node"
 BUN = ROOT / "tools/bun-linux-x64/bun"
 RUNNER = ROOT / "v8/out/x64.release/runtime/dist/tlrun"
 DRIVER = ROOT / "compiler/ts-hints/compile.mjs"
-INLINE_COUNTS = {"paths": 2, "composition": 3}
+INLINE_COUNTS = {"mutation": 2, "paths": 2, "composition": 3}
 FIXTURES = {
+    "mutation": ("writebacks=1 function=advance", "aggregate-call=advance inputs=DD outputs=D"),
     "composition": ("aggregate-call=particle inputs=DD", "aggregate-call=advance inputs=DD",
                     "aggregate-call=score inputs=DD outputs=D", "field-demand=110 parameters=2 results=2"),
     "paths": ("field-demand=1100 parameters=2 results=2",
@@ -72,7 +73,7 @@ def benchmark(name, directory, rounds):
     print(f"\n{name}: build_ms  image_bytes")
     source = ROOT / "benchmarks" / name / "fixture.ts"
     for label, flags in CONFIGS.items():
-        if label == "inline" and name in ("nested", "paths", "composition"):
+        if label == "inline" and (name == "nested" or name in INLINE_COUNTS):
             flags = []
         dest = directory / label
         start = perf_counter()
