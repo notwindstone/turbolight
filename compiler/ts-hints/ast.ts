@@ -12,3 +12,13 @@ export function unwrap(node: ts.Expression): ts.Expression {
   while (ts.isParenthesizedExpression(node)) node = node.expression;
   return node;
 }
+
+export function ownerOf(node: ts.Node) {
+  return ts.findAncestor(node, ts.isFunctionLike);
+}
+
+export function symbolOf(checker: ts.TypeChecker, node: ts.Node) {
+  return ts.isShorthandPropertyAssignment(node.parent)
+    ? checker.getShorthandAssignmentValueSymbol(node.parent)
+    : checker.getSymbolAtLocation(node);
+}
