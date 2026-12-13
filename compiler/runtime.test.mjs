@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-const root = path.resolve(import.meta.dirname, "../..");
+const root = path.resolve(import.meta.dirname, "..");
 const runtime = path.join(root, "v8/out/x64.release/runtime");
 
 test("runtime link excludes compiler implementations and the d8 shell", () => {

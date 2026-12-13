@@ -2,7 +2,7 @@
 set -euo pipefail
 
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-root="$(cd -- "$here/../.." && pwd)"
+root="$(cd -- "$here/.." && pwd)"
 d8="$root/v8/out/x64.release/d8"
 fixture="$root/benchmarks/milestone1/fixture"
 scratch="$(mktemp -d)"

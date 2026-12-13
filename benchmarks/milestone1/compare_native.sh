@@ -36,7 +36,7 @@ if [[ $# -gt 2 || ( $# -eq 2 && "$2" != "--compat" ) ]]; then
 fi
 if [[ "${2:-}" == "--compat" ]]; then compile=(--compat "${compile[@]}"); fi
 start_ns=$(date +%s%N)
-"$node" "$root/compiler/ts-hints/compile.mjs" "${compile[@]}" "$scratch/build" 2>"$scratch/log" || { cat "$scratch/log" >&2; exit 1; }
+"$node" "$root/compiler/compile.mjs" "${compile[@]}" "$scratch/build" 2>"$scratch/log" || { cat "$scratch/log" >&2; exit 1; }
 cat "$scratch/log" >&2
 case "${1:-}" in
   --wide) grep -q '^field-demand=100000001 parameters=2 results=2$' "$scratch/log" ;;

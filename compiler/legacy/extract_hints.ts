@@ -2,8 +2,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import type { ModuleIR } from "./ir.ts";
-import { compileUnit } from "./frontend.ts";
+import type { ModuleIR } from "../ir.ts";
+import { compileUnit } from "../frontend.ts";
 
 // Transitional lowering for the existing d8 reader. Never merge facts
 // from distinct declarations with the same debug name.

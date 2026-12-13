@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { compileUnit } from "./frontend.ts";
 import { encodeSites, generatedSites } from "./sites.ts";
 
-const d8 = fileURLToPath(new URL("../../v8/out/x64.release/d8", import.meta.url));
+const d8 = fileURLToPath(new URL("../v8/out/x64.release/d8", import.meta.url));
 
 test("bind sites in the selected closure, including after folding and type erasure", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-sites-"));

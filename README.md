@@ -20,7 +20,7 @@ Run these commands from the repository root. Use a new directory for `demo`.
 
 ```sh
 python3 scripts/build_runtime.py
-tools/node-v26.15.0-linux-x64/bin/node compiler/ts-hints/compile.mjs \
+tools/node-v26.15.0-linux-x64/bin/node compiler/compile.mjs \
   benchmarks/wide/fixture.ts --module run '[]' demo
 scripts/run_image.sh demo/app.tli '[1,0.25]'
 ```

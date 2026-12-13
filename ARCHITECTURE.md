@@ -323,7 +323,7 @@ the first. At control-flow joins preserve whether materialization already
 occurred. Invalidate cached field values across calls that may mutate them.
 When publication is unconditional, direct heap allocation may be cheaper.
 
-The [publication analysis](compiler/ts-hints/publication.ts) selects one
+The [publication analysis](compiler/publication.ts) selects one
 constant binding per function. It accepts a direct literal or a flat result
 from a private producer. It checks every use of the binding and its immutable
 aliases. A possible publisher must be a conditional call statement. Captures,
@@ -393,7 +393,7 @@ unknown callbacks and asynchronous suspension.
 
 ### Built-in effects and collection
 
-The [frontend summaries](compiler/ts-hints/builtins.ts) record conditional
+The [frontend summaries](compiler/builtins.ts) record conditional
 effects and source spans in `module.ir.json`. These are inputs for future
 escape analysis. A TypeScript library signature identifies a candidate.
 The optimizer must independently prove or guard every precondition.
@@ -427,7 +427,7 @@ TypeScript frontend responsible for predictions and source locations.
 
 ### Function specialization across calls
 
-The [summary solver](compiler/ts-hints/summaries.ts) propagates facts
+The [summary solver](compiler/summaries.ts) propagates facts
 from callee parameters to callers until no facts change. Transfers account
 for the individual call, including whether the caller discards an alias.
 The frontend joins result reads per caller and target. Escapes, writes
@@ -575,12 +575,12 @@ compiled module. Preserve scope, module initialization and exception semantics.
 
 ## Implementation checkpoints
 
-1. **Current prototype.** [The frontend](compiler/ts-hints/frontend.ts)
+1. **Current prototype.** [The frontend](compiler/frontend.ts)
    generates JS and a versioned source-level prediction table from one
-   checked TS program. [The driver](compiler/ts-hints/compile.ts) can link
+   checked TS program. [The driver](compiler/compile.ts) can link
    a standalone module without evaluating its statements or instantiate a
    trusted factory to discover its closures. It emits each target cold.
-2. **Bytecode binding in the prototype.** [The site mapper](compiler/ts-hints/sites.ts)
+2. **Bytecode binding in the prototype.** [The site mapper](compiler/sites.ts)
    matches exact TypeScript source-map segments to the emitted JS syntax tree.
    The end of a binary expression's left operand identifies its operator even
    when the operator has no map segment. The build driver passes a temporary
@@ -618,7 +618,7 @@ compiled module. Preserve scope, module initialization and exception semantics.
    only see feedback slots use a unique slot-to-offset mapping. Ambiguous
    slots or missing matches lose specialization. No sample values are read
    from the slots. Set `TURBOLIGHT_TRACE_HINTS=1` during compilation to inspect
-   bindings and missed JS positions. The [text adapter](compiler/ts-hints/extract_hints.ts)
+   bindings and missed JS positions. The [text adapter](compiler/legacy/extract_hints.ts)
    remains available for the older in-process comparison tests.
 3. **Standalone image.** One synchronous module can share state across
    native functions. Each has independent deoptimization metadata. Direct
@@ -636,8 +636,8 @@ compiled module. Preserve scope, module initialization and exception semantics.
    frames against Ignition. Cover alias identity, repeated publication,
    mutation, forced GC, exceptions, recursion and suspension.
 
-Run `bash compiler/ts-hints/verify_native_artifact.sh` for the process boundary.
-Use `verify_milestone1.sh` and `verify_outer_value.sh` in the same directory
+Run `bash compiler/verify_native_artifact.sh` for the process boundary.
+Use `compiler/legacy/verify_milestone1.sh` and `compiler/legacy/verify_outer_value.sh`
 for focused code-generation checks. Compare identical inputs and observable
 state against Ignition, warmed same-revision V8, Node and Bun. Report compiler
 and load time separately from first-call and warmed throughput. Check emitted
@@ -646,7 +646,7 @@ multiple independent runs before drawing performance conclusions.
 
 ## Application images
 
-The deployable file is `app.tli`. The [writer](compiler/ts-hints/image.ts)
+The deployable file is `app.tli`. The [writer](compiler/image.ts)
 and [reader](v8/src/compiler/turbolight-aot.cc) use the eight ASCII bytes
 `TLIMG001`, `TLIMG002` or `TLIMG003` followed by six common sections.
 Each section starts with a
@@ -953,20 +953,20 @@ There is no host event loop, timer service or module resolver.
 
 ## Checking the compiler frontend
 
-The [frontend](compiler/ts-hints/frontend.ts) and its [IR types](compiler/ts-hints/ir.ts)
+The [frontend](compiler/frontend.ts) and its [IR types](compiler/ir.ts)
 use strict TypeScript. The pinned Node.js runtime strips types when it
 loads the compiler. This step does not check types. Run the separate type
 check from the repository root with the local toolchain.
 
 ```sh
 (
-  cd compiler/ts-hints
-  ../../tools/bun-linux-x64/bun install --frozen-lockfile
-  ../../tools/bun-linux-x64/bun run typecheck
+  cd compiler
+  ../tools/bun-linux-x64/bun install --frozen-lockfile
+  ../tools/bun-linux-x64/bun run typecheck
 )
 ```
 
-The [compiler configuration](compiler/ts-hints/tsconfig.json) applies to the
+The [compiler configuration](compiler/tsconfig.json) applies to the
 frontend. The compiler checks application sources with the options in
 `compileUnit`. The two `.mjs` launchers preserve existing command lines.
 The compiler still emits JavaScript modules for V8.
@@ -974,13 +974,13 @@ The compiler still emits JavaScript modules for V8.
 ## Running the current compiler
 
 From the repository root with the patched d8 built, TypeScript installed
-under `compiler/ts-hints` and the local Node toolchain available, choose a new
+under `compiler` and the local Node toolchain available, choose a new
 output directory and run the following.
 
 ```sh
 python3 scripts/build_runtime.py
 node_bin=tools/node-v26.15.0-linux-x64/bin/node
-"$node_bin" compiler/ts-hints/compile.mjs benchmarks/milestone1/fixture.ts \
+"$node_bin" compiler/compile.mjs benchmarks/milestone1/fixture.ts \
   makeMilestoneFixture run '[1.25]' build-m1
 scripts/run_image.sh build-m1/app.tli '[1000,0.01]'
 ```
@@ -1003,7 +1003,7 @@ and initializing it. Use process wall time to include platform startup,
 snapshot file I/O and shutdown. Compare the profiles on the same input.
 
 ```sh
-"$node_bin" compiler/ts-hints/compile.mjs --explain benchmarks/intrinsics/fixture.ts \
+"$node_bin" compiler/compile.mjs --explain benchmarks/intrinsics/fixture.ts \
   --module run '[]' build-intrinsics
 scripts/run_image.sh --trace build-intrinsics/app.tli '[1000000,0.01]'
 bash benchmarks/milestone1/compare_native.sh --intrinsics
@@ -1014,7 +1014,7 @@ For native module initialization, specify a hoisted function export. This
 example also compiles `step` through the direct call in `run`.
 
 ```sh
-"$node_bin" compiler/ts-hints/compile.mjs benchmarks/module/fixture.ts --module run '[]' build-module
+"$node_bin" compiler/compile.mjs benchmarks/module/fixture.ts --module run '[]' build-module
 scripts/run_image.sh --trace build-module/app.tli '[1000000,0.01]'
 bash benchmarks/milestone1/compare_native.sh --module
 ```
@@ -1038,7 +1038,7 @@ currently covers direct calls between named declarations in one module.
 * `entry.aot` is retained for native serializer tests and inspection. The
   application image embeds a copy.
 
-Run `"$node_bin" --test compiler/ts-hints/*.test.mjs` to test prediction
+Run `"$node_bin" --test compiler/*.test.mjs` to test prediction
 collection, binding, image loading and deoptimization. Run `bash benchmarks/milestone1/compare_native.sh`
 to compare the same emitted module in three fresh processes per engine.
 First-call timing covers one million loop iterations after loading. Each

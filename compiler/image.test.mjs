@@ -10,7 +10,7 @@ import { encodeSites } from "./sites.ts";
 import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const root = path.resolve(here, "../..");
+const root = path.resolve(here, "..");
 const host = path.join(root, "v8/out/x64.release/runtime/tlcompile");
 const frozenEnv = { ...process.env, TURBOLIGHT_FROZEN: "1" };
 const flags = ["--no-sparkplug", "--no-maglev", "--no-turbofan",
