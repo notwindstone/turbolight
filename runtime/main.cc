@@ -9,6 +9,7 @@
 #include "include/libplatform/libplatform.h"
 #include "include/v8.h"
 #include "src/compiler/turbolight-module.h"
+#include "src/heap/heap.h"
 #include "src/objects/deoptimization-data-inl.h"
 #include "src/objects/bytecode-array-inl.h"
 
@@ -82,6 +83,12 @@ bool Run(Local<Context> context, int argc, char** argv, bool trace,
       if (!args.As<Array>()->Get(context, j).ToLocal(&values[j])) return false;
     }
     Local<Value> result;
+    // A bump-pointer delta is meaningful only within one allocation area.
+    // Sample outside the timer. Never infer zero from a GC or a refill.
+    auto& area = engine->isolate_data()->new_allocation_info();
+    auto epoch = engine->heap()->gc_count();
+    auto top = trace ? area.top() : 0;
+    auto limit = trace ? area.limit() : 0;
     auto before = Clock::now();
     if (!entry->Call(context, instance, static_cast<int>(values.size()),
                      values.data()).ToLocal(&result)) return false;
@@ -102,6 +109,12 @@ bool Run(Local<Context> context, int argc, char** argv, bool trace,
     if (trace) {
       auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
           Clock::now() - before).count();
+      if (top && limit == area.limit() && area.top() >= top &&
+          engine->heap()->gc_count() == epoch) {
+        std::fprintf(stderr, "young_bytes=%zu\n", static_cast<size_t>(area.top() - top));
+      } else {
+        std::fprintf(stderr, "young_bytes=unknown\n");
+      }
       auto code = fn->shared()->GetBytecodeArray(engine);
       bool same = original.size() == static_cast<size_t>(code->length());
       for (int j = 0; same && j < code->length(); ++j) {

@@ -1180,3 +1180,190 @@ test("the site reader rejects ambiguous and invalid writeback indices", t => {
     { ...leaf, writebacks: [] },
   ]);
 });
+
+test("conditional publication preserves aliases across both joins and forced GC", t => {
+  const { image, diagnostics } = compileFixture(t, `
+    type Point = { x: number, tag: string };
+    export function run(x: number, first: boolean, second: boolean, send: (p: Point) => void) {
+      const p = { x, tag: "initial" };
+      const alias = p;
+      p.x += 1;
+      if (first) send(p);
+      alias.x += 2;
+      if (second) send(alias);
+      return p.x + "," + alias.tag;
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.equal(diagnostics.match(/materialize-before-call=/g)?.length, 2, diagnostics);
+  enableGcForImage(image);
+  const output = execFileSync(host, [...flags, "--expose-gc", "-e", `
+    const app = Turbolight.loadImage(arguments[0]);
+    const history = new Set();
+    for (const mask of [0, 1, 2, 3, 3]) {
+      let saved, calls = 0;
+      const result = app.run(4, !!(mask & 1), !!(mask & 2), p => {
+        if (saved && saved !== p || !saved && history.has(p)) throw Error("wrong identity");
+        history.add(p);
+        saved = p;
+        gc();
+        p.x *= 2;
+        p.tag = "call" + ++calls;
+      });
+      print(result, calls, saved?.x, Turbolight.isOptimized(app.run));
+    }
+  `, "--", image], { env: frozenEnv, encoding: "utf8" });
+  assert.equal(output, "7,initial 0 undefined true\n12,call1 1 12 true\n14,call1 1 14 true\n" +
+    "24,call2 2 24 true\n24,call2 2 24 true\n");
+});
+
+test("separate native borrowers and their owner deopt together without replay", t => {
+  const { image, run, diagnostics } = compileFixture(t, `
+    type P = {x:number};
+    let count = 0;
+    let saved: P | undefined;
+    export function leaf(p: P, n: number) {
+      saved = p;
+      count++;
+      const delta = n * 2;
+      p.x += delta;
+      return p;
+    }
+    export function relay(p: P, n: number) {
+      const r = leaf(p, n);
+      count++;
+      return r;
+    }
+    export function run(n: number, publish: boolean) {
+      const p = {x: 4};
+      const alias = p;
+      if (publish) relay(p, n);
+      return count + "," + alias.x + "," + (saved === alias);
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /materialize-before-call=/);
+  const result = run("[2,true]", '["3",true]', "[4,true]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "2,8,true\n4,10,true\n6,12,true\n");
+  assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
+  const output = execFileSync(host, [...flags, "-e", `
+    const a = Turbolight.loadImage(arguments[0]);
+    for (const n of [2, "3", 4]) print(a.run(n, true),
+      ...[a.run, a.relay, a.leaf].map(f => Turbolight.isOptimized(f)));
+  `, "--", image], { env: frozenEnv, encoding: "utf8" });
+  assert.equal(output, "2,8,true true true true\n4,10,true false false false\n6,12,true false false false\n");
+});
+
+test("a guard after publication resumes with the published identity", t => {
+  const { diagnostics, run } = compileFixture(t, `
+    type P = {x:number};
+    let first: P | undefined;
+    let log = "";
+    export function send(p: P) {
+      log += first === p ? "same" : "new";
+      first = p;
+      p.x += 1;
+    }
+    export function run(n: number, publish: boolean) {
+      const p = {x: 5};
+      const alias = p;
+      if (publish) send(p);
+      const delta = n * 2;
+      if (publish) send(alias);
+      return log + "," + (p.x + delta);
+    }
+  `, "--module", "run", ["--no-inline", "--explain"]);
+  assert.match(diagnostics, /materialize-before-call=/);
+  for (const [arg, expected] of [['["3",true]', "newsame,13"], ['["3",false]', ",11"]]) {
+    const result = run(arg);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, expected + "\n");
+    assert.match(result.stderr, /native=0 feedback=0 unchanged=1/);
+  }
+});
+
+test("an exception after coordinated deopt reaches the original catch once", t => {
+  const { run } = compileFixture(t, `
+    type P = {x:number};
+    let count = 0;
+    export function fail(p: P, n: number) {
+      count++;
+      p.x += n * 2;
+      throw p;
+    }
+    export function relay(p: P, n: number) { fail(p, n); }
+    export function run(n: number) {
+      const p = {x: 4};
+      try { relay(p, n); } catch (e) { return count + "," + (p === e) + "," + p.x; }
+      return "unreachable";
+    }
+  `, "--module", "run", ["--no-inline"]);
+  const result = run('["3"]', "[4]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "1,true,10\n2,true,12\n");
+});
+
+test("zero, one or two publications allocate zero, one or one young objects", t => {
+  const { run } = compileFixture(t, `
+    type P = {x:number, y:number};
+    let old: P | undefined;
+    export function send(p:P) { old = p; }
+    export function run(n:number, a:boolean, b:boolean) {
+      let total = 0;
+      for (let i = 0; i < n; ++i) {
+        const p = {x:i, y:2};
+        const alias = p;
+        if (a) send(alias);
+        if (b) send(p);
+        total += alias.y;
+      }
+      return total;
+    }
+  `, "--module", "run", ["--no-inline"]);
+  const result = run("[1000,false,false]", "[1000,true,false]", "[1000,false,true]",
+                     "[1000,true,true]", "[100000,false,false]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "2000\n2000\n2000\n2000\n200000\n");
+  assert.equal(result.stderr.match(/native=1 feedback=0 unchanged=1/g)?.length, 5);
+  // One x64 object with compressed pointers has a 12-byte header and two slots.
+  const bytes = [...result.stderr.matchAll(/young_bytes=(\w+)/g)].map(m => m[1]);
+  assert.deepEqual(bytes, ["0", "20000", "20000", "20000", "0"]);
+});
+
+test("deferred separate results preserve the current double fields at publication", t => {
+  const { diagnostics, run } = compileFixture(t, `
+    type P = {x:number, y:number};
+    let saved: P | undefined;
+    export function make(x:number) { return {x, y:x + 0.5}; }
+    export function send(p:P) {
+      if (saved && saved !== p) throw Error("duplicate");
+      saved = p;
+      p.x += p.y;
+    }
+    export function run(x:number, yes:boolean) {
+      saved = undefined;
+      const p = make(x);
+      const q = p;
+      q.x += 1;
+      if (yes) send(p);
+      if (yes) send(q);
+      return p.x;
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /unboxed-call=make/);
+  assert.equal(diagnostics.match(/materialize-before-call=/g)?.length, 2, diagnostics);
+  const result = run("[2,false]", "[3,true]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "3\n11\n");
+});
+
+test("a scalar-only guard failure leaves the unrelated native caller installed", t => {
+  const { run } = compileFixture(t, `
+    let calls = 0;
+    export function leaf(x:number) { ++calls; return x * 2; }
+    export function run(x:number) { return leaf(x); }
+  `, "--module", "run", ["--no-inline"]);
+  const result = run('["4"]', "[3]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "8\n6\n");
+  assert.equal(result.stderr.match(/native=1 feedback=0 unchanged=1/g)?.length, 2);
+});

@@ -73,6 +73,7 @@ export interface FunctionIR extends Located {
   aggregateLeaf?: AggregateLeaf;
   mutationLeaf?: Writeback & { inputs: string; outputs: string; paths: string[][]; program: Program };
   pathLeaf?: { inputs: string; outputs: "D"; paths: string[][]; program: Program };
+  deferredResult?: Span;
   resultDemand?: { caller: string; mask: string }[];
 }
 
@@ -82,6 +83,7 @@ export type Allocation = Located & Summary & {
   entry?: string;
   unboxed?: boolean;
   argumentObjects?: number[];
+  deferred?: boolean;
 } & (
   | { caller?: never; reason: string }
   | { caller: string; target: string; fields: string[]; call: Span } & (

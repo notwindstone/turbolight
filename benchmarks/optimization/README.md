@@ -16,6 +16,7 @@ stages of dead-field elimination in one round.
 | [returns](../returns/fixture.ts) | A helper returns two numbers in separate registers. |
 | [wide](../wide/fixture.ts) | The caller reads two of nine result fields. |
 | [nested](../nested/fixture.ts) | The caller reads two fields of a nested result. |
+| [publication](../publication/fixture.ts) | Two conditional calls can publish the same object. Most iterations skip both calls. |
 | [mutation](../mutation/fixture.ts) | A helper writes through a child alias. The caller reads the result through another reference. |
 | [composition](../composition/fixture.ts) | A conditional transform connects a producer and a consumer. |
 | [paths](../paths/fixture.ts) | A separate helper reads two fields of a nested result. |
@@ -38,3 +39,8 @@ It then reports the median across three fresh processes by default.
 
 Execution times exclude compilation, process startup and image load.
 The suite reports build time and image size separately.
+
+The publication regression test uses the runner's `young_bytes` trace.
+It checks all four combinations of the two conditions. A second publication
+must reuse the same object. The test also checks that the loop allocates
+no young objects when it skips both calls.

@@ -101,14 +101,14 @@ compiled native frames requires the additional machinery below.
 | 4 | Nested virtual objects and dead-field elimination | Implemented for fixed trees and closed numeric consumers |
 | 5 | Composition through several independently compiled functions | Implemented for chains of closed numeric transforms |
 | 6 | Interprocedural mutation and alias analysis | Implemented for guarded numeric updates and immutable aliases |
-| 7 | Deferred materialization and coordinated deoptimization of affected frames | Deferred |
+| 7 | Deferred materialization and coordinated deoptimization of affected frames | Implemented for conditional publication and shared heap identities |
 | 8 | Local, caller and ancestor stack allocation of objects | Deferred |
 
 A stack argument slot in priority 3 carries a value. A stack object in
 priority 8 has an address, identity, lifetime and GC obligations. Keep these
 decisions separate.
 
-Priority 7 is next. The [Turboshaft optimization plan](#turboshaft-optimization-plan)
+Priority 8 is next. The [Turboshaft optimization plan](#turboshaft-optimization-plan)
 uses its field analysis to specialize calls across function boundaries.
 
 ### Logical objects in the frontend
@@ -323,11 +323,56 @@ the first. At control-flow joins preserve whether materialization already
 occurred. Invalidate cached field values across calls that may mutate them.
 When publication is unconditional, direct heap allocation may be cheaper.
 
+The [publication analysis](compiler/ts-hints/publication.ts) selects one
+constant binding per function. It accepts a direct literal or a flat result
+from a private producer. It checks every use of the binding and its immutable
+aliases. A possible publisher must be a conditional call statement. Captures,
+dynamic scope, generators, async functions, local exception handlers and
+untracked uses retain ordinary allocation. A loop-local candidate must die
+before the backedge. The pass limits code growth to one candidate, one loop
+and a function body of at most 8,192 source characters.
+
+The site binder checks the literal or direct call against the original
+bytecode. The graph builder keeps separate continuations before and after
+publication. A join between virtual and real objects would force both paths
+to allocate. Instead, each bytecode has at most two versions. On a first
+ordinary call, the builder guards the layout, copies the current fields,
+redirects every live register alias and passes the new identity to the call.
+This includes the call's lazy frame state. Later calls use the same object.
+Both paths rejoin at the loop latch. An earlier failed guard uses normal V8
+frame translation to reconstruct the virtual identity and its aliases.
+
+Use `--explain` to see each possible first publication as
+`materialize-before-call`. These are static sites. Use the runner's
+`--trace` option to measure `young_bytes` per call. This is the change in
+the young allocation pointer, including any result boxing. A collection or
+allocation area change yields `unknown`. This counter cannot prove the
+absence of old-generation or external allocations.
+
 ### Coordinated deoptimization
 
 **Deoptimize all affected native frames together.** If `transform` fails
 a guard while using `main`'s point, letting Ignition update a heap copy
 while `main` resumes with stale stack fields would violate JS semantics.
+
+**Current calling conventions.** A private arithmetic helper has no safepoints
+or independent bailout. Its caller owns the guards, live values and recovery
+graph. Inlined frames share V8's translation and materialization table.
+Every ordinary JS call receives a GC-visible object before it can suspend.
+This object provides the shared identity for all physical frames.
+
+On an invalidating eager bailout, the runtime inspects the reconstructed
+frames and suspended callers from the same module. An object in a formal
+argument slot conservatively indicates a possible borrow. The runtime
+includes the caller and repeats the check for forwarding frames. It marks
+the affected code and V8 patches the suspended return addresses together
+before any JS resumes. The current frame enters Ignition immediately.
+Suspended frames reconstruct at their lazy deopt continuations on return
+or exception. None can execute stale native code. This can invalidate
+unrelated code with object arguments. Scalar-only calls can stay native.
+The loader resolves catch scopes from the bytecode constant pool.
+
+**Before sharing raw stack storage**, extend this protocol as follows.
 
 1. Record ownership, live aliases, field locations and interpreter
    continuations at guards and suspended call sites. Find the full set of

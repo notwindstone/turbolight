@@ -1,3 +1,4 @@
+import { conditionalPublication } from "./publication.ts";
 import { pathProgram } from "./paths.ts";
 import ts from "typescript";
 import { merge, SummaryGraph } from "./summaries.ts";
@@ -342,11 +343,17 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
     }
   }
 
+  const versioned = new Set<FunctionBody>();
   ir.allocations = allocations.map(({ node, fn, info }): Allocation => {
     const object = objects.lookup(node);
     objects.recordUses(node, info);
     const result = { span: span(node), ...(object && { object: object.id }), ...report(info) };
     const skip = (reason: string) => ({ ...result, reason });
+    if (object && hasBody(fn) && !versioned.has(fn) &&
+        conditionalPublication(fn, node, at(ir.virtualObjects.shapes, object.shape).keys, info)) {
+      versioned.add(fn);
+      return { ...result, deferred: true, reason: "conditional-publication" };
+    }
     // A mutation plan uses real object nodes and rechecks current maps at
     // every call, so further uses and escaping aliases are permitted.
     if (object && info.edges.some(e => e.target.mutationLeaf && e.index === 0 && !e.prefix)) {
@@ -424,4 +431,18 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
     }
     return { ...result, ...(program && { program }), ...boundary };
   });
+
+  for (const [call, info] of resultUses) {
+    const fn = owner(call);
+    const decl = symbol(call.expression)?.valueDeclaration;
+    if (!hasBody(fn) || !hasBody(decl) || versioned.has(fn)) continue;
+    const target = declarations.get(decl);
+    const caller = declarations.get(fn);
+    const leaf = target?.aggregateLeaf ?? target?.numericLeaf;
+    if (!caller || !leaf?.result || ("tree" in leaf && leaf.tree)) continue;
+    if (conditionalPublication(fn, call, leaf.result.fields, info)) {
+      caller.deferredResult = span(call);
+      versioned.add(fn);
+    }
+  }
 }

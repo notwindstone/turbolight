@@ -44,11 +44,16 @@ and [numeric field updates](benchmarks/mutation/fixture.ts).
 If two variables refer to the same object, both see the changes.
 A getter, a setter, or a change to the object layout can cause a return to the interpreter.
 
+In the [conditional call example](benchmarks/publication/fixture.ts), Turbolight
+can delay object allocation until the first call that needs the object.
+Both calls receive the same object if both conditions are true.
+If a type check fails, affected functions can resume in the interpreter.
+
 ## Next steps
 
-1. Delay object allocation until the program needs the object.
-2. Restore all affected function calls together when execution returns to the interpreter.
-3. Use stack memory for objects with a known lifetime.
+1. Use stack memory for objects with a known lifetime.
+2. Let a caller reserve this memory for an object that a function returns.
+3. Extend this method to earlier callers when the compiler can prove the lifetime.
 
 The [Turboshaft plan](ARCHITECTURE.md#turboshaft-optimization-plan) also covers
 specialized functions and faster loops. For example, one processor instruction

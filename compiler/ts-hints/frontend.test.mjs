@@ -278,3 +278,17 @@ test("summaries retain the path to a mutated child and bound recursive paths", t
   for (const name of ["unsafe", "capture", "unknown", "recurse"])
     assert.equal(fn(name).mutationLeaf, undefined);
 });
+
+test("conditional publication declines untracked identities and unbounded continuations", t => {
+  const { ir } = compileUnit(source(t, `
+    declare function send(p:{x:number}):void;
+    export function safe(x:number) { const p = {x}; if (x) send(p); return p.x; }
+    export function always(x:number) { const p = {x}; send(p); return p.x; }
+    export function closure(x:number) { const p = {x}; if (x) send(p); return () => p; }
+    export function leak(x:number) { const p = {x}; if (x) send(p); return p; }
+    export function loop(x:number) { const p = {x}; while (x--) { if (x) send(p); } }
+    export function handlers(x:number) { const p = {x}; try { if (x) send(p); } finally { x++; } }
+    export async function suspend(x:number) { const p = {x}; if (x) send(p); await x; return p.x; }
+  `));
+  assert.deepEqual(ir.allocations.map(a => !!a.deferred), [true, false, false, false, false, false, false]);
+});

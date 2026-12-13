@@ -361,7 +361,7 @@ index 93f22899..4ea7376a 100644
        int const num_gp_parameters = ParamField::decode(param_counts);
        int const num_fp_parameters = FPParamField::decode(param_counts);
 diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
-index 2e589c6d..c0e429db 100644
+index 2e589c6d..86ceebc4 100644
 --- a/src/compiler/bytecode-graph-builder.cc
 +++ b/src/compiler/bytecode-graph-builder.cc
 @@ -5,7 +5,10 @@
@@ -395,7 +395,28 @@ index 2e589c6d..c0e429db 100644
  #include "src/interpreter/bytecode-array-iterator.h"
  #include "src/interpreter/bytecode-flags-and-tokens.h"
  #include "src/interpreter/bytecode-register.h"
-@@ -542,6 +551,126 @@ class BytecodeGraphBuilder {
+@@ -73,6 +82,7 @@ class BytecodeGraphBuilder {
+   void AdvanceIteratorsTo(int bytecode_offset);
+ 
+   void VisitSingleBytecode();
++  void EmitInstruction();
+   void VisitBytecodes();
+ 
+   void AddBytecodePositionDecorator();
+@@ -494,6 +504,12 @@ class BytecodeGraphBuilder {
+   // values from all predecessors of the merge in question. They are indexed by
+   // the bytecode offset
+   ZoneMap<int, Environment*> merge_environments_;
++  // A virtual and a published identity must never meet at a tagged phi.
++  // Keep at most two continuations, regardless of the number of publishers.
++  ZoneMap<int, Environment*> published_merges_;
++  Environment* published_fallthrough_ = nullptr;
++  bool published_ = false;
++  Node* deferred_ = nullptr;
+ 
+   // Generator merge environments are snapshots of the current resume
+   // environment, tracing back through loop headers to the resume switch of a
+@@ -542,6 +558,126 @@ class BytecodeGraphBuilder {
  
    ObserveNodeInfo const observe_node_info_;
  
@@ -522,7 +543,73 @@ index 2e589c6d..c0e429db 100644
    static constexpr int kBinaryOperationHintIndex = 1;
    static constexpr int kCompareOperationHintIndex = 1;
    static constexpr int kCountOperationHintIndex = 0;
-@@ -1521,6 +1650,31 @@ void BytecodeGraphBuilder::VisitBytecodes() {
+@@ -602,6 +738,11 @@ class BytecodeGraphBuilder::Environment : public ZoneObject {
+   void SetContext(Node* new_context) { context_ = new_context; }
+ 
+   Environment* Copy();
++  void RedirectAliases(Node* from, Node* to) {
++    for (Node*& value : values_) {
++      if (value == from) value = to;
++    }
++  }
+   void Merge(Environment* other, const BytecodeLivenessState* liveness);
+ 
+   void FillWithOsrValues();
+@@ -1098,6 +1239,7 @@ BytecodeGraphBuilder::BytecodeGraphBuilder(
+       skip_first_stack_and_tierup_check_(
+           flags & BytecodeGraphBuilderFlag::kSkipFirstStackAndTierupCheck),
+       merge_environments_(local_zone),
++      published_merges_(local_zone),
+       generator_merge_environments_(local_zone),
+       cached_parameters_(local_zone),
+       exception_handlers_(local_zone),
+@@ -1482,17 +1624,42 @@ void BytecodeGraphBuilder::VisitSingleBytecode() {
+             current_offset);
+   SwitchToMergeEnvironment(current_offset);
+ 
++  if (published_fallthrough_ || published_merges_.count(current_offset)) {
++    Environment* original = environment();
++    published_ = true;
++    set_environment(published_fallthrough_);
++    SwitchToMergeEnvironment(current_offset);
++    mark_as_needing_eager_checkpoint(true);
++    // The frontend requires a loop-local binding that dies at the latch.
++    // Rejoin before emitting the single backedge of the original loop.
++    if (bytecode_iterator().current_bytecode() == interpreter::Bytecode::kJumpLoop) {
++      if (original) {
++        NewMerge();
++        environment()->Merge(original, bytecode_analysis().GetInLivenessFor(current_offset));
++      }
++      published_fallthrough_ = nullptr;
++    } else {
++      EmitInstruction();
++      published_fallthrough_ = environment();
++      set_environment(original);
++    }
++    published_ = false;
++    mark_as_needing_eager_checkpoint(true);
++  }
+   if (environment() != nullptr) {
+     BuildLoopHeaderEnvironment(current_offset);
++    EmitInstruction();
++  }
++}
+ 
+-    switch (bytecode_iterator().current_bytecode()) {
++void BytecodeGraphBuilder::EmitInstruction() {
++  switch (bytecode_iterator().current_bytecode()) {
+ #define BYTECODE_CASE(name, ...)       \
+   case interpreter::Bytecode::k##name: \
+     Visit##name();                     \
+     break;
+-      BYTECODE_LIST(BYTECODE_CASE, BYTECODE_CASE)
++    BYTECODE_LIST(BYTECODE_CASE, BYTECODE_CASE)
+ #undef BYTECODE_CASE
+-    }
+   }
+ }
+ 
+@@ -1521,6 +1688,31 @@ void BytecodeGraphBuilder::VisitBytecodes() {
      AdvanceToOsrEntryAndPeelLoops();
    } else {
      BuildFunctionEntryStackCheck();
@@ -554,7 +641,7 @@ index 2e589c6d..c0e429db 100644
    }
  
    for (; !bytecode_iterator().done(); bytecode_iterator().Advance()) {
-@@ -1629,6 +1783,17 @@ Node* BytecodeGraphBuilder::BuildLoadGlobal(NameRef name,
+@@ -1629,6 +1821,17 @@ Node* BytecodeGraphBuilder::BuildLoadGlobal(NameRef name,
  void BytecodeGraphBuilder::VisitLdaGlobal() {
    PrepareEagerCheckpoint();
    NameRef name = MakeRefForConstantPoolOperand<Name>(0);
@@ -572,7 +659,7 @@ index 2e589c6d..c0e429db 100644
    uint32_t feedback_slot_index = bytecode_iterator().GetFeedbackSlotOperand(1);
    Node* node =
        BuildLoadGlobal(name, feedback_slot_index, TypeofMode::kNotInside);
-@@ -2105,11 +2270,26 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
+@@ -2105,11 +2308,26 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
    Node* object =
        environment()->LookupRegister(bytecode_iterator().GetRegisterOperand(0));
    NameRef name = MakeRefForConstantPoolOperand<Name>(1);
@@ -600,7 +687,7 @@ index 2e589c6d..c0e429db 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2199,6 +2379,36 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+@@ -2199,6 +2417,36 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
    NameRef name = MakeRefForConstantPoolOperand<Name>(1);
    FeedbackSource feedback = CreateFeedbackSourceForOperand(2);
  
@@ -637,7 +724,7 @@ index 2e589c6d..c0e429db 100644
    const Operator* op;
    if (store_mode == NamedStoreMode::kDefineOwn) {
      DCHECK_EQ(FeedbackSlotKind::kDefineNamedOwn,
-@@ -2218,7 +2428,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+@@ -2218,7 +2466,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
    }
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -653,7 +740,7 @@ index 2e589c6d..c0e429db 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2571,11 +2788,53 @@ void BytecodeGraphBuilder::VisitCreateObjectLiteral() {
+@@ -2571,11 +2826,58 @@ void BytecodeGraphBuilder::VisitCreateObjectLiteral() {
    int literal_flags =
        interpreter::CreateObjectLiteralFlags::FlagsBits::decode(bytecode_flags);
    int number_of_properties = constant_properties.boilerplate_properties_count();
@@ -670,6 +757,11 @@ index 2e589c6d..c0e429db 100644
 +  if (literal_sites && broker()->IsMainThread() &&
 +      literal_sites->argument_literals.contains(bytecode_iterator().current_offset())) {
 +    if (Node* object = BuildArgumentObject(constant_properties.object(), literal_flags, 0)) {
++      if (!osr_ && !deferred_ && literal_sites == TurbolightSites::current &&
++          literal_sites->offsets.contains(bytecode_iterator().current_offset()) &&
++          literal_sites->offsets.at(bytecode_iterator().current_offset()) == "deferred") {
++        deferred_ = object;
++      }
 +      environment()->BindAccumulator(object);
 +      return;
 +    }
@@ -707,7 +799,7 @@ index 2e589c6d..c0e429db 100644
    environment()->BindAccumulator(literal, Environment::kAttachFrameState);
  }
  
-@@ -2640,6 +2899,435 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
+@@ -2640,6 +2942,442 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
    return all;
  }
  
@@ -1068,7 +1160,14 @@ index 2e589c6d..c0e429db 100644
 +                << callee.owner->DebugNameCStr().get() << std::endl;
 +    }
 +  } else if (plan->result_literal_pos) {
-+    environment()->BindAccumulator(BuildAggregateResult(call, result_map, *plan, inputs));
++    Node* result = BuildAggregateResult(call, result_map, *plan, inputs);
++    environment()->BindAccumulator(result);
++    auto marker = sites.offsets.find(bytecode_iterator().current_offset());
++    if (!osr_ && !deferred_ && plan->tree.empty() &&
++        *sites.owner == *shared_info_.object() && marker != sites.offsets.end() &&
++        marker->second == "defer-result") {
++      deferred_ = result;
++    }
 +  } else if (plan->outputs == "T") {
 +    environment()->BindAccumulator(call);
 +  } else {
@@ -1143,7 +1242,7 @@ index 2e589c6d..c0e429db 100644
  void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
                                       Node* const* args, size_t arg_count,
                                       FeedbackSource feedback) {
-@@ -2650,6 +3338,42 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+@@ -2650,6 +3388,42 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
  
    CallFrequency frequency = ComputeCallFrequency(feedback);
    SpeculationMode speculation_mode = GetSpeculationMode(feedback);
@@ -1186,7 +1285,7 @@ index 2e589c6d..c0e429db 100644
    CallFeedbackRelation call_feedback_relation =
        ComputeCallFeedbackRelation(feedback);
    const Operator* op =
-@@ -2657,7 +3381,34 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+@@ -2657,8 +3431,73 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
                           speculation_mode, call_feedback_relation);
    DCHECK(IrOpcode::IsFeedbackCollectingOpcode(op->opcode()));
  
@@ -1216,12 +1315,51 @@ index 2e589c6d..c0e429db 100644
 +      break;
 +    }
 +  }
++  // Private scalar calls above never publish. Only an ordinary call needs
++  // a heap identity. Keep the original creation and stores in frame states
++  // up to this point so an earlier guard failure needs no special handling.
++  std::vector<Node*> redirected;
++  if (deferred_ && !published_ &&
++      std::find(args, args + arg_count, deferred_) != args + arg_count) {
++    const auto* sites = TurbolightSites::current;
++    auto layout = sites->result_maps.at(deferred_);
++    MapRef map = MakeRef(broker(), *layout);
++    // A prior JS store may have generalized a double field. Bail out with
++    // the original object before reading any representation-specific slot.
++    NewNode(simplified()->CheckMaps(CheckMapsFlag::kNone, ZoneRefSet<Map>(map)),
++            deferred_);
++    std::vector<Node*> fields;
++    for (int i = 0; i < map.NumberOfOwnDescriptors(); ++i) {
++      auto access = AccessBuilder::ForJSObjectInObjectProperty(map, i);
++      access.type = Type::Any();
++      Node* field = NewNode(simplified()->LoadField(access), deferred_);
++      if (map.GetPropertyDetails(broker(), InternalIndex(i)).representation().IsDouble()) {
++        field = NewNode(simplified()->LoadField(AccessBuilder::ForHeapNumberValue()), field);
++      }
++      fields.push_back(field);
++    }
++    Node* identity = AllocateAggregate(layout, fields);
++    environment()->RedirectAliases(deferred_, identity);
++    redirected.assign(args, args + arg_count);
++    std::replace(redirected.begin(), redirected.end(), deferred_, identity);
++    args = redirected.data();
++    if (std::getenv("TURBOLIGHT_EXPLAIN")) {
++      std::cerr << "materialize-before-call=" << bytecode_iterator().current_offset()
++                << " fields=" << fields.size() << std::endl;
++    }
++  }
    Node* node = MakeNode(op, static_cast<int>(arg_count), args);
 +  if (expected) node->ReplaceInput(JSCallNode::TargetIndex(), expected);
    environment()->BindAccumulator(node, Environment::kAttachFrameState);
++  if (!redirected.empty()) {
++    published_ = true;
++    MergeIntoSuccessorEnvironment(bytecode_iterator().next_offset());
++    published_ = false;
++  }
  }
  
-@@ -3260,9 +4011,10 @@ void BytecodeGraphBuilder::VisitNegate() {
+ Node* const* BytecodeGraphBuilder::ProcessCallVarArgs(
+@@ -3260,9 +4099,10 @@ void BytecodeGraphBuilder::VisitNegate() {
  }
  
  void BytecodeGraphBuilder::VisitAdd() {
@@ -1234,7 +1372,7 @@ index 2e589c6d..c0e429db 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Add(hint));
  }
  
-@@ -3289,23 +4041,26 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
+@@ -3289,23 +4129,26 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
  }
  
  void BytecodeGraphBuilder::VisitSub() {
@@ -1267,7 +1405,7 @@ index 2e589c6d..c0e429db 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Divide(hint));
  }
  
-@@ -3389,30 +4144,34 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
+@@ -3389,30 +4232,34 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitAddSmi() {
@@ -1310,7 +1448,7 @@ index 2e589c6d..c0e429db 100644
    BuildBinarySmiOpWithEmbeddedFeedback(javascript()->Divide(hint));
  }
  
-@@ -3614,30 +4373,34 @@ void BytecodeGraphBuilder::VisitTestEqualStrict() {
+@@ -3614,30 +4461,34 @@ void BytecodeGraphBuilder::VisitTestEqualStrict() {
  }
  
  void BytecodeGraphBuilder::VisitTestLessThan() {
@@ -1353,6 +1491,28 @@ index 2e589c6d..c0e429db 100644
    BuildCompareOpWithEmbeddedFeedback(
        javascript()->GreaterThanOrEqual(type_hint));
  }
+@@ -4225,8 +5076,9 @@ void BytecodeGraphBuilder::VisitIllegal() {
+ }
+ 
+ void BytecodeGraphBuilder::SwitchToMergeEnvironment(int current_offset) {
+-  auto it = merge_environments_.find(current_offset);
+-  if (it != merge_environments_.end()) {
++  auto& merges = published_ ? published_merges_ : merge_environments_;
++  auto it = merges.find(current_offset);
++  if (it != merges.end()) {
+     mark_as_needing_eager_checkpoint(true);
+     if (environment() != nullptr) {
+       it->second->Merge(environment(),
+@@ -4290,7 +5142,8 @@ void BytecodeGraphBuilder::MergeIntoSuccessorEnvironment(int target_offset) {
+     PrepareEagerCheckpoint();
+   }
+   BuildLoopExitsForBranch(target_offset);
+-  Environment*& merge_environment = merge_environments_[target_offset];
++  auto& merges = published_ ? published_merges_ : merge_environments_;
++  Environment*& merge_environment = merges[target_offset];
+ 
+   if (merge_environment == nullptr) {
+     // Append merge nodes to the environment. We may merge here with another
 diff --git a/src/compiler/compilation-dependencies.cc b/src/compiler/compilation-dependencies.cc
 index 514f6b79..586876ee 100644
 --- a/src/compiler/compilation-dependencies.cc
@@ -2032,10 +2192,10 @@ index ce2d91e3..b7cfc53f 100644
        case IrOpcode::kArgumentsLengthState:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..da024bab
+index 00000000..05ac287f
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,2421 @@
+@@ -0,0 +1,2454 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2518,7 +2678,12 @@ index 00000000..da024bab
 +      auto prediction = predictions.find(pos);
 +      if (prediction != predictions.end()) expected = prediction->second;
 +    }
-+    const bool argument = literal && expected.starts_with("argument:");
++    if (expected == "defer-result" && Bytecodes::IsCallOrConstruct(bc)) {
++      sites->offsets.emplace(offset, expected);
++      continue;
++    }
++    const bool deferred = literal && expected.starts_with("deferred:");
++    const bool argument = deferred || (literal && expected.starts_with("argument:"));
 +    if (argument) expected.replace(0, 9, "literal:");
 +    if (expected.empty() && !define) continue;
 +    std::string op;
@@ -2609,7 +2774,7 @@ index 00000000..da024bab
 +      }
 +    }
 +    if (argument) sites->argument_literals.insert(offset);
-+    sites->offsets.emplace(offset, op);
++    sites->offsets.emplace(offset, deferred ? "deferred" : op);
 +  }
 +  for (const auto& [pos, plan] : table.scalar_calls[shared->EndPosition()]) {
 +    auto bound = position_offsets.find(pos);
@@ -2670,6 +2835,8 @@ index 00000000..da024bab
 +  kExportLiteralBoilerplate,
 +  kFunctionScope,
 +  kFunctionContextMap,
++  kCatchContextMap,
++  kCatchScope,
 +
 +};
 +
@@ -2947,6 +3114,19 @@ index 00000000..da024bab
 +  // Interpreted frame translations reference the target in the literal array.
 +  // A local accessor can capture the object whose mutation is guarded.
 +  // Resolve its enclosing function context from the loaded bytecode.
++  if (obj == isolate->native_context()->catch_context_map()) {
++    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kCatchContextMap));
++    return true;
++  }
++  if (IsScopeInfo(obj) && Cast<ScopeInfo>(obj)->scope_type() == CATCH_SCOPE) {
++    auto pool = function->shared()->GetBytecodeArray(isolate)->constant_pool();
++    for (uint32_t i = 0; i < pool->length().value(); ++i) {
++      if (pool->get(i) != obj) continue;
++      w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kCatchScope));
++      w->WriteU32(i);
++      return true;
++    }
++  }
 +  if (obj == isolate->native_context()->function_context_map()) {
 +    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kFunctionContextMap));
 +    return true;
@@ -3171,6 +3351,19 @@ index 00000000..da024bab
 +      }
 +      *error_out = "Unknown frozen intrinsic";
 +      return {};
++    }
++    case ObjectRefKind::kCatchContextMap:
++      return handle(isolate->native_context()->catch_context_map(), isolate);
++    case ObjectRefKind::kCatchScope: {
++      uint32_t index;
++      auto pool = function->shared()->GetBytecodeArray(isolate)->constant_pool();
++      if (!r->ReadU32(&index) || index >= pool->length().value() ||
++          !IsScopeInfo(pool->get(index)) ||
++          Cast<ScopeInfo>(pool->get(index))->scope_type() != CATCH_SCOPE) {
++        *error_out = "Missing catch scope";
++        return {};
++      }
++      return handle(pool->get(index), isolate);
 +    }
 +    case ObjectRefKind::kFunctionContextMap:
 +      return handle(isolate->native_context()->function_context_map(), isolate);
@@ -5939,7 +6132,7 @@ index 468ece55..bccc4208 100644
  
  void SetBacktrackAndExperimentalFallback(
 diff --git a/src/runtime/runtime-compiler.cc b/src/runtime/runtime-compiler.cc
-index 708d966f..0fc0a574 100644
+index 708d966f..3aaeeaf1 100644
 --- a/src/runtime/runtime-compiler.cc
 +++ b/src/runtime/runtime-compiler.cc
 @@ -468,7 +468,7 @@ bool DeoptAllOsrLoopsContainingDeoptExit(Isolate* isolate,
@@ -5951,6 +6144,62 @@ index 708d966f..0fc0a574 100644
        !function->feedback_vector()->maybe_has_optimized_osr_code()) {
      return false;
    }
+@@ -602,6 +602,45 @@ RUNTIME_FUNCTION(Runtime_PrintDumpedFrame) {
+ }
+ #endif  // V8_DUMPLING
+ 
++#if defined(TURBOLIGHT_HOST) || defined(TURBOLIGHT_RUNTIME)
++// Ordinary AOT calls pass a real tagged identity. Private arithmetic leaves
++// cannot suspend or deopt. Conservatively include the owner and every
++// forwarding activation on the same module stack. V8 patches their return
++// PCs together before the first reconstructed JS frame resumes.
++static bool MarkTurbolightCallers(Isolate* isolate, Tagged<JSFunction> target) {
++  if (v8_flags.turbofan || !target->context()->IsModuleContext()) return false;
++  DisallowGarbageCollection no_gc;
++  auto script = target->shared()->script();
++  bool marked = false;
++  bool borrowed = false;
++  for (JavaScriptStackFrameIterator it(isolate); !it.done(); it.Advance()) {
++    JavaScriptFrame* frame = it.frame();
++    if ((!frame->is_unoptimized_js() && !frame->is_optimized_js()) ||
++        frame->function()->shared()->script() != script) break;
++    if (frame->is_optimized_js()) {
++      if (!borrowed) break;
++      auto code = frame->LookupCode();
++      if (code->kind() != CodeKind::TURBOFAN_JS) break;
++      if (!code->marked_for_deoptimization()) {
++        code->SetMarkedForDeoptimization(
++            isolate, LazyDeoptimizeReason::kFrameValueMaterialized);
++        marked = true;
++      }
++      borrowed = false;
++    }
++    // Scan only trusted formal slots. Never inspect untagged spills.
++    uint32_t count = frame->ComputeParametersCount();
++    for (uint32_t i = 0; i < count; ++i) {
++      if (IsJSReceiver(frame->GetParameter(i))) {
++        borrowed = true;
++        break;
++      }
++    }
++  }
++  return marked;
++}
++#endif
++
+ RUNTIME_FUNCTION(Runtime_NotifyDeoptimized) {
+   HandleScope scope(isolate);
+   DCHECK_EQ(0, args.length());
+@@ -711,6 +750,9 @@ RUNTIME_FUNCTION(Runtime_NotifyDeoptimized) {
+   // the loop should pay for the deoptimization costs.
+ 
+   bool any_marked = false;
++#if defined(TURBOLIGHT_HOST) || defined(TURBOLIGHT_RUNTIME)
++  any_marked = MarkTurbolightCallers(isolate, *function);
++#endif
+ 
+   if (!optimized_code->marked_for_deoptimization()) {
+     optimized_code->SetMarkedForDeoptimization(
 diff --git a/src/runtime/runtime-test.cc b/src/runtime/runtime-test.cc
 index ec73e1f4..2bcfaa95 100644
 --- a/src/runtime/runtime-test.cc

@@ -43,7 +43,7 @@ def compile_object(template, name, source=None, extra=()):
 
 
 overrides = {}
-for name in ("isolate", "compiler", "runtime-test", "baseline", "stack-guard",
+for name in ("isolate", "compiler", "runtime-compiler", "runtime-test", "baseline", "stack-guard",
              "code-serializer", "js-function", "deoptimizer", "regexp", "wasm-js"):
     obj = base + name + ".o"
     overrides[obj] = compile_object(obj, name)
@@ -130,6 +130,7 @@ host_overrides = {
     obj: compile_object(obj, "host-" + Path(obj).stem)
     for obj in [
         base + "deoptimizer.o",
+        base + "runtime-compiler.o",
         "obj/v8_compiler/turbolight-aot.o",
         "obj/v8_compiler/pipeline.o",
         "obj/v8_compiler/simplified-lowering.o",

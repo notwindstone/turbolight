@@ -16,7 +16,7 @@ const scalarOps = new Map([["+", "Add"], ["-", "Sub"], ["*", "Mul"], ["/", "Div"
 // Match exact source-map segments. Operators usually have no segment of
 // their own, but the end of their left operand does, even without whitespace.
 export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
-                               ends = new Map<string, number>(), synthetic = new Set<string>()) {
+                               ends = new Map<string, number>(), synthetic = new Set<string>(), deferResults = false) {
   if (ir.version !== 1) throw new Error("Unsupported frontend IR version");
   const map = new SourceMap(sourceMap);
   const js = ts.createSourceFile("module.mjs", javascript, ts.ScriptTarget.ESNext, true, ts.ScriptKind.JS);
@@ -31,6 +31,7 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
   }
   const functions = new Map(ir.functions.map(f => [f.span[1], f]));
   const result: GeneratedSite[] = [];
+  const deferred = new Set(ir.functions.flatMap(f => f.deferredResult ? [f.deferredResult[0]] : []));
   function makeScope(end: number, list: Site[]): Scope {
     const sites = new Map<string, Site | null>();
     for (const site of list) {
@@ -75,6 +76,10 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
       result.push({ end: scope.end, pos, operation, span: site.span });
     }
     if (scope) {
+      if (deferResults && ts.isCallExpression(node) && ts.isIdentifier(node.expression) &&
+          deferred.has(original(node.getStart(js)) ?? -1)) {
+        result.push({ end: scope.end, pos: node.getStart(js), operation: "defer-result" });
+      }
       if (ts.isBinaryExpression(node)) {
         const op = node.operatorToken.getStart(js);
         if (node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(node.left)) {
@@ -226,9 +231,10 @@ export function prepareSites(unit: Unit, names: string[], enabled: boolean, unbo
   }
   if (code) unit.javascript = javascript.replace(/\/\/# sourceMappingURL=.*$/, match => code + match);
   const ends = new Map<string, number>();
-  const sites = generatedSites(unit, ends, new Set(entries.values()));
+  const sites = generatedSites(unit, ends, new Set(entries.values()), enabled && unboxed);
   const calls: CallPlan[] = [];
   if (enabled) {
+    const deferred = new Set(ir.allocations.filter(a => a.deferred).map(a => a.span[0]));
     const starts = new Set<number>();
     if (unboxed) {
       for (const a of ir.allocations)
@@ -245,7 +251,9 @@ export function prepareSites(unit: Unit, names: string[], enabled: boolean, unbo
       }
     }
     for (const site of sites) {
-      if (site.span && starts.has(site.span[0]))
+      if (site.span && deferred.has(site.span[0]))
+        site.operation = site.operation.replace(/^literal:/, "deferred:");
+      else if (site.span && starts.has(site.span[0]))
         site.operation = site.operation.replace(/^literal:/, "argument:");
     }
     for (const fn of ir.functions) {
