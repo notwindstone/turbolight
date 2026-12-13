@@ -3,6 +3,7 @@ import path from "node:path";
 import ts from "typescript";
 import { createVirtualObjects } from "./virtual-objects.ts";
 import { analyzeEscapes } from "./escape.ts";
+import { analyzeFusions } from "./fusion.ts";
 import { builtinSummary } from "./builtins.ts";
 import { hasBody, type FunctionBody } from "./ast.ts";
 import { at, type ElementReceiverKind, type ModuleIR, type Site, type Span, type TypedArrayName, type Unit } from "./ir.ts";
@@ -603,6 +604,7 @@ export function compileUnit(input: string): Unit {
     }
   }
   analyzeEscapes(source, checker, ir, id, numeric, objects);
+  analyzeFusions(source, checker, ir, id, numeric, arrayKind, typeKeys, typeShapes, fnDecls, exportedFnNames);
   // A local layout is only a candidate. At the access V8 still verifies
   // the actual producer and descriptor before lowering the load or store.
   const taggedKeys = new Set<string>();

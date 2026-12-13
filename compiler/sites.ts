@@ -329,17 +329,47 @@ export function prepareSites(unit: Unit, names: string[], enabled: boolean, unbo
       specEntries.set(key, { ...spec, specName });
     }
   }
+  const fuseEntries = new Map<string, { fuseName: string; target: string; targetName: string }>();
+  if (ir.fusions?.length) {
+    const jsAst = ts.createSourceFile("module.mjs", javascript, ts.ScriptTarget.ESNext, true, ts.ScriptKind.JS);
+    const fnDeclsJs = new Map<string, ts.FunctionDeclaration>();
+    for (const stmt of jsAst.statements) {
+      if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
+        fnDeclsJs.set(stmt.name.text, stmt);
+      }
+    }
+    for (const fusion of ir.fusions) {
+      if (!selected.has(fusion.target) || names.length >= 4096) continue;
+      const fnNode = fnDeclsJs.get(fusion.targetName);
+      if (!fnNode?.body) continue;
+      const fuseName = `__tl_fuse_${fusion.targetName}`;
+      if (reserved.has(fuseName)) continue;
+      reserved.add(fuseName);
+      // Replace the return statement inside the cloned JS function.
+      let cloned = fnNode.getText(jsAst).replace(
+        new RegExp(`\\bfunction\\s+${fusion.targetName}\\b`), `function ${fuseName}`);
+      const retStmt = fnNode.body.statements.find(ts.isReturnStatement);
+      if (!retStmt || fusion.sites.length !== 1) continue;
+      cloned = cloned.replace(retStmt.getText(jsAst), fusion.sites[0].replacement);
+      code += cloned + "\n";
+      names.push(fuseName);
+      fuseEntries.set(fusion.target, { fuseName, target: fusion.target, targetName: fusion.targetName });
+    }
+  }
   if (code) unit.javascript = javascript.replace(/\/\/# sourceMappingURL=.*$/, match => code + match);
   const ends = new Map<string, number>();
-  const sites = generatedSites(unit, ends, new Set([...entries.values(), ...[...specEntries.values()].map(s => s.specName)]), enabled && unboxed);
-  // Emit redirect-call hints at each caller site for monomorphized callback specs.
-  if (specEntries.size) {
+  const sites = generatedSites(unit, ends, new Set([
+    ...entries.values(),
+    ...[...specEntries.values()].map(s => s.specName),
+    ...[...fuseEntries.values()].map(f => f.fuseName),
+  ]), enabled && unboxed);
+  // Emit redirect-call hints at each caller site for monomorphized callback specs and fusions.
+  if (specEntries.size || fuseEntries.size) {
     const jsAst2 = ts.createSourceFile("module.mjs", unit.javascript, ts.ScriptTarget.ESNext, true, ts.ScriptKind.JS);
     for (const spec of specEntries.values()) {
       for (const cs of spec.callSites) {
         const callerEnd = ends.get(cs.caller);
         if (callerEnd === undefined) continue;
-        // Find matching CallExpression in caller calling spec.targetName with spec.callback at spec.paramIndex
         const findCall = (n: ts.Node) => {
           if (ts.isFunctionDeclaration(n) && n.end === callerEnd && n.body) {
             const walkBody = (x: ts.Node) => {
@@ -363,6 +393,24 @@ export function prepareSites(unit: Unit, names: string[], enabled: boolean, unbo
         };
         findCall(jsAst2);
       }
+    }
+    for (const fuse of fuseEntries.values()) {
+      const walkAll = (n: ts.Node, curEnd: number) => {
+        if (ts.isFunctionDeclaration(n) && n.body) {
+          curEnd = n.end;
+          if (n.name?.text === fuse.fuseName) return;
+        }
+        if (curEnd > 0 && ts.isCallExpression(n) && ts.isIdentifier(n.expression) &&
+            n.expression.text === fuse.targetName) {
+          sites.push({
+            end: curEnd,
+            pos: n.getStart(jsAst2),
+            operation: `redirect-call:${fuse.fuseName}:-1:`,
+          });
+        }
+        ts.forEachChild(n, child => walkAll(child, curEnd));
+      };
+      walkAll(jsAst2, 0);
     }
   }
   const calls: CallPlan[] = [];

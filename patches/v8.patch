@@ -361,7 +361,7 @@ index 93f22899..4ea7376a 100644
        int const num_gp_parameters = ParamField::decode(param_counts);
        int const num_fp_parameters = FPParamField::decode(param_counts);
 diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
-index 2e589c6d..c25d6cda 100644
+index 2e589c6d..5c35192d 100644
 --- a/src/compiler/bytecode-graph-builder.cc
 +++ b/src/compiler/bytecode-graph-builder.cc
 @@ -5,7 +5,10 @@
@@ -1382,7 +1382,7 @@ index 2e589c6d..c25d6cda 100644
  void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
                                       Node* const* args, size_t arg_count,
                                       FeedbackSource feedback) {
-@@ -2652,13 +3485,160 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+@@ -2652,13 +3485,166 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
    SpeculationMode speculation_mode = GetSpeculationMode(feedback);
    CallFeedbackRelation call_feedback_relation =
        ComputeCallFeedbackRelation(feedback);
@@ -1489,13 +1489,19 @@ index 2e589c6d..c25d6cda 100644
 +          if (cname == spec_name) spec_fn = callee.target;
 +          if (cname == cb_name) cb_fn = callee.target;
 +        }
-+        int arg_idx = JSCallNode::ArgumentIndex(param_idx);
-+        if (!spec_fn.is_null() && !cb_fn.is_null() &&
-+            arg_idx < static_cast<int>(arg_count)) {
-+          Node* cb_expected = jsgraph()->HeapConstantNoHole(cb_fn);
-+          Node* same = NewNode(simplified()->ReferenceEqual(), args[arg_idx], cb_expected);
-+          NewNode(simplified()->CheckIf(DeoptimizeReason::kWrongCallTarget), same);
-+          expected = jsgraph()->HeapConstantNoHole(spec_fn);
++        if (param_idx < 0) {
++          if (!spec_fn.is_null()) {
++            expected = jsgraph()->HeapConstantNoHole(spec_fn);
++          }
++        } else {
++          int arg_idx = JSCallNode::ArgumentIndex(param_idx);
++          if (!spec_fn.is_null() && !cb_fn.is_null() &&
++              arg_idx < static_cast<int>(arg_count)) {
++            Node* cb_expected = jsgraph()->HeapConstantNoHole(cb_fn);
++            Node* same = NewNode(simplified()->ReferenceEqual(), args[arg_idx], cb_expected);
++            NewNode(simplified()->CheckIf(DeoptimizeReason::kWrongCallTarget), same);
++            expected = jsgraph()->HeapConstantNoHole(spec_fn);
++          }
 +        }
 +      }
 +    }
@@ -1544,7 +1550,7 @@ index 2e589c6d..c25d6cda 100644
  }
  
  Node* const* BytecodeGraphBuilder::ProcessCallVarArgs(
-@@ -3232,37 +4212,42 @@ CallFeedbackRelation BytecodeGraphBuilder::ComputeCallFeedbackRelation(
+@@ -3232,37 +4218,42 @@ CallFeedbackRelation BytecodeGraphBuilder::ComputeCallFeedbackRelation(
  }
  
  void BytecodeGraphBuilder::VisitBitwiseNot() {
@@ -1597,7 +1603,7 @@ index 2e589c6d..c25d6cda 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Add(hint));
  }
  
-@@ -3289,79 +4274,90 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
+@@ -3289,79 +4280,90 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
  }
  
  void BytecodeGraphBuilder::VisitSub() {
@@ -1710,7 +1716,7 @@ index 2e589c6d..c25d6cda 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->ShiftRightLogical(hint));
  }
  
-@@ -3389,86 +4385,98 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
+@@ -3389,86 +4391,98 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitAddSmi() {
@@ -1833,7 +1839,7 @@ index 2e589c6d..c25d6cda 100644
    BuildBinarySmiOpWithEmbeddedFeedback(javascript()->ShiftRightLogical(hint));
  }
  
-@@ -3599,45 +4607,51 @@ void BytecodeGraphBuilder::BuildCompareOpWithEmbeddedFeedback(
+@@ -3599,45 +4613,51 @@ void BytecodeGraphBuilder::BuildCompareOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitTestEqual() {
@@ -1897,7 +1903,7 @@ index 2e589c6d..c25d6cda 100644
    BuildCompareOpWithEmbeddedFeedback(
        javascript()->GreaterThanOrEqual(type_hint));
  }
-@@ -4035,6 +5049,39 @@ void BytecodeGraphBuilder::VisitGetIterator() {
+@@ -4035,6 +5055,39 @@ void BytecodeGraphBuilder::VisitGetIterator() {
    PrepareEagerCheckpoint();
    Node* receiver =
        environment()->LookupRegister(bytecode_iterator().GetRegisterOperand(0));
@@ -1937,7 +1943,7 @@ index 2e589c6d..c25d6cda 100644
    FeedbackSource load_feedback = CreateFeedbackSourceForOperand(1);
    FeedbackSource call_feedback = CreateFeedbackSourceForOperand(2);
    const Operator* op = javascript()->GetIterator(load_feedback, call_feedback);
-@@ -4225,8 +5272,9 @@ void BytecodeGraphBuilder::VisitIllegal() {
+@@ -4225,8 +5278,9 @@ void BytecodeGraphBuilder::VisitIllegal() {
  }
  
  void BytecodeGraphBuilder::SwitchToMergeEnvironment(int current_offset) {
@@ -1949,7 +1955,7 @@ index 2e589c6d..c25d6cda 100644
      mark_as_needing_eager_checkpoint(true);
      if (environment() != nullptr) {
        it->second->Merge(environment(),
-@@ -4290,7 +5338,8 @@ void BytecodeGraphBuilder::MergeIntoSuccessorEnvironment(int target_offset) {
+@@ -4290,7 +5344,8 @@ void BytecodeGraphBuilder::MergeIntoSuccessorEnvironment(int target_offset) {
      PrepareEagerCheckpoint();
    }
    BuildLoopExitsForBranch(target_offset);

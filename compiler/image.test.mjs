@@ -1770,3 +1770,27 @@ test("interprocedural callback specialization handles monomorphic guards and mul
   // n=5: applyOne=11, double(1..5)=30, square(1..5)=55 -> 96
   assert.equal(result.stdout, "59\n96\n");
 });
+
+test("collection fusion eliminates intermediate arrays for filter/map/reduce and Object.values", t => {
+  const { run } = compileFixture(t, `
+    interface Vec3 { x: number; y: number; z: number; }
+    export function pipeline(arr: number[]): number {
+      return arr.filter(x => x > 0).map((x, idx) => x * 2 + idx).reduce((a, b) => a + b, 0);
+    }
+    export function sumVec(v: Vec3): number {
+      return Object.values(v).reduce((a, b) => a + b, 0);
+    }
+    export function run(scale: number) {
+      const data: number[] = [-3, 1, -1, 4, 2];
+      const v: Vec3 = { x: 1.5 * scale, y: 2.5 * scale, z: 3.5 * scale };
+      return pipeline(data) + sumVec(v);
+    }
+  `, "--module", "run", ["--no-inline"]);
+  const result = run("[1]", "[2]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
+    .map(m => m[1]), ["1", "1"], result.stderr);
+  // filtered: [1, 4, 2], mapped with compacted idx: [2+0, 8+1, 4+2] = [2, 9, 6], sum = 17
+  // sumVec(scale=1) = 7.5 -> 24.5; sumVec(scale=2) = 15 -> 32
+  assert.equal(result.stdout, "24.5\n32\n");
+});
