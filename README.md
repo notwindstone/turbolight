@@ -35,11 +35,15 @@ The runner calls `run(1, 0.25)` and prints `45.49955`.
 - Turbolight freezes standard built-ins by default. Use `--compat` if your code changes methods such as `Array.prototype.map`.
 - The runner has no WebAssembly support.
 
+For some nested objects, Turbolight passes only the fields that a function reads.
+In the [distance example](benchmarks/paths/fixture.ts), two numbers replace the object at the call.
+This optimization requires a fixed layout and a simple numeric expression.
+
 ## Next steps
 
-1. Optimize nested objects and omit unused fields.
-2. Extend these optimizations across several function calls.
-3. Track changes to an object when several variables refer to it.
+1. Extend field analysis to functions with branches and more calls.
+2. Track changes to an object when several variables refer to it.
+3. Delay object allocation until the program needs the object.
 
 The [Turboshaft plan](ARCHITECTURE.md#turboshaft-optimization-plan) also covers
 specialized functions and faster loops. For example, one processor instruction
@@ -55,13 +59,13 @@ With inlining, the compiler puts the code for `step` directly in the loop.
 
 | Engine and configuration | First call, 1 million iterations | Later calls, 10 million iterations |
 | --- | ---: | ---: |
-| Turbolight with inlining | 1.44 ms | 14.26 ms |
-| Node.js 26.15.0 | 9.82 ms | 14.44 ms |
-| Bun 1.4.5 | 10.18 ms | 14.28 ms |
-| Turbolight without inlining, separate field values | 3.33 ms | 34.16 ms |
-| Turbolight without inlining, ordinary object | 38.34 ms | 373.33 ms |
+| Turbolight with inlining | 1.44 ms | 14.21 ms |
+| Node.js 26.15.0 | 8.77 ms | 14.22 ms |
+| Bun 1.4.5 | 10.62 ms | 14.22 ms |
+| Turbolight without inlining, separate field values | 2.82 ms | 28.69 ms |
+| Turbolight without inlining, ordinary object | 47.04 ms | 374.06 ms |
 
-The [benchmark](benchmarks/milestone1/compare_native.sh) ran on an AMD Ryzen 9 5950X.
+The [benchmark suite](benchmarks/optimization/) ran on an AMD Ryzen 9 5950X.
 Each process made one initial call and seven later calls.
 The benchmark used the median time for the seven later calls.
 The table shows the median of three processes for each measurement.

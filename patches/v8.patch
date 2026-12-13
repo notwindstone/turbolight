@@ -361,7 +361,7 @@ index 93f22899..4ea7376a 100644
        int const num_gp_parameters = ParamField::decode(param_counts);
        int const num_fp_parameters = FPParamField::decode(param_counts);
 diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
-index 2e589c6d..42a783bb 100644
+index 2e589c6d..6368b40f 100644
 --- a/src/compiler/bytecode-graph-builder.cc
 +++ b/src/compiler/bytecode-graph-builder.cc
 @@ -5,7 +5,10 @@
@@ -384,17 +384,18 @@ index 2e589c6d..42a783bb 100644
  #include "src/compiler/bytecode-analysis.h"
  #include "src/compiler/common-operator.h"
  #include "src/compiler/compilation-dependencies.h"
-@@ -28,6 +33,9 @@
+@@ -28,6 +33,10 @@
  #include "src/compiler/operator-properties.h"
  #include "src/compiler/simplified-operator.h"
  #include "src/compiler/state-values-utils.h"
 +#include "src/compiler/turbolight-hints.h"
++#include "src/compiler/turbolight-layout.h"
 +#include "src/objects/literal-objects-inl.h"
 +#include "src/objects/js-function-inl.h"
  #include "src/interpreter/bytecode-array-iterator.h"
  #include "src/interpreter/bytecode-flags-and-tokens.h"
  #include "src/interpreter/bytecode-register.h"
-@@ -542,6 +550,115 @@ class BytecodeGraphBuilder {
+@@ -542,6 +551,121 @@ class BytecodeGraphBuilder {
  
    ObserveNodeInfo const observe_node_info_;
  
@@ -405,6 +406,12 @@ index 2e589c6d..42a783bb 100644
 +    std::vector<std::pair<std::string, Node*>> fields;
 +  };
 +  std::unordered_map<Node*, ScalarLiteral> scalar_literals_;
++  std::unordered_set<Node*> argument_objects_;
++  Node* AllocateAggregate(Handle<Map> layout, std::vector<Node*>& slots);
++  Node* BuildArgumentObject(Handle<ObjectBoilerplateDescription> boiler,
++                            int flags, int depth);
++  Node* ReadArgumentPath(const TurbolightSites& sites, Node* root,
++                         const std::vector<std::string>& path);
 +  Node* BuildAggregateResult(
 +      Node* call, Handle<Map> result_map, const TurbolightSites::ScalarCall& plan,
 +      const std::vector<Node*>& inputs);
@@ -510,7 +517,7 @@ index 2e589c6d..42a783bb 100644
    static constexpr int kBinaryOperationHintIndex = 1;
    static constexpr int kCompareOperationHintIndex = 1;
    static constexpr int kCountOperationHintIndex = 0;
-@@ -1521,6 +1638,31 @@ void BytecodeGraphBuilder::VisitBytecodes() {
+@@ -1521,6 +1645,31 @@ void BytecodeGraphBuilder::VisitBytecodes() {
      AdvanceToOsrEntryAndPeelLoops();
    } else {
      BuildFunctionEntryStackCheck();
@@ -542,7 +549,7 @@ index 2e589c6d..42a783bb 100644
    }
  
    for (; !bytecode_iterator().done(); bytecode_iterator().Advance()) {
-@@ -1629,6 +1771,17 @@ Node* BytecodeGraphBuilder::BuildLoadGlobal(NameRef name,
+@@ -1629,6 +1778,17 @@ Node* BytecodeGraphBuilder::BuildLoadGlobal(NameRef name,
  void BytecodeGraphBuilder::VisitLdaGlobal() {
    PrepareEagerCheckpoint();
    NameRef name = MakeRefForConstantPoolOperand<Name>(0);
@@ -560,7 +567,7 @@ index 2e589c6d..42a783bb 100644
    uint32_t feedback_slot_index = bytecode_iterator().GetFeedbackSlotOperand(1);
    Node* node =
        BuildLoadGlobal(name, feedback_slot_index, TypeofMode::kNotInside);
-@@ -2105,11 +2258,26 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
+@@ -2105,11 +2265,26 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
    Node* object =
        environment()->LookupRegister(bytecode_iterator().GetRegisterOperand(0));
    NameRef name = MakeRefForConstantPoolOperand<Name>(1);
@@ -588,10 +595,24 @@ index 2e589c6d..42a783bb 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2199,6 +2367,22 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+@@ -2199,6 +2374,36 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
    NameRef name = MakeRefForConstantPoolOperand<Name>(1);
    FeedbackSource feedback = CreateFeedbackSourceForOperand(2);
  
++  if (store_mode == NamedStoreMode::kDefineOwnInLiteral &&
++      argument_objects_.contains(object) && name.IsString()) {
++    auto* sites = TurbolightSites::current;
++    MapRef map = MakeRef(broker(), *sites->result_maps.at(object));
++    for (InternalIndex i : InternalIndex::Range(map.NumberOfOwnDescriptors())) {
++      if (!map.GetPropertyKey(broker(), i).equals(name)) continue;
++      auto access = AccessBuilder::ForJSObjectInObjectProperty(map, i.as_int());
++      NewNode(simplified()->StoreField(access), object, value);
++      if (sites->result_maps.contains(value))
++        sites->children[object][name.AsString().object()->ToStdString()] = value;
++      return;
++    }
++  }
++
 +  if (auto literal = scalar_literals_.find(object);
 +      literal != scalar_literals_.end()) {
 +    bool found = false;
@@ -611,7 +632,7 @@ index 2e589c6d..42a783bb 100644
    const Operator* op;
    if (store_mode == NamedStoreMode::kDefineOwn) {
      DCHECK_EQ(FeedbackSlotKind::kDefineNamedOwn,
-@@ -2218,7 +2402,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+@@ -2218,7 +2423,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
    }
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -627,7 +648,20 @@ index 2e589c6d..42a783bb 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2576,6 +2767,31 @@ void BytecodeGraphBuilder::VisitCreateObjectLiteral() {
+@@ -2571,11 +2783,44 @@ void BytecodeGraphBuilder::VisitCreateObjectLiteral() {
+   int literal_flags =
+       interpreter::CreateObjectLiteralFlags::FlagsBits::decode(bytecode_flags);
+   int number_of_properties = constant_properties.boilerplate_properties_count();
++  if (auto* sites = TurbolightSites::current;
++      sites && *sites->owner == *shared_info_.object() && broker()->IsMainThread() &&
++      sites->argument_literals.contains(bytecode_iterator().current_offset())) {
++    if (Node* object = BuildArgumentObject(constant_properties.object(), literal_flags, 0)) {
++      environment()->BindAccumulator(object);
++      return;
++    }
++  }
+   static_assert(JSCreateLiteralObjectNode::FeedbackVectorIndex() == 0);
+   const Operator* op = javascript()->CreateLiteralObject(
        constant_properties, pair, literal_flags, number_of_properties);
    DCHECK(IrOpcode::IsFeedbackCollectingOpcode(op->opcode()));
    Node* literal = NewNode(op, feedback_vector_node());
@@ -659,17 +693,138 @@ index 2e589c6d..42a783bb 100644
    environment()->BindAccumulator(literal, Environment::kAttachFrameState);
  }
  
-@@ -2640,6 +2856,278 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
+@@ -2640,6 +2885,381 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
    return all;
  }
  
++// Initial values come from the actual bytecode pool. The original bytecode
++// still evaluates each dynamic initializer and defines it in source order.
++Node* BytecodeGraphBuilder::BuildArgumentObject(
++    Handle<ObjectBoilerplateDescription> boiler, int flags, int depth) {
++  const int count = boiler->boilerplate_properties_count();
++  if (depth > 64 || count <= 0 || count > JSObject::kMaxInObjectProperties ||
++      boiler->backing_store_size() != count ||
++      (flags & ObjectLiteral::kHasNullPrototype) ||
++      !(flags & ObjectLiteral::kFastElements)) return nullptr;
++  std::vector<std::string> keys;
++  std::vector<Node*> slots;
++  for (int i = 0; i < count; ++i) {
++    auto key = boiler->name(i);
++    uint32_t element;
++    if (!IsString(key) || Object::ToArrayIndex(key, &element)) return nullptr;
++    keys.push_back(Cast<String>(key)->ToStdString());
++    auto raw = boiler->value(i);
++    if (IsUninitializedHole(raw)) {
++      slots.push_back(jsgraph()->UndefinedConstant());
++    } else if (IsObjectBoilerplateDescription(raw)) {
++      auto child = handle(Cast<ObjectBoilerplateDescription>(raw), isolate());
++      Node* nested = BuildArgumentObject(child, child->flags(), depth + 1);
++      if (!nested) return nullptr;
++      slots.push_back(nested);
++    } else if (IsNumber(raw) || IsString(raw) || IsBoolean(raw) ||
++               IsNullOrUndefined(raw)) {
++      slots.push_back(jsgraph()->ConstantNoHole(MakeRef(broker(), raw), broker()));
++    } else {
++      return nullptr;
++    }
++  }
++  auto* sites = TurbolightSites::current;
++  Handle<Map> layout;
++  if (!TurbolightLayout(isolate(), keys, std::string(count, 'T'),
++                        sites->layout_cache, count).ToHandle(&layout)) return nullptr;
++  Node* result = AllocateAggregate(layout, slots);
++  argument_objects_.insert(result);
++  for (int i = 0; i < count; ++i) {
++    if (sites->result_maps.contains(slots[i])) {
++      sites->children[result][keys[i]] = slots[i];
++    }
++  }
++  return result;
++}
++
++// Follow predictions only through known allocations. Recheck each map and
++// reload each slot at the call: aliases can change a child after construction.
++Node* BytecodeGraphBuilder::ReadArgumentPath(
++    const TurbolightSites& sites, Node* root,
++    const std::vector<std::string>& path) {
++  Node* value = root;
++  Node* prediction = root;
++  for (size_t depth = 0; depth < path.size(); ++depth) {
++    auto entry = sites.result_maps.find(prediction);
++    if (entry == sites.result_maps.end()) return nullptr;
++    MapRef map = MakeRef(broker(), *entry->second);
++    if (map.is_deprecated() || map.is_dictionary_map()) return nullptr;
++    const auto& key = path[depth];
++    int index = 0;
++    for (; index < map.NumberOfOwnDescriptors(); ++index) {
++      auto name = map.GetPropertyKey(broker(), InternalIndex(index));
++      if (name.IsString() && name.AsString().object()->ToStdString() == key) break;
++    }
++    if (index >= map.NumberOfOwnDescriptors()) return nullptr;
++    auto details = map.GetPropertyDetails(broker(), InternalIndex(index));
++    if (details.location() != PropertyLocation::kField ||
++        details.kind() != PropertyKind::kData) return nullptr;
++    value = NewNode(simplified()->CheckHeapObject(), value);
++    NewNode(simplified()->CheckMaps(CheckMapsFlag::kNone, ZoneRefSet<Map>(map)), value);
++    auto access = AccessBuilder::ForJSObjectInObjectProperty(map, index);
++    if (details.representation().IsDouble()) {
++      if (depth + 1 != path.size()) return nullptr;
++      access.type = Type::Any();
++      Node* box = NewNode(simplified()->LoadField(access), value);
++      return NewNode(simplified()->LoadField(AccessBuilder::ForHeapNumberValue()), box);
++    }
++    if (!details.representation().IsTagged()) return nullptr;
++    value = NewNode(simplified()->LoadField(access), value);
++    if (depth + 1 != path.size()) {
++      auto child = sites.children.find(prediction);
++      if (child == sites.children.end() || !child->second.contains(key)) return nullptr;
++      prediction = child->second.at(key);
++    }
++  }
++  return value;
++}
++
++Node* BytecodeGraphBuilder::AllocateAggregate(Handle<Map> layout,
++                                               std::vector<Node*>& slots) {
++  Node* control = environment()->GetControlDependency();
++  MapRef map = MakeRef(broker(), *layout);
++  int count = map.NumberOfOwnDescriptors();
++  CHECK_EQ(count, slots.size());
++  Node* effect = environment()->GetEffectDependency();
++  for (int i = 0; i < count; ++i) {
++    auto details = map.GetPropertyDetails(broker(), InternalIndex(i));
++    if (!details.representation().IsDouble()) continue;
++    AllocationBuilder box(jsgraph(), broker(), effect, control);
++    box.Allocate(sizeof(HeapNumber), AllocationType::kYoung);
++    box.Store(AccessBuilder::ForMap(), broker()->heap_number_map());
++    box.Store(AccessBuilder::ForHeapNumberValue(), slots[i]);
++    slots[i] = effect = box.Finish();
++  }
++  AllocationBuilder object(jsgraph(), broker(), effect, control);
++  object.Allocate(map.instance_size(), AllocationType::kYoung, Type::OtherObject());
++  object.Store(AccessBuilder::ForMap(), map);
++  object.Store(AccessBuilder::ForJSObjectPropertiesOrHashKnownPointer(),
++               jsgraph()->EmptyFixedArrayConstant());
++  object.Store(AccessBuilder::ForJSObjectElements(),
++               jsgraph()->EmptyFixedArrayConstant());
++  for (int i = 0; i < count; ++i) {
++    auto access = AccessBuilder::ForJSObjectInObjectProperty(map, i);
++    // The slot holds the internal mutable box, not the exposed JS value.
++    access.type = Type::Any();
++    object.Store(access, slots[i]);
++  }
++  Node* result = object.Finish();
++  TurbolightSites::current->result_maps.emplace(result, layout);
++  environment()->UpdateEffectDependency(result);
++  return result;
++}
++
 +Node* BytecodeGraphBuilder::BuildAggregateResult(
 +      Node* call, Handle<Map> result_map, const TurbolightSites::ScalarCall& plan,
 +      const std::vector<Node*>& inputs) {
 +  // Model the original object in the caller's effect chain. TurboFan can
 +  // scalar-replace the aggregate and its mutable doubles, including in
 +  // frame states. Escaping uses retain one ordinary GC-managed JS object.
-+  Node* control = environment()->GetControlDependency();
 +  int count = plan.fields();
 +  std::vector<Node*> values(count);
 +  int projection = 0;
@@ -713,39 +868,7 @@ index 2e589c6d..42a783bb 100644
 +      }
 +    }
 +  }
-+  auto allocate = [&](Handle<Map> layout, std::vector<Node*>& slots) {
-+    MapRef map = MakeRef(broker(), *layout);
-+    int count = map.NumberOfOwnDescriptors();
-+    CHECK_EQ(count, slots.size());
-+    Node* effect = environment()->GetEffectDependency();
-+    for (int i = 0; i < count; ++i) {
-+      auto details = map.GetPropertyDetails(broker(), InternalIndex(i));
-+      if (!details.representation().IsDouble()) continue;
-+      AllocationBuilder box(jsgraph(), broker(), effect, control);
-+      box.Allocate(sizeof(HeapNumber), AllocationType::kYoung);
-+      box.Store(AccessBuilder::ForMap(), broker()->heap_number_map());
-+      box.Store(AccessBuilder::ForHeapNumberValue(), slots[i]);
-+      slots[i] = effect = box.Finish();
-+    }
-+    AllocationBuilder object(jsgraph(), broker(), effect, control);
-+    object.Allocate(map.instance_size(), AllocationType::kYoung, Type::OtherObject());
-+    object.Store(AccessBuilder::ForMap(), map);
-+    object.Store(AccessBuilder::ForJSObjectPropertiesOrHashKnownPointer(),
-+                 jsgraph()->EmptyFixedArrayConstant());
-+    object.Store(AccessBuilder::ForJSObjectElements(),
-+                 jsgraph()->EmptyFixedArrayConstant());
-+    for (int i = 0; i < count; ++i) {
-+      auto access = AccessBuilder::ForJSObjectInObjectProperty(map, i);
-+      // The slot holds the internal mutable box, not the exposed JS value.
-+      access.type = Type::Any();
-+      object.Store(access, slots[i]);
-+    }
-+    Node* result = object.Finish();
-+    TurbolightSites::current->result_maps.emplace(result, layout);
-+    environment()->UpdateEffectDependency(result);
-+    return result;
-+  };
-+  if (plan.tree.empty()) return allocate(result_map, values);
++  if (plan.tree.empty()) return AllocateAggregate(result_map, values);
 +
 +  using Recipe = TurbolightSites::ObjectRecipe;
 +  auto* sites = TurbolightSites::current;
@@ -759,9 +882,12 @@ index 2e589c6d..42a783bb 100644
 +        slots.push_back(ref < 0 ? objects[-1 - ref] : values[ref]);
 +      }
 +    }
-+    Node* object = allocate(recipe.map, slots);
-+    sites->result_recipes.emplace(object, &recipe);
-+    sites->recipe_owners.emplace(&recipe, &plan);
++    Node* object = AllocateAggregate(recipe.map, slots);
++    for (size_t i = 0; i < slots.size(); ++i) {
++      if (sites->result_maps.contains(slots[i])) {
++        sites->children[object][recipe.keys[i]] = slots[i];
++      }
++    }
 +    objects.push_back(object);
 +  }
 +  return objects.back();
@@ -773,7 +899,18 @@ index 2e589c6d..42a783bb 100644
 +#if V8_TARGET_ARCH_X64
 +  std::vector<Node*> inputs;
 +  const TurbolightSites::ScalarCall* plan;
-+  if (callee.numeric_leaf) {
++  if (callee.numeric_leaf && !callee.numeric_leaf->paths.empty()) {
++    plan = &*callee.numeric_leaf;
++    if (arg_count != JSCallNode::ArityForArgc(1) ||
++        (plan->needs_sqrt && !sites.frozen)) return false;
++    Node* root = args[JSCallNode::ArgumentIndex(0)];
++    inputs.push_back(nullptr);
++    for (const auto& path : plan->paths) {
++      Node* field = ReadArgumentPath(sites, root, path);
++      if (!field) return false;
++      inputs.push_back(field);
++    }
++  } else if (callee.numeric_leaf) {
 +    plan = &*callee.numeric_leaf;
 +    if (!plan->tree.empty() && plan->code.empty()) return false;
 +    if (arg_count != static_cast<size_t>(JSCallNode::ArityForArgc(plan->arity))) {
@@ -938,7 +1075,7 @@ index 2e589c6d..42a783bb 100644
  void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
                                       Node* const* args, size_t arg_count,
                                       FeedbackSource feedback) {
-@@ -2650,6 +3138,42 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+@@ -2650,6 +3270,42 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
  
    CallFrequency frequency = ComputeCallFrequency(feedback);
    SpeculationMode speculation_mode = GetSpeculationMode(feedback);
@@ -981,7 +1118,7 @@ index 2e589c6d..42a783bb 100644
    CallFeedbackRelation call_feedback_relation =
        ComputeCallFeedbackRelation(feedback);
    const Operator* op =
-@@ -2657,7 +3181,34 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+@@ -2657,7 +3313,34 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
                           speculation_mode, call_feedback_relation);
    DCHECK(IrOpcode::IsFeedbackCollectingOpcode(op->opcode()));
  
@@ -1016,7 +1153,7 @@ index 2e589c6d..42a783bb 100644
    environment()->BindAccumulator(node, Environment::kAttachFrameState);
  }
  
-@@ -3260,9 +3811,10 @@ void BytecodeGraphBuilder::VisitNegate() {
+@@ -3260,9 +3943,10 @@ void BytecodeGraphBuilder::VisitNegate() {
  }
  
  void BytecodeGraphBuilder::VisitAdd() {
@@ -1029,7 +1166,7 @@ index 2e589c6d..42a783bb 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Add(hint));
  }
  
-@@ -3289,23 +3841,26 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
+@@ -3289,23 +3973,26 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
  }
  
  void BytecodeGraphBuilder::VisitSub() {
@@ -1062,7 +1199,7 @@ index 2e589c6d..42a783bb 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Divide(hint));
  }
  
-@@ -3389,30 +3944,34 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
+@@ -3389,30 +4076,34 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitAddSmi() {
@@ -1105,7 +1242,7 @@ index 2e589c6d..42a783bb 100644
    BuildBinarySmiOpWithEmbeddedFeedback(javascript()->Divide(hint));
  }
  
-@@ -3614,30 +4173,34 @@ void BytecodeGraphBuilder::VisitTestEqualStrict() {
+@@ -3614,30 +4305,34 @@ void BytecodeGraphBuilder::VisitTestEqualStrict() {
  }
  
  void BytecodeGraphBuilder::VisitTestLessThan() {
@@ -1445,7 +1582,7 @@ index 9c7d7c3a..63e9262b 100644
    // without elements up to the number of properties that the stubs can handle.
    if ((p.flags() & AggregateLiteral::kIsShallow) != 0 &&
 diff --git a/src/compiler/js-native-context-specialization.cc b/src/compiler/js-native-context-specialization.cc
-index 8e22134c..2905fb48 100644
+index 8e22134c..19eb54d3 100644
 --- a/src/compiler/js-native-context-specialization.cc
 +++ b/src/compiler/js-native-context-specialization.cc
 @@ -4,7 +4,9 @@
@@ -1466,7 +1603,7 @@ index 8e22134c..2905fb48 100644
  #include "src/compiler/type-cache.h"
  #include "src/flags/flags.h"
  #include "src/handles/handles.h"
-@@ -2582,10 +2585,143 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
+@@ -2582,10 +2585,147 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
    }
  
    switch (feedback->kind()) {
@@ -1506,7 +1643,7 @@ index 8e22134c..2905fb48 100644
 +        Node* receiver = NodeProperties::GetValueInput(node, 0);
 +        auto* current = TurbolightSites::current;
 +        bool nested = current && access_mode == AccessMode::kLoad &&
-+                      current->result_recipes.contains(receiver);
++                      current->result_maps.contains(receiver);
 +        if (field_hint || nested) {
 +          OptionalMapRef resolved_map;
 +          HeapObjectMatcher m(receiver);
@@ -1587,15 +1724,19 @@ index 8e22134c..2905fb48 100644
 +                // A child map is only a prediction. A replacement child or
 +                // mutation must still pass the next ordinary V8 map guard.
 +                if (nested && reduction.Changed() && reduction.replacement()) {
-+                  const auto* recipe = current->result_recipes.at(receiver);
-+                  const auto* plan = current->recipe_owners.at(recipe);
-+                  for (size_t i = 0; i < recipe->keys.size(); ++i) {
-+                    int ref = recipe->refs[i];
-+                    if (recipe->keys[i] != prop_name || ref >= 0 ||
-+                        -ref > static_cast<int>(plan->tree.size())) continue;
-+                    const auto* child = &plan->tree[-1 - ref];
-+                    current->result_maps.emplace(reduction.replacement(), child->map);
-+                    current->result_recipes.emplace(reduction.replacement(), child);
++                  auto children = current->children.find(receiver);
++                  if (children != current->children.end() &&
++                      children->second.contains(prop_name)) {
++                    Node* predicted = children->second.at(prop_name);
++                    auto layout = current->result_maps.find(predicted);
++                    if (layout != current->result_maps.end()) {
++                      current->result_maps.emplace(reduction.replacement(),
++                                                   layout->second);
++                    }
++                    auto next = current->children.find(predicted);
++                    if (next != current->children.end()) {
++                      current->children.emplace(reduction.replacement(), next->second);
++                    }
 +                  }
 +                }
 +                return reduction;
@@ -1612,7 +1753,7 @@ index 8e22134c..2905fb48 100644
        return NoChange();
      case ProcessedFeedback::kNamedAccess:
 diff --git a/src/compiler/pipeline.cc b/src/compiler/pipeline.cc
-index 9c2d3510..a2abf5c7 100644
+index 9c2d3510..3e67a0f6 100644
 --- a/src/compiler/pipeline.cc
 +++ b/src/compiler/pipeline.cc
 @@ -3,6 +3,10 @@
@@ -1649,7 +1790,7 @@ index 9c2d3510..a2abf5c7 100644
                                    Isolate* isolate,
                                    CallDescriptor* call_descriptor,
                                    TFGraph* graph,
-@@ -3407,6 +3416,104 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
+@@ -3407,6 +3416,106 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
  
  }  // namespace
  
@@ -1714,6 +1855,8 @@ index 9c2d3510..a2abf5c7 100644
 +      stack.push_back(m.Parameter(demand.empty() ? i : parameter[i]));
 +    } else if (op.opcode == 8) {
 +      stack.push_back(m.Float64Constant(base::bit_cast<double>(op.bits)));
++    } else if (op.opcode == 14) {
++      stack.back() = m.Float64Sqrt(stack.back());
 +    } else if (op.opcode == 13) {
 +      values.push_back(stack.back());
 +      stack.clear();
@@ -1754,7 +1897,7 @@ index 9c2d3510..a2abf5c7 100644
  // static
  MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
      OptimizedCompilationInfo* info, Isolate* isolate,
-@@ -3415,7 +3522,7 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
+@@ -3415,7 +3524,7 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
  #if V8_ENABLE_WEBASSEMBLY
    DCHECK(!info->IsWasm() && !info->IsWasmBuiltin());
  #endif
@@ -1763,7 +1906,7 @@ index 9c2d3510..a2abf5c7 100644
        info, isolate, call_descriptor, graph, options, schedule,
        [](turboshaft::Pipeline& turboshaft_pipeline, turboshaft::PipelineData&) {
          return turboshaft_pipeline.FinalizeCode();
-@@ -3430,7 +3537,7 @@ wasm::WasmCompilationResult Pipeline::GenerateWasmCodeForTesting(
+@@ -3430,7 +3539,7 @@ wasm::WasmCompilationResult Pipeline::GenerateWasmCodeForTesting(
      Schedule* schedule) {
    DCHECK(info->IsWasm());
    options.is_wasm = true;
@@ -1805,10 +1948,10 @@ index ce2d91e3..b7cfc53f 100644
        case IrOpcode::kArgumentsLengthState:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..7a7fcfca
+index 00000000..b9e380be
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,2348 @@
+@@ -0,0 +1,2374 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2016,6 +2159,8 @@ index 00000000..7a7fcfca
 +      stack += 'D';
 +    } else if (op.opcode >= 9 && op.opcode <= 12 && stack.ends_with("DD")) {
 +      stack.pop_back();
++    } else if (op.opcode == 14 && stack.ends_with("D")) {
++      plan.needs_sqrt = true;
 +    } else if (op.opcode == 13 && stack.size() == 1 &&
 +               result < plan.outputs.size() && stack[0] == plan.outputs[result]) {
 +      ++result;
@@ -2074,7 +2219,8 @@ index 00000000..7a7fcfca
 +       std::memcmp(magic, "TLS4", 4) != 0 &&
 +       std::memcmp(magic, "TLS5", 4) != 0 &&
 +       std::memcmp(magic, "TLS6", 4) != 0 &&
-+       std::memcmp(magic, "TLS7", 4) != 0) ||
++       std::memcmp(magic, "TLS7", 4) != 0 &&
++       std::memcmp(magic, "TLS8", 4) != 0) ||
 +      !reader.ReadString(&source) || !IsString(script_source) ||
 +      Cast<String>(script_source)->ToStdString() != source ||
 +      !reader.ReadU32(&count)) {
@@ -2131,6 +2277,25 @@ index 00000000..7a7fcfca
 +              (!reader.ReadU32(&inline_only) || inline_only > 1 ||
 +               !ReadResultTree(reader, plan) ||
 +               (inline_only && plan.tree.empty()))) return false;
++          if (magic[3] >= '8') {
++            uint32_t paths;
++            if (!reader.ReadU32(&paths) ||
++                (paths && (paths != plan.inputs.size() || end || pos ||
++                           plan.inputs.find('T') != std::string::npos ||
++                           plan.outputs != "D"))) return false;
++            for (uint32_t j = 0; j < paths; ++j) {
++              uint32_t depth;
++              if (!reader.ReadU32(&depth) || !depth || depth > 64) return false;
++              auto& segments = plan.paths.emplace_back();
++              for (uint32_t k = 0; k < depth; ++k) {
++                std::string key;
++                if (!reader.ReadString(&key) || key.empty() ||
++                    key.find('\0') != std::string::npos) return false;
++                segments.push_back(std::move(key));
++              }
++            }
++          }
++          if (plan.needs_sqrt && plan.paths.empty()) return false;
 +#if V8_TARGET_ARCH_X64
 +          if (!inline_only && !plan.Compile(isolate)) continue;
 +#else
@@ -2188,7 +2353,8 @@ index 00000000..7a7fcfca
 +  sites->owner = shared;
 +  auto leaf = table.numeric_leaves.find(shared->EndPosition());
 +  if (leaf != table.numeric_leaves.end() &&
-+      leaf->second.arity == shared->internal_formal_parameter_count_without_receiver()) {
++      (leaf->second.paths.empty() ? leaf->second.arity : 1) ==
++          shared->internal_formal_parameter_count_without_receiver()) {
 +    sites->numeric_leaf = leaf->second;
 +  }
 +  Handle<BytecodeArray> code(shared->GetBytecodeArray(isolate), isolate);
@@ -2245,6 +2411,8 @@ index 00000000..7a7fcfca
 +      auto prediction = predictions.find(pos);
 +      if (prediction != predictions.end()) expected = prediction->second;
 +    }
++    const bool argument = literal && expected.starts_with("argument:");
++    if (argument) expected.replace(0, 9, "literal:");
 +    if (expected.empty() && !define) continue;
 +    std::string op;
 +    if (named) {
@@ -2333,6 +2501,7 @@ index 00000000..7a7fcfca
 +        continue;
 +      }
 +    }
++    if (argument) sites->argument_literals.insert(offset);
 +    sites->offsets.emplace(offset, op);
 +  }
 +  for (const auto& [pos, plan] : table.scalar_calls[shared->EndPosition()]) {
@@ -4660,10 +4829,10 @@ index 00000000..1378f9d8
 +}  // namespace v8
 diff --git a/src/compiler/turbolight-hints.h b/src/compiler/turbolight-hints.h
 new file mode 100644
-index 00000000..f5b25911
+index 00000000..eb0302e5
 --- /dev/null
 +++ b/src/compiler/turbolight-hints.h
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,167 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -4674,6 +4843,7 @@ index 00000000..f5b25911
 +#include <optional>
 +#include <string>
 +#include <unordered_map>
++#include <unordered_set>
 +#include <vector>
 +
 +#include "src/handles/handles.h"
@@ -4727,6 +4897,9 @@ index 00000000..f5b25911
 +  };
 +  struct ScalarCall {
 +    std::vector<ObjectRecipe> tree;
++    // A public object parameter can have several private numeric arguments.
++    std::vector<std::vector<std::string>> paths;
++    bool needs_sqrt = false;
 +    int target_end;
 +    int entry_end;
 +    int arity = 0;
@@ -4756,9 +4929,9 @@ index 00000000..f5b25911
 +  Handle<ObjectBoilerplateDescription> result_literal;
 +  int result_slot = -1;
 +  int result_flags = 0;
++  std::unordered_set<int> argument_literals;
 +  mutable std::unordered_map<Node*, Handle<Map>> result_maps;
-+  mutable std::unordered_map<Node*, const ObjectRecipe*> result_recipes;
-+  mutable std::unordered_map<const ObjectRecipe*, const ScalarCall*> recipe_owners;
++  mutable std::unordered_map<Node*, std::unordered_map<std::string, Node*>> children;
 +  // Keyed by the validated CreateObjectLiteral bytecode offset in owner.
 +  std::unordered_map<int, ScalarCall> scalar_calls;
 +  // Descriptor identity is local to this synchronous graph compilation.

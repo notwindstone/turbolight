@@ -5,7 +5,7 @@ import type { AggregateLeaf, NumericLeaf, Site, Span, Unit } from "./ir.ts";
 
 type Scope = { end: number; sites: Map<string, Site | null> } | { end: number; scalar: true };
 type GeneratedSite = { end: number; pos: number; operation: string; span?: Span };
-type CallPlan = { inlineOnly?: boolean; demands?: { caller: number; mask: string }[]; end: number; pos: number; target: number; entry: number } & (
+type CallPlan = { paths?: string[][]; inlineOnly?: boolean; demands?: { caller: number; mask: string }[]; end: number; pos: number; target: number; entry: number } & (
   | { program?: never; result?: never; inputs?: never }
   | NumericLeaf
   | (Omit<AggregateLeaf, "result"> & { result?: AggregateLeaf["result"]; arity?: number })
@@ -103,7 +103,7 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
 // Little-endian, length-prefixed build input. The exact module text prevents
 // accidentally applying positions to a different script in the same isolate.
 export function encodeSites(javascript: string, sites: GeneratedSite[], calls: CallPlan[] = []) {
-  const version = calls.some(c => "tree" in c && c.tree) ? "TLS7" :
+  const version = calls.some(c => c.paths) ? "TLS8" : calls.some(c => "tree" in c && c.tree) ? "TLS7" :
     calls.some(c => c.demands?.length) ? "TLS6" : calls.some(c => c.inputs) ? "TLS5" : calls.some(c => c.result) ? "TLS4" :
     calls.some(c => c.program) ? "TLS3" : calls.length ? "TLS2" : "TLS1";
   const chunks = [Buffer.from(version)];
@@ -164,6 +164,13 @@ export function encodeSites(javascript: string, sites: GeneratedSite[], calls: C
               }
             }
           }
+          if (version >= "TLS8") {
+            u32(call.paths?.length ?? 0);
+            for (const path of call.paths ?? []) {
+              u32(path.length);
+              for (const key of path) string(key);
+            }
+          }
         }
       }
     }
@@ -213,11 +220,22 @@ export function prepareSites(unit: Unit, names: string[], enabled: boolean, unbo
   const sites = generatedSites(unit, ends, new Set(entries.values()));
   const calls: CallPlan[] = [];
   if (enabled) {
+    if (unboxed) {
+      const starts = new Set(ir.allocations.flatMap(a => a.argumentObjects ?? [])
+        .map(id => at(ir.virtualObjects.objects, id).span[0]));
+      for (const site of sites) {
+        if (site.span && starts.has(site.span[0]))
+          site.operation = site.operation.replace(/^literal:/, "argument:");
+      }
+    }
     for (const fn of ir.functions) {
+      const target = ends.get(fn.id);
+      if (!selected.has(fn.id) || target === undefined) continue;
+      if (unboxed && fn.pathLeaf)
+        calls.push({ end: 0, pos: 0, target, entry: 0, ...fn.pathLeaf });
       if (!unboxed && !fn.aggregateLeaf?.tree) continue;
       const leaf = fn.aggregateLeaf ?? fn.numericLeaf;
-      const target = ends.get(fn.id);
-      if (leaf && selected.has(fn.id) && target !== undefined) {
+      if (leaf) {
         const { result } = leaf;
         let pos = 0;
         if (result) {

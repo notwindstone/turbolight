@@ -14,6 +14,8 @@ interface Edge {
 }
 
 export interface UseInfo {
+  readPaths: Set<string>;
+  writePaths: Set<string>;
   reads: Set<string>;
   writes: Set<string>;
   effects: Set<string>;
@@ -74,6 +76,7 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
   const all: UseInfo[] = [];
   function describe(root: ts.ParameterDeclaration | ts.ObjectLiteralExpression | ts.CallExpression, fn: ts.Node | undefined) {
     const info: UseInfo = {
+      readPaths: new Set(), writePaths: new Set(),
       reads: new Set(), writes: new Set(), effects: new Set(), edges: [], uses: [], aliases: [],
     };
     all.push(info);
@@ -96,18 +99,30 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
       }
       info.uses.push(use);
       if (ts.isPropertyAccessExpression(p) && p.expression === use) {
-        const parent = p.parent;
+        let access = p;
+        let path = access.name.text;
+        while (ts.isPropertyAccessExpression(access.parent) && access.parent.expression === access) {
+          access = access.parent;
+          path += "." + access.name.text;
+        }
+        const parent = access.parent;
         const update = ts.isPostfixUnaryExpression(parent) ||
           ts.isPrefixUnaryExpression(parent) &&
           [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(parent.operator);
-        const assign = ts.isBinaryExpression(parent) && parent.left === p &&
+        const assign = ts.isBinaryExpression(parent) && parent.left === access &&
           parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
           parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
-        if (assign || update || ts.isDeleteExpression(parent)) info.writes.add(p.name.text);
+        if (assign || update || ts.isDeleteExpression(parent)) {
+          info.writes.add(p.name.text);
+          info.writePaths.add(path);
+        }
         if (!(assign && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) &&
-            !ts.isDeleteExpression(parent)) info.reads.add(p.name.text);
-        if ((ts.isCallExpression(parent) && parent.expression === p) ||
-            (ts.isTaggedTemplateExpression(parent) && parent.tag === p))
+            !ts.isDeleteExpression(parent)) {
+          info.reads.add(p.name.text);
+          info.readPaths.add(path);
+        }
+        if ((ts.isCallExpression(parent) && parent.expression === access) ||
+            (ts.isTaggedTemplateExpression(parent) && parent.tag === access))
           info.effects.add("unknown-receiver");
       } else if (ts.isCallExpression(p) && p.arguments.includes(use)) {
         const decl = ts.isIdentifier(p.expression) ? symbol(p.expression)?.valueDeclaration : undefined;
@@ -151,6 +166,7 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
     params.set(fn, summaries);
   }
   const allocations = literals.map(node => ({ node, fn: owner(node), info: describe(node, owner(node)) }));
+  const resultUses = new Map(calls.map(call => [call, describe(call, owner(call))]));
   // Propagate effects across direct calls to a fixed point, including cycles.
   const graph = new SummaryGraph<UseInfo, ts.CallExpression>();
   for (const info of all) {
@@ -161,6 +177,8 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
   graph.solve((info, from, call) => {
     const reads = merge(info.reads, from.reads);
     const writes = merge(info.writes, from.writes);
+    const readPaths = merge(info.readPaths, from.readPaths);
+    const writePaths = merge(info.writePaths, from.writePaths);
     const before = info.effects.size;
     for (let value of from.effects) {
       if (value === "return") {
@@ -169,10 +187,12 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
       }
       info.effects.add(value);
     }
-    return reads || writes || before !== info.effects.size;
+    return reads || writes || readPaths || writePaths || before !== info.effects.size;
   });
   const report = (info: UseInfo): Summary => ({
     reads: [...info.reads].sort(), writes: [...info.writes].sort(),
+    ...([...info.readPaths].some(p => p.includes(".")) && { readPaths: [...info.readPaths].sort() }),
+    ...([...info.writePaths].some(p => p.includes(".")) && { writePaths: [...info.writePaths].sort() }),
     effects: [...info.effects].sort(),
     targets: info.edges.map(({ target, index }) => ({ id: target.id, parameter: index })),
   });
@@ -181,7 +201,7 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
   // Combine all calls from one compiled body. Another caller can request a
   // different subset. Unresolved uses retain the entire public result.
   const demands = new Map<FunctionIR, Map<string, Set<string> | null>>();
-  for (const call of calls) {
+  for (const [call, info] of resultUses) {
     const decl = symbol(call.expression)?.valueDeclaration;
     const fn = owner(call);
     if (!hasBody(decl) || !hasBody(fn)) continue;
@@ -190,19 +210,20 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
     const uses = demands.get(target) ?? new Map<string, Set<string> | null>();
     demands.set(target, uses);
     if (uses.get(caller.id) === null) continue;
-    const info = describe(call, fn);
-    if (info.effects.size || info.writes.size || info.edges.length || !info.reads.size) {
+    if (info.effects.size || info.writes.size || !info.readPaths.size) {
       uses.set(caller.id, null);
     } else {
       const fields = uses.get(caller.id) ?? new Set<string>();
-      merge(fields, info.reads);
+      merge(fields, info.readPaths);
       uses.set(caller.id, fields);
     }
   }
 
   const exported = new Set(ir.exports.map(e => e.id));
   // Only parameter reads, literals and arithmetic can run in a leaf.
-  function arithmetic(root: ts.Expression, indexOf: (n: ts.Expression) => number, wide = false) {
+  function arithmetic(root: ts.Expression, indexOf: (n: ts.Expression) => number,
+                      mode: "registers" | "aggregate" | "paths" = "registers") {
+    const wide = mode !== "registers";
     // Emit a postfix sequence alongside the tagged sibling expression.
     // 0..7 select fields, 8 carries a binary64 constant, 9..12 combine two values.
     const program: Program = [];
@@ -218,6 +239,21 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
         const bits = Buffer.alloc(8);
         bits.writeDoubleLE(Number(n.text));
         return operand(bits.toString("hex"), n.getText(source));
+      }
+      if (mode === "paths" && ts.isCallExpression(n) && n.arguments.length === 1 &&
+          ir.builtinCalls.some(b => b.target === "Math.sqrt" && b.span[0] === n.getStart(source) && b.span[1] === n.end)) {
+        const input = expression(at(n.arguments, 0));
+        if (!input) return;
+        program.push(14);
+        return "Math.sqrt(" + input + ")";
+      }
+      if (mode === "paths" && ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.AsteriskAsteriskToken &&
+          ts.isNumericLiteral(n.right) && Number(n.right.text) === 2) {
+        const field = indexOf(unwrap(n.left));
+        if (field < 0) return;
+        program.push(16 + field, 16 + field, 11);
+        ++depth;
+        return "($" + field + " ** 2)";
       }
       const index = indexOf(n);
       if (index >= 0) return operand(index + (wide ? 16 : 0), "$" + index);
@@ -255,14 +291,36 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
       if (!layout) continue;
       for (const [caller, fields] of demands.get(fn) ?? []) {
         if (!fields) continue;
-        const mask = layout.paths.map(path =>
-          fields.has(at(path.split("."), 0)) ? "1" : "0").join("");
+        // Reading an entire subtree keeps all its leaves. Conversely, an
+        // access below an opaque reference still needs the reference.
+        const reads = [...fields];
+        const mask = layout.paths.map(path => reads.some(read =>
+          path === read || path.startsWith(read + ".") || read.startsWith(path + ".")
+        ) ? "1" : "0").join("");
         if (mask.includes("0") && mask.includes("1"))
           (fn.resultDemand ??= []).push({ caller, mask });
       }
       const leaf = returnLeaf(ir, object, inputs, layout, !!fn.resultDemand);
       if (leaf?.inputs !== undefined) fn.aggregateLeaf = leaf;
       else if (leaf) fn.numericLeaf = { arity: params.length, ...leaf };
+    } else if (inputs === "T" && bindings[0]) {
+      // Only a closed expression over numeric data fields can bypass the
+      // public helper. The backend guards each path before the private call.
+      const paths: string[][] = [];
+      const { program } = arithmetic(value, n => {
+        if (!numeric(n)) return -1;
+        const path: string[] = [];
+        while (ts.isPropertyAccessExpression(n) && !n.questionDotToken && ts.isIdentifier(n.name)) {
+          path.unshift(n.name.text);
+          n = unwrap(n.expression);
+        }
+        if (!path.length || path.length > 64 || !ts.isIdentifier(n) || symbol(n) !== bindings[0]) return -1;
+        const index = paths.findIndex(p => p.join(".") === path.join("."));
+        return index >= 0 ? index : paths.push(path) - 1;
+      }, "paths");
+      if (program && paths.length <= 252 && paths.some(path => path.length > 1)) {
+        fn.pathLeaf = { paths, program: [...program, 13], inputs: "D".repeat(paths.length), outputs: "D" };
+      }
     } else if (inputs.length <= 8 && !inputs.includes("T")) {
       const { program } = arithmetic(value, indexOf);
       if (program) fn.numericLeaf = { arity: params.length, program };
@@ -287,6 +345,24 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
     if (decl.parameters.length !== 1 || !arg || !expression)
       return skip("unsupported-helper");
     if (!object) return skip("unsupported-fields");
+    if (target.pathLeaf) {
+      const ids = new Set<number>();
+      for (const path of target.pathLeaf.paths) {
+        let current = object;
+        for (const [i, key] of path.entries()) {
+          ids.add(current.id);
+          const field = objects.fields(current).find(f => f.name === key)?.value;
+          if (!field) return skip("unknown-path");
+          if (i === path.length - 1) {
+            if (field.type !== "number") return skip("non-numeric-path");
+          } else {
+            if (field.op !== "object") return skip("unknown-child");
+            current = at(ir.virtualObjects.objects, field.object);
+          }
+        }
+      }
+      return { ...result, argumentObjects: [...ids], reason: "field-paths" };
+    }
     const layout = objects.fields(object);
     const inputs = layout.map(f => f.value.type === "number" ? "D" : "T").join("");
     const wide = inputs.length > 8 || inputs.includes("T");
@@ -305,7 +381,7 @@ export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, i
     const { body, program } = arithmetic(expression, n => {
       const index = field(n);
       return inputs[index] === "D" && numeric(n) ? index : -1;
-    }, wide);
+    }, wide ? "aggregate" : "registers");
     if (!body || !info.reads.size) return skip("unsupported-expression");
     const boundary = { caller: caller.id, target: target.id, fields, body, call: span(call) };
     if (wide) {

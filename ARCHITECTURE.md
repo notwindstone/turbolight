@@ -98,7 +98,7 @@ compiled native frames requires the additional machinery below.
 | 1 | Logical virtual object IR with stable allocation identities, ordered shapes, typed initial values, uses and effects | Implemented |
 | 2 | Fixed layouts of arbitrary field count and mixed representations | Implemented |
 | 3 | Calling convention for aggregate arguments and results in registers and stack slots | Implemented on x64 for closed leaves |
-| 4 | Nested virtual objects and dead-field elimination | Nested results and top-level field pruning implemented |
+| 4 | Nested virtual objects and dead-field elimination | Implemented for fixed trees and closed numeric consumers |
 | 5 | Composition through several independently compiled functions | Deferred |
 | 6 | Interprocedural mutation and alias analysis | Deferred |
 | 7 | Deferred materialization and coordinated deoptimization of affected frames | Deferred |
@@ -108,7 +108,7 @@ A stack argument slot in priority 3 carries a value. A stack object in
 priority 8 has an address, identity, lifetime and GC obligations. Keep these
 decisions separate.
 
-Priority 4 is in progress. The [Turboshaft optimization plan](#turboshaft-optimization-plan)
+Priority 5 is next. The [Turboshaft optimization plan](#turboshaft-optimization-plan)
 uses its field analysis to specialize calls across function boundaries.
 
 ### Logical objects in the frontend
@@ -150,6 +150,37 @@ for an observable use. Opaque initializers keep the ordinary JS path.
 The generic path can reference an inlined helper's literal boilerplate.
 The image records its linked export, source extent and constant pool index.
 The loader checks the declaration and literal kind before installation.
+
+### Nested arguments and field demand
+
+Priority 4 has three stages. First, specialize the private return signature
+for the fields each caller reads. Second, represent nested literal results
+as trees of distinct virtual objects. Third, propagate complete field paths
+through the summary graph and promote the selected fields to arguments.
+
+In the [distance example](benchmarks/paths/fixture.ts), `run` passes the
+result of `particle` to `distance`. The latter reads `position.x` and
+`position.y`. Its summary propagates those paths back to the result of
+`particle`. The private producer returns two doubles. The private consumer
+takes those doubles and returns one. Neither call requires inlining.
+
+TLS8 appends a path count to each typed program. A nonzero count identifies
+a helper with one public object parameter and one private double per unique
+path. Each path contains 1 to 64 length-prefixed keys. The helper must return
+a closed numeric expression. Supported operations include arithmetic,
+squares of fields and, with frozen intrinsics, `Math.sqrt`.
+
+For a fresh argument literal, the builder reads constants from V8's literal
+description. Bytecode still evaluates dynamic initializers in order. For a
+producer result, the builder uses the same tree as the recovery graph.
+Child links predict layouts. The builder checks the actual map at every
+level and loads current values before the call. A replaced child, accessor
+or nonnumeric value can force a return to Ignition with the original argument.
+V8 can remove redundant guards, loads and allocations.
+
+An opaque wrapper can transmit demand without qualifying for a private
+entry. General composition through such wrappers and across branches is
+part of priority 5. Unknown uses keep the complete recovery graph.
 
 ### Fixed layouts with mixed fields
 
@@ -321,7 +352,7 @@ Use `--no-inline --no-field-pruning` to inspect the full private signature.
 
 Further work builds on this analysis.
 
-1. Extend function summaries with field reads and writes, alias relationships,
+1. Extend field and effect summaries with richer alias relationships,
    argument capture, exceptions, allocation and calls to unknown code. Propagate
    effects to a fixed point across recursive groups. Treat unknown effects
    conservatively. This follows the approach of LLVM's Attributor.
@@ -334,7 +365,7 @@ Further work builds on this analysis.
    call targets and required result fields. Reuse identical versions. Limit
    code growth per function and per image. Keep the ordinary entry available
    when a guard fails or the compiler reaches the limit.
-4. Apply argument promotion and scalar replacement to nested fields. Remove
+4. Extend argument promotion beyond closed expressions. Remove
    a field only if neither JS code nor a deoptimization frame needs it.
    Preserve the evaluation order of initializers that can throw or cause
    side effects, even when the caller discards their values.

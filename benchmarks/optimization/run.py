@@ -15,10 +15,12 @@ BUN = ROOT / "tools/bun-linux-x64/bun"
 RUNNER = ROOT / "v8/out/x64.release/runtime/dist/tlrun"
 DRIVER = ROOT / "compiler/ts-hints/compile.mjs"
 FIXTURES = {
-    "nested": "field-demand=1100 parameters=2 results=2",
-    "wide": "field-demand=100000001 parameters=2 results=2",
-    "escape": "unboxed-call=score",
-    "returns": "unboxed-call=step",
+    "paths": ("field-demand=1100 parameters=2 results=2",
+              "aggregate-call=distance inputs=DD outputs=D"),
+    "nested": ("field-demand=1100 parameters=2 results=2",),
+    "wide": ("field-demand=100000001 parameters=2 results=2",),
+    "escape": ("unboxed-call=score",),
+    "returns": ("unboxed-call=step",),
 }
 CONFIGS = {
     "ordinary": ["--no-inline", "--no-scalar-calls"],
@@ -46,10 +48,10 @@ def execute(*command, cwd=ROOT):
     return process
 
 
-def measure(directory, label):
+def measure(directory, label, name):
     if label in CONFIGS:
         trace = execute(RUNNER, "--trace", directory / label / "app.tli", *ARGS)
-        expected = 1 if label == "inline" else 0
+        expected = (2 if name == "paths" else 1) if label == "inline" else 0
         times = [int(x) / 1e6 for x in re.findall(
             r"call_ns=(\d+) native=1 feedback=0 unchanged=1", trace.stderr)]
         if (len(times) != len(ARGS) or "initializer_native=1\n" not in trace.stderr
@@ -67,13 +69,13 @@ def benchmark(name, directory, rounds):
     print(f"\n{name}: build_ms  image_bytes")
     source = ROOT / "benchmarks" / name / "fixture.ts"
     for label, flags in CONFIGS.items():
-        if label == "inline" and name == "nested":
+        if label == "inline" and name in ("nested", "paths"):
             flags = []
         dest = directory / label
         start = perf_counter()
         build = execute(NODE, DRIVER, "--explain", *flags, source, "--module", "run", "[]", dest)
         elapsed = (perf_counter() - start) * 1000
-        if label == "private" and FIXTURES[name] not in build.stderr:
+        if label == "private" and any(marker not in build.stderr for marker in FIXTURES[name]):
             raise RuntimeError(f"Missing specialization for {name}\n{build.stderr}")
         if (dest / "module.mjs").read_bytes() != (directory / "ordinary/module.mjs").read_bytes():
             raise RuntimeError("The configurations emitted different JavaScript")
@@ -83,7 +85,7 @@ def benchmark(name, directory, rounds):
     reference = None
     for _ in range(rounds):
         for label, rows in samples.items():
-            first, warm, values = measure(directory, label)
+            first, warm, values = measure(directory, label, name)
             if reference is None:
                 reference = values
             if len(values) != len(ARGS) or values != reference:

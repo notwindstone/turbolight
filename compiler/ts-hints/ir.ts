@@ -46,6 +46,8 @@ export interface VirtualObjects {
 }
 
 export interface Summary {
+  readPaths?: string[];
+  writePaths?: string[];
   reads: string[];
   writes: string[];
   effects: string[];
@@ -68,6 +70,7 @@ export interface FunctionIR extends Located {
   parameters: Summary[];
   numericLeaf?: NumericLeaf;
   aggregateLeaf?: AggregateLeaf;
+  pathLeaf?: { inputs: string; outputs: "D"; paths: string[][]; program: Program };
   resultDemand?: { caller: string; mask: string }[];
 }
 
@@ -76,6 +79,7 @@ export type Allocation = Located & Summary & {
   reason?: string;
   entry?: string;
   unboxed?: boolean;
+  argumentObjects?: number[];
 } & (
   | { caller?: never; reason: string }
   | { caller: string; target: string; fields: string[]; call: Span } & (

@@ -239,3 +239,21 @@ test("result demand joins reads within a caller and isolates escapes", t => {
   assert.deepEqual(pack.resultDemand, [{ caller: one.id, mask: "101" }, { caller: two.id, mask: "010" }]);
   assert.equal(effect.aggregateLeaf, undefined);
 });
+
+test("recursive summaries propagate nested reads and writes to result demands", t => {
+  const { ir } = compileUnit(source(t, `
+    export function make(x: number) { return {a: {x, y: x}, b: x}; }
+    type Item = ReturnType<typeof make>;
+    export function read(p: Item, n: number): number {
+      return n ? relay(p, n - 1) : p.a.x;
+    }
+    export function relay(p: Item, n: number): number { return read(p, n); }
+    export function bump(p: Item) { p.a.y++; }
+    export function run(x: number) { return relay(make(x), 2); }
+  `));
+  const fn = name => ir.functions.find(f => f.name === name);
+  assert.deepEqual(fn("relay").parameters[0].readPaths, ["a.x"]);
+  assert.deepEqual(fn("bump").parameters[0].writePaths, ["a.y"]);
+  assert.deepEqual(fn("make").resultDemand, [{ caller: fn("run").id, mask: "100" }]);
+  assert.equal(fn("relay").pathLeaf, undefined);
+});

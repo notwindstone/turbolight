@@ -452,9 +452,9 @@ test("replacing a scalar call target materializes the object for Ignition", t =>
   assert.match(result.stderr, /native=0 feedback=0 unchanged=1/);
 });
 
-for (const abi of ["tagged", "unboxed", "pair-return", "wide", "wide-pruned", "nested"]) {
+for (const abi of ["tagged", "unboxed", "pair-return", "wide", "wide-pruned", "nested", "paths"]) {
   test(`non-inlined ${abi} calls eliminate the object in machine code`, t => {
-    const dirName = abi === "nested" ? "nested" : abi.startsWith("wide") ? "wide" : abi === "pair-return" ? "returns" : "escape";
+    const dirName = ["paths", "nested"].includes(abi) ? abi : abi.startsWith("wide") ? "wide" : abi === "pair-return" ? "returns" : "escape";
     const fixture = fs.readFileSync(path.join(root, "benchmarks", dirName, "fixture.ts"), "utf8");
     const options = ["--no-inline"];
     if (abi === "wide") options.push("--no-field-pruning");
@@ -480,16 +480,22 @@ for (const abi of ["tagged", "unboxed", "pair-return", "wide", "wide-pruned", "n
       assert.match(caller, /JSFunction __tl_scalar_/);
       assert.doesNotMatch(caller, /AllocateInYoungGeneration/);
     } else {
-      assert.deepEqual(ir.nativeEntries, ["run", dirName === "nested" ? "particle" : dirName === "escape" ? "score" : "step"]);
+      assert.deepEqual(ir.nativeEntries, abi === "paths" ? ["run", "particle", "distance"] : ["run", dirName === "nested" ? "particle" : dirName === "escape" ? "score" : "step"]);
       assert.doesNotMatch(caller, /JSFunction __tl_scalar_/);
       // Follow the relative call and inspect the private callee.
       const destinations = [...caller.matchAll(/call (0x[0-9a-f]+) +<\+0x[0-9a-f]+>/g)]
         .map(match => match[1]);
-      assert.equal(new Set(destinations).size, 1, "peeled and loop calls must share a leaf");
+      assert.equal(new Set(destinations).size, abi === "paths" ? 2 : 1, "peeled and loop calls must share a leaf");
       const [dest] = destinations;
       const leaf = caller.split("\n" + dest + " ")[1]?.split(/\bretl?\b/)[0];
       assert.ok(leaf);
-      if (abi === "nested") {
+      if (abi === "paths") {
+        assert.match(leaf, /mulsd/);
+        const consumer = caller.split("\n" + destinations[1] + " ")[1]?.split(/\bretl?\b/)[0];
+        assert.match(consumer, /mulsd[\s\S]*addsd[\s\S]*sqrtsd/);
+        assert.doesNotMatch(consumer, /call |push |Allocate/);
+        assert.doesNotMatch(caller, /Map\[|CreateObjectLiteral|GetProperty/);
+      } else if (abi === "nested") {
         assert.match(leaf, /mulsd xmm0/);
         assert.doesNotMatch(caller, /Map\[24\]|CreateObjectLiteral|GetProperty/);
       } else if (abi === "wide") {
@@ -513,7 +519,8 @@ for (const abi of ["tagged", "unboxed", "pair-return", "wide", "wide-pruned", "n
     assert.doesNotMatch(caller, /CreateObjectLiteral|Map\[20\]/);
     const result = run("[1000000,0.01]", '[5,"4"]');
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout, dirName === "wide" ? "1999.9112475823833\n84.99695005299954\n"
+    assert.equal(result.stdout, dirName === "paths" ? "2.2360744985912495\n45.87803732933936\n"
+      : dirName === "wide" ? "1999.9112475823833\n84.99695005299954\n"
       : "999.9566452385321\n44.997754044839584\n");
     assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
   });
@@ -926,3 +933,57 @@ for (const options of [[], ["--no-scalar-calls"]]) {
     assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
   });
 }
+
+test("nested argument paths preserve initializer effects through a number guard", t => {
+  const { diagnostics, run } = compileFixture(t, `
+    let calls = 0;
+    function tick(x: number) { ++calls; return x; }
+    export function sum(p: {point: {x: number, y: number}}) {
+      return p.point.x + p.point.y + p.point.x;
+    }
+    export function run(x: number) {
+      const p = {point: {x: tick(x), y: 1}, unused: tick(3)};
+      return sum(p) + "," + calls;
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /aggregate-call=sum inputs=DD outputs=D/);
+  const result = run("[2]", '["a"]', "[3]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "5,2\na1a,4\n7,6\n");
+  assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
+});
+
+test("path guards reload mutated children and resume before an accessor", t => {
+  const { diagnostics, run } = compileFixture(t, `
+    let reads = 0;
+    export function pack(x: number) { return {point: {x}, other: x}; }
+    export function twice(p: ReturnType<typeof pack>) {
+      return p.point.x + p.point.x;
+    }
+    export function run(x: number) {
+      const p = pack(x);
+      p.point.x = x + 1;
+      if (x < 0) p.point = {get x() { return ++reads; }};
+      return twice(p);
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /aggregate-call=twice inputs=D outputs=D/);
+  const result = run("[2]", "[-1]", "[-1]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "6\n3\n7\n");
+});
+
+test("compatibility mode calls the current Math.sqrt implementation", t => {
+  const { diagnostics, run } = compileFixture(t, `
+    export function pack(x: number) { return {point: {x}}; }
+    export function lengthOf(p: ReturnType<typeof pack>) { return Math.sqrt(p.point.x); }
+    export function run(x: number) {
+      Math.sqrt = n => n + 4;
+      return lengthOf(pack(x));
+    }
+  `, "--module", "run", ["--explain", "--no-inline", "--compat"]);
+  assert.doesNotMatch(diagnostics, /aggregate-call=lengthOf/);
+  const result = run("[9]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "13\n");
+});
