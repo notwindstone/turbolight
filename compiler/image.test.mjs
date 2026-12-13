@@ -1658,3 +1658,25 @@ test("anonymous structural object types specialize across reordered literals and
     .map(m => m[1]), ["1", "1", "1"], result.stderr);
   assert.equal(result.stdout, "12\n12\n22\n");
 });
+
+test("expanded frozen Math, String, Array, Number, and TypedArray.length builtins stay native", t => {
+  const { run } = compileFixture(t, `
+    export function run(s: string, x: number) {
+      const a: number[] = [1, 2, 3, 4];
+      const ta = new Float64Array(4);
+      const sub = s.slice(1, 4);
+      const has = s.startsWith("h") && s.endsWith("o") && s.includes("ell");
+      const m = Math.min(Math.max(x, 1), 10) + Math.imul(3, 4) + Math.clz32(1);
+      const ok = Number.isFinite(m) && Number.isInteger(m) && !Number.isNaN(m);
+      const idx = a.indexOf(3) + (a.includes(4) ? 1 : 0) + (a.at(-1) ?? 0);
+      return m + ta.length + sub.indexOf("ll") + idx + (has ? 10 : 0) + (ok ? 100 : 0);
+    }
+  `, "--module", "run");
+  const result = run('["hello",5]', '["hello",20]');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
+    .map(m => m[1]), ["1", "1"], result.stderr);
+  // x=5: m=5+12+31=48, ta.length=4, sub="ell" indexOf("ll")=1, idx=2+1+4=7, has=10, ok=100 -> 170
+  // x=20: m=10+12+31=53, ... -> 175
+  assert.equal(result.stdout, "170\n175\n");
+});

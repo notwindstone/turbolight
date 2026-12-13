@@ -446,3 +446,25 @@ test("anonymous inline object types collect physical layouts by structural key",
   assert.ok(ops.includes("load:y@x,y;y,x"), ops.join(","));
   assert.ok(ops.includes("load:success@success|T"), ops.join(","));
 });
+
+test("expanded Math, String, Array, Number, and TypedArray.length hints emit cleanly", t => {
+  const unit = compileUnit(source(t, `
+    export function kernel(s: string, a: number[], ta: Float64Array, x: number) {
+      const sub = s.slice(1, 3);
+      const ok = s.startsWith("a") && s.includes("b") && a.includes(x) && Number.isFinite(x);
+      return Math.min(Math.max(x, 0), Math.imul(a.at(0) ?? 0, 2)) + ta.length + sub.indexOf("b") + (ok ? 1 : 0);
+    }
+  `));
+  const ops = generatedSites(unit).map(s => s.operation);
+  for (const expected of [
+    "load-method:String.prototype.slice",
+    "load-method:String.prototype.startsWith",
+    "load-method:String.prototype.includes",
+    "load-method:String.prototype.indexOf",
+    "load-method:ArrayNumber.prototype.includes",
+    "load-method:ArrayNumber.prototype.at",
+    "load:length@Float64Array",
+  ]) {
+    assert.ok(ops.includes(expected), ops.join(","));
+  }
+});

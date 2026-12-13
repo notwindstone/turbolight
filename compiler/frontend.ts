@@ -64,6 +64,15 @@ const builtinContainerMethods = new Map<string, Set<string>>([
   ["Set", new Set(["has", "add", "delete"])],
 ]);
 
+const stringMethods = new Set([
+  "charCodeAt", "codePointAt", "slice", "substring",
+  "indexOf", "includes", "startsWith", "endsWith",
+]);
+
+const arrayMethods = new Set([
+  "push", "pop", "at", "indexOf", "includes", "slice",
+]);
+
 function isNumber(type: ts.Type): boolean {
   return !!(type.flags & ts.TypeFlags.NumberLike) ||
     (type.isUnion() && type.types.every(isNumber));
@@ -258,17 +267,22 @@ export function compileUnit(input: string): Unit {
         if (container && builtinContainerMethods.get(container)?.has(node.name.text)) {
           builtinMethod = `${container}.prototype.${node.name.text}`;
         } else if (stringy(receiver)) {
-          if (node.name.text === "charCodeAt") {
-            builtinMethod = "String.prototype.charCodeAt";
+          if (stringMethods.has(node.name.text)) {
+            builtinMethod = `String.prototype.${node.name.text}`;
           } else if (node.name.text === "length") {
             builtinShape = "String";
           }
         } else {
-          const arr = arrayKind(receiver);
-          if (arr && (node.name.text === "push" || node.name.text === "pop")) {
-            builtinMethod = `${arr}.prototype.${node.name.text}`;
-          } else if (arr && node.name.text === "length") {
-            builtinShape = arr;
+          const ta = typedArray(receiver);
+          if (ta && node.name.text === "length") {
+            builtinShape = ta;
+          } else {
+            const arr = arrayKind(receiver);
+            if (arr && arrayMethods.has(node.name.text)) {
+              builtinMethod = `${arr}.prototype.${node.name.text}`;
+            } else if (arr && node.name.text === "length") {
+              builtinShape = arr;
+            }
           }
         }
       }

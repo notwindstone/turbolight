@@ -2270,7 +2270,7 @@ index 9c7d7c3a..de1a3065 100644
    // without elements up to the number of properties that the stubs can handle.
    if ((p.flags() & AggregateLiteral::kIsShallow) != 0 &&
 diff --git a/src/compiler/js-native-context-specialization.cc b/src/compiler/js-native-context-specialization.cc
-index 8e22134c..584ff9a9 100644
+index 8e22134c..4f69c41d 100644
 --- a/src/compiler/js-native-context-specialization.cc
 +++ b/src/compiler/js-native-context-specialization.cc
 @@ -4,7 +4,9 @@
@@ -2292,7 +2292,7 @@ index 8e22134c..584ff9a9 100644
  #include "src/compiler/type-cache.h"
  #include "src/flags/flags.h"
  #include "src/handles/handles.h"
-@@ -2582,10 +2586,322 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
+@@ -2582,10 +2586,336 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
    }
  
    switch (feedback->kind()) {
@@ -2462,6 +2462,20 @@ index 8e22134c..584ff9a9 100644
 +                broker()->GetFeedbackSlotKind(source));
 +            return ReduceNamedAccess(node, value, static_feedback, access_mode,
 +                                     source, key);
++          }
++          if (!resolved_map.has_value() && access_mode == AccessMode::kLoad &&
++              prop_name == "length" && !receiver_shape.empty()) {
++            Handle<Map> ta_map;
++            if (TurbolightTypedArrayMap(isolate(), receiver_shape).ToHandle(&ta_map)) {
++              ZoneVector<MapRef> maps(zone());
++              maps.push_back(MakeRef(broker(), *ta_map));
++              ZoneVector<OptionalObjectRef> handlers(1, zone());
++              NamedAccessFeedback static_feedback(
++                  broker(), *static_name, maps, handlers,
++                  broker()->GetFeedbackSlotKind(source));
++              return ReduceNamedAccess(node, value, static_feedback, access_mode,
++                                       source, key);
++            }
 +          }
 +          if (!resolved_map.has_value() && receiver_shape == "String" &&
 +              access_mode == AccessMode::kLoad && prop_name == "length") {
@@ -2845,10 +2859,10 @@ index ce2d91e3..b7cfc53f 100644
        case IrOpcode::kArgumentsLengthState:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..9a2d91a2
+index 00000000..58c35ca8
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,2765 @@
+@@ -0,0 +1,2772 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -3722,7 +3736,14 @@ index 00000000..9a2d91a2
 +    {"Set", -1}, {"prototype", 16}, {"has", 17}, {"add", 17},
 +    {"delete", 17},
 +    {"push", 9}, {"pop", 9},
-+    {"String", -1}, {"prototype", 23}, {"charCodeAt", 24}};
++    {"String", -1}, {"prototype", 23}, {"charCodeAt", 24},
++    {"min", 0}, {"max", 0}, {"pow", 0}, {"imul", 0}, {"clz32", 0},
++    {"fround", 0}, {"sin", 0}, {"cos", 0}, {"log", 0}, {"exp", 0},
++    {"fromCharCode", 23},
++    {"slice", 24}, {"substring", 24}, {"indexOf", 24}, {"includes", 24},
++    {"startsWith", 24}, {"endsWith", 24}, {"codePointAt", 24},
++    {"at", 9}, {"indexOf", 9}, {"includes", 9}, {"slice", 9},
++    {"Number", -1}, {"isFinite", 48}, {"isNaN", 48}, {"isInteger", 48}};
 +
 +Handle<JSReceiver> ResolveIntrinsic(Isolate* isolate, uint32_t index) {
 +  const auto& spec = kIntrinsics[index];
@@ -6340,10 +6361,10 @@ index 00000000..47baa6c5
 +#endif  // V8_COMPILER_TURBOLIGHT_INTRINSICS_H_
 diff --git a/src/compiler/turbolight-layout.h b/src/compiler/turbolight-layout.h
 new file mode 100644
-index 00000000..e6e25c4d
+index 00000000..fa5c537e
 --- /dev/null
 +++ b/src/compiler/turbolight-layout.h
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,187 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -6392,6 +6413,23 @@ index 00000000..e6e25c4d
 +    case 19: return handle(nc->initial_map_prototype_map(), isolate);
 +    case 20: return handle(nc->initial_set_prototype_map(), isolate);
 +    case 21: return handle(nc->initial_string_prototype()->map(), isolate);
++    case 22: case 23: case 24: case 25: case 26:
++    case 27: case 28: case 29: case 30: {
++      Handle<Map> ta_map;
++      if (!TurbolightBuiltinMapByKind(isolate, kind - 22).ToHandle(&ta_map)) {
++        return {};
++      }
++      if (!IsJSObject(ta_map->prototype())) return {};
++      return handle(Cast<JSObject>(ta_map->prototype())->map(), isolate);
++    }
++    case 31: {
++      Handle<Map> ta_proto_map;
++      if (!TurbolightBuiltinMapByKind(isolate, 30).ToHandle(&ta_proto_map)) {
++        return {};
++      }
++      if (!IsJSObject(ta_proto_map->prototype())) return {};
++      return handle(Cast<JSObject>(ta_proto_map->prototype())->map(), isolate);
++    }
 +    default: return {};
 +  }
 +  if (!fun->has_initial_map()) return {};
@@ -6414,7 +6452,7 @@ index 00000000..e6e25c4d
 +
 +inline std::optional<uint8_t> TurbolightBuiltinMapKind(Isolate* isolate,
 +                                                       Tagged<Map> map) {
-+  for (uint8_t i = 0; i <= 21; ++i) {
++  for (uint8_t i = 0; i <= 31; ++i) {
 +    Handle<Map> candidate;
 +    if (TurbolightBuiltinMapByKind(isolate, i).ToHandle(&candidate) &&
 +        *candidate == map) {
