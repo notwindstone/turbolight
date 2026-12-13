@@ -1771,26 +1771,35 @@ test("interprocedural callback specialization handles monomorphic guards and mul
   assert.equal(result.stdout, "59\n96\n");
 });
 
-test("collection fusion eliminates intermediate arrays for filter/map/reduce and Object.values", t => {
+test("collection fusion eliminates intermediate arrays for filter/map/reduce, toSorted/reverse, and Object.values", t => {
   const { run } = compileFixture(t, `
     interface Vec3 { x: number; y: number; z: number; }
     export function pipeline(arr: number[]): number {
       return arr.filter(x => x > 0).map((x, idx) => x * 2 + idx).reduce((a, b) => a + b, 0);
     }
+    export function sortedDesc(arr: number[]): number[] {
+      return arr.filter(x => x > 0).map(x => x * 2).toSorted((a, b) => a - b).reverse();
+    }
+    export function revReduce(arr: number[]): number {
+      return arr.map(x => x + 1).toReversed().reduce((a, b) => a * 10 + b, 0);
+    }
     export function sumVec(v: Vec3): number {
-      return Object.values(v).reduce((a, b) => a + b, 0);
+      return Object.values(v).filter(x => x > 2).map(x => x * 10).reduce((a, b) => a + b, 0);
     }
     export function run(scale: number) {
       const data: number[] = [-3, 1, -1, 4, 2];
+      const small: number[] = [1, 2, 3];
       const v: Vec3 = { x: 1.5 * scale, y: 2.5 * scale, z: 3.5 * scale };
-      return pipeline(data) + sumVec(v);
+      const top = sortedDesc(data);
+      return pipeline(data) + top[0] + top[2] + revReduce(small) + sumVec(v) + data[0];
     }
   `, "--module", "run", ["--no-inline"]);
   const result = run("[1]", "[2]");
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
     .map(m => m[1]), ["1", "1"], result.stderr);
-  // filtered: [1, 4, 2], mapped with compacted idx: [2+0, 8+1, 4+2] = [2, 9, 6], sum = 17
-  // sumVec(scale=1) = 7.5 -> 24.5; sumVec(scale=2) = 15 -> 32
-  assert.equal(result.stdout, "24.5\n32\n");
+  // pipeline=17, top=[8,4,2] -> top[0]+top[2]=10, revReduce([1,2,3])=[4,3,2]->432, data[0]=-3
+  // scale=1: v=[1.5,2.5,3.5] -> >2: [2.5,3.5] *10 -> 60 -> 17+10+432+60-3 = 516
+  // scale=2: v=[3,5,7] -> >2: [3,5,7] *10 -> 150 -> 17+10+432+150-3 = 606
+  assert.equal(result.stdout, "516\n606\n");
 });

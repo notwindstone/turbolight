@@ -7,6 +7,28 @@ export interface PureCallback {
   body: string;
 }
 
+export type PipelineSource =
+  | { kind: "array"; exprText: string; reversed?: boolean }
+  | { kind: "object-values"; exprText: string; props: string[]; shape: string };
+
+export type StreamOp =
+  | { kind: "filter"; cb: PureCallback }
+  | { kind: "map"; cb: PureCallback };
+
+export type PostArrayOp =
+  | { kind: "sort"; cmpText: string }
+  | { kind: "reverse" };
+
+export type PipelineSink =
+  | { kind: "reduce"; cb: PureCallback; initText: string }
+  | { kind: "collect"; postOps: PostArrayOp[] };
+
+export interface Pipeline {
+  source: PipelineSource;
+  ops: StreamOp[];
+  sink: PipelineSink;
+}
+
 const PURE_BINARY = new Set<ts.SyntaxKind>([
   ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.AsteriskToken,
   ts.SyntaxKind.SlashToken, ts.SyntaxKind.PercentToken,
@@ -70,6 +92,185 @@ function inlineCallback(cb: PureCallback, args: string[]): string {
   return out;
 }
 
+function parseSource(
+  expr: ts.Expression,
+  source: ts.SourceFile,
+  checker: ts.TypeChecker,
+  arrayKind: (node: ts.Expression) => "ArrayNumber" | "ArrayAny" | null,
+  typeKeys: (t: ts.Type) => string[] | null,
+  typeShapes: Map<string, Set<string>>,
+): PipelineSource | null {
+  if (ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression) &&
+      ts.isIdentifier(expr.expression.expression) &&
+      expr.expression.expression.text === "Object" &&
+      expr.expression.name.text === "values" && expr.arguments.length === 1) {
+    const targetObj = expr.arguments[0];
+    const keys = typeKeys(checker.getTypeAtLocation(targetObj));
+    if (keys && keys.length === 1) {
+      const shapes = typeShapes.get(keys[0]);
+      if (shapes && shapes.size === 1) {
+        const [shapeSpec] = shapes;
+        if (!shapeSpec.includes("|")) {
+          const props = shapeSpec.split(",");
+          if (props.length >= 1 && props.length <= 16) {
+            return { kind: "object-values", exprText: targetObj.getText(source), props, shape: shapeSpec };
+          }
+        }
+      }
+    }
+    return null;
+  }
+  if (arrayKind(expr) === "ArrayNumber") {
+    return { kind: "array", exprText: expr.getText(source) };
+  }
+  return null;
+}
+
+function parsePipeline(
+  expr: ts.Expression,
+  source: ts.SourceFile,
+  checker: ts.TypeChecker,
+  numeric: Numeric,
+  arrayKind: (node: ts.Expression) => "ArrayNumber" | "ArrayAny" | null,
+  typeKeys: (t: ts.Type) => string[] | null,
+  typeShapes: Map<string, Set<string>>,
+): Pipeline | null {
+  let cur = expr;
+  let sink: PipelineSink | null = null;
+  const postOps: PostArrayOp[] = [];
+  let reversedBeforeReduce = false;
+
+  // 1. Parse terminal sink: either .reduce(h, init) or trailing array barriers/post-ops.
+  if (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression) &&
+      cur.expression.name.text === "reduce" && cur.arguments.length === 2 &&
+      numeric(cur.arguments[1])) {
+    const reduceCb = extractPureCallback(cur.arguments[0], source);
+    if (!reduceCb) return null;
+    sink = { kind: "reduce", cb: reduceCb, initText: cur.arguments[1].getText(source) };
+    cur = cur.expression.expression;
+    // Allow .toReversed() right before .reduce() when no index-dependent ops break symmetry.
+    if (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression) &&
+        cur.expression.name.text === "toReversed" && cur.arguments.length === 0) {
+      reversedBeforeReduce = true;
+      cur = cur.expression.expression;
+    }
+  } else {
+    while (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
+      const m = cur.expression.name.text;
+      if ((m === "toSorted" || m === "sort") && cur.arguments.length === 1) {
+        const cmp = extractPureCallback(cur.arguments[0], source);
+        if (!cmp || cmp.params.length !== 2) return null;
+        postOps.unshift({ kind: "sort", cmpText: cur.arguments[0].getText(source) });
+        cur = cur.expression.expression;
+      } else if ((m === "toReversed" || m === "reverse") && cur.arguments.length === 0) {
+        postOps.unshift({ kind: "reverse" });
+        cur = cur.expression.expression;
+      } else {
+        break;
+      }
+    }
+    sink = { kind: "collect", postOps };
+  }
+
+  // 2. Peel composable streaming ops (filter / map) in reverse order.
+  const ops: StreamOp[] = [];
+  while (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
+    const m = cur.expression.name.text;
+    if ((m === "filter" || m === "map") && cur.arguments.length === 1) {
+      const cb = extractPureCallback(cur.arguments[0], source);
+      if (!cb) return null;
+      ops.unshift({ kind: m, cb });
+      cur = cur.expression.expression;
+    } else {
+      break;
+    }
+  }
+
+  // 3. Parse source.
+  const src = parseSource(cur, source, checker, arrayKind, typeKeys, typeShapes);
+  if (!src) return null;
+
+  // 4. Profitability and soundness checks.
+  if (reversedBeforeReduce) {
+    // Only reverse-iterate directly over an array when no callback observes index.
+    if (src.kind !== "array" || ops.some(o => o.cb.params.length > 1) ||
+        (sink.kind === "reduce" && sink.cb.params.length > 2)) {
+      return null;
+    }
+    src.reversed = true;
+  }
+  if (sink.kind === "collect") {
+    // Never mutate the input array in-place: require a fresh private stream (ops >= 1 or object-values).
+    const producesFreshArray = src.kind === "object-values" || ops.length >= 1;
+    if (!producesFreshArray) return null;
+    // Profitable if we eliminate at least 1 intermediate allocation.
+    const stagesEliminated = (src.kind === "object-values" ? 1 : 0) + ops.length + postOps.length;
+    if (stagesEliminated < 2) return null;
+  } else {
+    // Reduce sink: profitable for any ObjectValuesSource or >= 1 stream op / reversed.
+    if (src.kind === "array" && ops.length === 0 && !src.reversed) return null;
+  }
+
+  return { source: src, ops, sink };
+}
+
+function lowerPipeline(p: Pipeline, k: number): string {
+  const valVar = `__tl_v_${k}`;
+  const outVar = p.sink.kind === "reduce" ? `__tl_acc_${k}` : `__tl_out_${k}`;
+  const initDecl = p.sink.kind === "reduce"
+    ? `let ${outVar} = ${p.sink.initText};`
+    : `const ${outVar} = [];`;
+
+  let preLoop = "";
+  const buildStepBody = (idxExpr: string, valInit: string) => {
+    let curIdx = idxExpr;
+    let body = `let ${valVar} = ${valInit};`;
+    let closeBraces = "";
+    for (let s = 0; s < p.ops.length; ++s) {
+      const st = p.ops[s];
+      if (st.kind === "filter") {
+        const nextIdx = `__tl_j_${k}_${s}`;
+        if (!preLoop.includes(`let ${nextIdx} = 0;`)) preLoop += ` let ${nextIdx} = 0;`;
+        body += ` if (${inlineCallback(st.cb, [valVar, curIdx])}) {`;
+        curIdx = nextIdx;
+        closeBraces = ` ++${nextIdx}; }` + closeBraces;
+      } else {
+        body += ` ${valVar} = ${inlineCallback(st.cb, [valVar, curIdx])};`;
+      }
+    }
+    if (p.sink.kind === "reduce") {
+      body += ` ${outVar} = ${inlineCallback(p.sink.cb, [outVar, valVar])};`;
+    } else {
+      body += ` ${outVar}.push(${valVar});`;
+    }
+    return body + closeBraces;
+  };
+
+  let core = "";
+  if (p.source.kind === "array") {
+    const arrVar = `__tl_arr_${k}`;
+    const idxVar = `__tl_i_${k}`;
+    const step = buildStepBody(idxVar, `${arrVar}[${idxVar}]`);
+    const loopHeader = p.source.reversed
+      ? `for (let ${idxVar} = ${arrVar}.length - 1; ${idxVar} >= 0; --${idxVar})`
+      : `for (let ${idxVar} = 0; ${idxVar} < ${arrVar}.length; ++${idxVar})`;
+    core = `const ${arrVar} = ${p.source.exprText}; ${initDecl}${preLoop} ${loopHeader} { ${step} }`;
+  } else {
+    const objVar = `__tl_obj_${k}`;
+    const steps = p.source.props.map((prop, i) => `{ ${buildStepBody(String(i), `${objVar}.${prop}`)} }`).join(" ");
+    core = `const ${objVar} = ${p.source.exprText}; ${initDecl}${preLoop} ${steps}`;
+  }
+
+  let post = "";
+  if (p.sink.kind === "collect") {
+    for (const op of p.sink.postOps) {
+      if (op.kind === "sort") post += ` ${outVar}.sort(${op.cmpText});`;
+      else post += ` ${outVar}.reverse();`;
+    }
+  }
+  return `{ ${core}${post} return ${outVar}; }`;
+}
+
 export function analyzeFusions(
   source: ts.SourceFile,
   checker: ts.TypeChecker,
@@ -91,87 +292,16 @@ export function analyzeFusions(
 
     function walk(node: ts.Node) {
       if (ts.isFunctionLike(node) && node !== decl) return;
-      if (ts.isReturnStatement(node) && node.expression && ts.isCallExpression(node.expression) &&
-          ts.isPropertyAccessExpression(node.expression.expression) &&
-          node.expression.expression.name.text === "reduce" && node.expression.arguments.length === 2 &&
-          numeric(node.expression.arguments[1])) {
-        const call = node.expression;
-        const reduceCb = extractPureCallback(call.arguments[0], source);
-        if (reduceCb) {
-          const initText = call.arguments[1].getText(source);
-          const stages: { op: "filter" | "map"; cb: PureCallback }[] = [];
-          let cur: ts.Expression = call.expression.expression;
-          let validChain = true;
-          while (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression) &&
-                 (cur.expression.name.text === "filter" || cur.expression.name.text === "map") &&
-                 cur.arguments.length === 1) {
-            const stageCb = extractPureCallback(cur.arguments[0], source);
-            if (!stageCb) { validChain = false; break; }
-            stages.unshift({ op: cur.expression.name.text as "filter" | "map", cb: stageCb });
-            cur = cur.expression.expression;
-          }
-          // Pattern A: return arr.filter(f).map(g).reduce(h, init)
-          if (validChain && stages.length >= 1 && arrayKind(cur) === "ArrayNumber") {
-            const k = serial++;
-            const arrVar = `__tl_arr_${k}`;
-            const accVar = `__tl_acc_${k}`;
-            const idxVar = `__tl_i_${k}`;
-            const valVar = `__tl_v_${k}`;
-            let curIdx = idxVar;
-            let preLoop = "";
-            let body = `let ${valVar} = ${arrVar}[${idxVar}];`;
-            let closeBraces = "";
-            for (let s = 0; s < stages.length; ++s) {
-              const st = stages[s];
-              if (st.op === "filter") {
-                const nextIdx = `__tl_j_${k}_${s}`;
-                preLoop += ` let ${nextIdx} = 0;`;
-                body += ` if (${inlineCallback(st.cb, [valVar, curIdx])}) {`;
-                curIdx = nextIdx;
-                closeBraces = ` ++${nextIdx}; }` + closeBraces;
-              } else {
-                body += ` ${valVar} = ${inlineCallback(st.cb, [valVar, curIdx])};`;
-              }
-            }
-            body += ` ${accVar} = ${inlineCallback(reduceCb, [accVar, valVar])};${closeBraces}`;
-            const replacement =
-              `{ const ${arrVar} = ${cur.getText(source)}; let ${accVar} = ${initText};${preLoop} for (let ${idxVar} = 0; ${idxVar} < ${arrVar}.length; ++${idxVar}) { ${body} } return ${accVar}; }`;
-            fusions.push({ span: [node.getStart(source), node.end], replacement, kind: "array-pipeline" });
-            return;
-          }
-          // Pattern B: return Object.values(obj).reduce(h, init) with unique all-Double fixed shape
-          if (validChain && stages.length === 0 && ts.isCallExpression(cur) &&
-              ts.isPropertyAccessExpression(cur.expression) &&
-              ts.isIdentifier(cur.expression.expression) &&
-              cur.expression.expression.text === "Object" &&
-              cur.expression.name.text === "values" && cur.arguments.length === 1) {
-            const targetObj = cur.arguments[0];
-            const keys = typeKeys(checker.getTypeAtLocation(targetObj));
-            if (keys && keys.length === 1) {
-              const shapes = typeShapes.get(keys[0]);
-              if (shapes && shapes.size === 1) {
-                const [shapeSpec] = shapes;
-                if (!shapeSpec.includes("|")) { // All-Double fixed shape
-                  const propNames = shapeSpec.split(",");
-                  if (propNames.length >= 1 && propNames.length <= 16) {
-                    const objVar = `__tl_obj_${serial++}`;
-                    let expr = `(${initText})`;
-                    for (const prop of propNames) {
-                      expr = inlineCallback(reduceCb, [expr, `${objVar}.${prop}`]);
-                    }
-                    const replacement = `{ const ${objVar} = ${targetObj.getText(source)}; return ${expr}; }`;
-                    fusions.push({
-                      span: [node.getStart(source), node.end],
-                      replacement,
-                      kind: "object-values",
-                      shape: shapeSpec,
-                    });
-                    return;
-                  }
-                }
-              }
-            }
-          }
+      if (ts.isReturnStatement(node) && node.expression) {
+        const pipeline = parsePipeline(node.expression, source, checker, numeric, arrayKind, typeKeys, typeShapes);
+        if (pipeline) {
+          fusions.push({
+            span: [node.getStart(source), node.end],
+            replacement: lowerPipeline(pipeline, serial++),
+            kind: pipeline.source.kind === "object-values" ? "object-values" : "array-pipeline",
+            ...(pipeline.source.kind === "object-values" && { shape: pipeline.source.shape }),
+          });
+          return;
         }
       }
       ts.forEachChild(node, walk);

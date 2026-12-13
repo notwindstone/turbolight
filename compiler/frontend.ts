@@ -85,7 +85,7 @@ function isString(type: ts.Type): boolean {
 }
 
 const options = {
-  target: ts.ScriptTarget.ES2022,
+  target: ts.ScriptTarget.ES2023,
   module: ts.ModuleKind.ESNext,
   strict: true,
   sourceMap: true,

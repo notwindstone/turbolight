@@ -302,35 +302,17 @@ export function prepareSites(unit: Unit, names: string[], enabled: boolean, unbo
     }
     a.entry = name;
   }
+  const applyEdits = (baseText: string, baseStart: number, edits: { start: number; end: number; text: string }[]) => {
+    const sorted = [...edits].sort((a, b) => b.start - a.start);
+    let out = baseText;
+    for (const e of sorted) {
+      out = out.slice(0, e.start - baseStart) + e.text + out.slice(e.end - baseStart);
+    }
+    return out;
+  };
   const specEntries = new Map<string, { specName: string; targetName: string; paramIndex: number; callback: string; paramName: string; callSites: { caller: string; anchor: number; span: Span }[] }>();
-  if (ir.callbackSpecs?.length) {
-    const jsAst = ts.createSourceFile("module.mjs", javascript, ts.ScriptTarget.ESNext, true, ts.ScriptKind.JS);
-    const fnTexts = new Map<string, string>();
-    for (const stmt of jsAst.statements) {
-      if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
-        fnTexts.set(stmt.name.text, stmt.getText(jsAst));
-      }
-    }
-    for (const spec of ir.callbackSpecs) {
-      if (!selected.has(spec.target)) continue;
-      const origText = fnTexts.get(spec.targetName);
-      if (!origText || names.length >= 4096) continue;
-      const key = `${spec.targetName}:${spec.paramIndex}:${spec.callback}`;
-      if (specEntries.has(key)) continue;
-      const specName = `__tl_spec_${spec.targetName}_${spec.callback}`;
-      if (reserved.has(specName)) continue;
-      reserved.add(specName);
-      // Replace the function declaration name and direct calls to paramName(...) with callback(...)
-      const cloned = origText
-        .replace(new RegExp(`\\bfunction\\s+${spec.targetName}\\b`), `function ${specName}`)
-        .replace(new RegExp(`\\b${spec.paramName}\\s*\\(`, "g"), `${spec.callback}(`);
-      code += cloned + "\n";
-      names.push(specName);
-      specEntries.set(key, { ...spec, specName });
-    }
-  }
   const fuseEntries = new Map<string, { fuseName: string; target: string; targetName: string }>();
-  if (ir.fusions?.length) {
+  if (ir.callbackSpecs?.length || ir.fusions?.length) {
     const jsAst = ts.createSourceFile("module.mjs", javascript, ts.ScriptTarget.ESNext, true, ts.ScriptKind.JS);
     const fnDeclsJs = new Map<string, ts.FunctionDeclaration>();
     for (const stmt of jsAst.statements) {
@@ -338,20 +320,45 @@ export function prepareSites(unit: Unit, names: string[], enabled: boolean, unbo
         fnDeclsJs.set(stmt.name.text, stmt);
       }
     }
-    for (const fusion of ir.fusions) {
+    for (const spec of ir.callbackSpecs ?? []) {
+      if (!selected.has(spec.target) || names.length >= 4096) continue;
+      const fnNode = fnDeclsJs.get(spec.targetName);
+      if (!fnNode?.name || !fnNode.body) continue;
+      const key = `${spec.targetName}:${spec.paramIndex}:${spec.callback}`;
+      if (specEntries.has(key)) continue;
+      const specName = `__tl_spec_${spec.targetName}_${spec.callback}`;
+      if (reserved.has(specName)) continue;
+      reserved.add(specName);
+      const edits: { start: number; end: number; text: string }[] = [
+        { start: fnNode.name.getStart(jsAst), end: fnNode.name.end, text: specName },
+      ];
+      const walkCalls = (n: ts.Node) => {
+        if (ts.isFunctionLike(n) && n !== fnNode) return;
+        if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) &&
+            n.expression.text === spec.paramName) {
+          edits.push({ start: n.expression.getStart(jsAst), end: n.expression.end, text: spec.callback });
+        }
+        ts.forEachChild(n, walkCalls);
+      };
+      walkCalls(fnNode.body);
+      code += applyEdits(fnNode.getText(jsAst), fnNode.getStart(jsAst), edits) + "\n";
+      names.push(specName);
+      specEntries.set(key, { ...spec, specName });
+    }
+    for (const fusion of ir.fusions ?? []) {
       if (!selected.has(fusion.target) || names.length >= 4096) continue;
       const fnNode = fnDeclsJs.get(fusion.targetName);
-      if (!fnNode?.body) continue;
+      if (!fnNode?.name || !fnNode.body || fusion.sites.length !== 1) continue;
+      const retStmt = fnNode.body.statements.find(ts.isReturnStatement);
+      if (!retStmt) continue;
       const fuseName = `__tl_fuse_${fusion.targetName}`;
       if (reserved.has(fuseName)) continue;
       reserved.add(fuseName);
-      // Replace the return statement inside the cloned JS function.
-      let cloned = fnNode.getText(jsAst).replace(
-        new RegExp(`\\bfunction\\s+${fusion.targetName}\\b`), `function ${fuseName}`);
-      const retStmt = fnNode.body.statements.find(ts.isReturnStatement);
-      if (!retStmt || fusion.sites.length !== 1) continue;
-      cloned = cloned.replace(retStmt.getText(jsAst), fusion.sites[0].replacement);
-      code += cloned + "\n";
+      const edits = [
+        { start: fnNode.name.getStart(jsAst), end: fnNode.name.end, text: fuseName },
+        { start: retStmt.getStart(jsAst), end: retStmt.end, text: fusion.sites[0].replacement },
+      ];
+      code += applyEdits(fnNode.getText(jsAst), fnNode.getStart(jsAst), edits) + "\n";
       names.push(fuseName);
       fuseEntries.set(fusion.target, { fuseName, target: fusion.target, targetName: fusion.targetName });
     }
