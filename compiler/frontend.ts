@@ -166,6 +166,10 @@ export function compileUnit(input: string): Unit {
   const typeShapes = new Map<string, Set<string>>();
   const classShapes = new Map<string, string>();
   const siteReceiverTypes = new Map<Site, string[]>();
+  const exportedFnNames = new Map<string, string>();
+  const fnDecls = new Map<string, FunctionBody>();
+  const paramCalls = new Map<string, { paramIndex: number; anchor: number; span: Span }[]>();
+  const callArgsByTarget = new Map<string, { caller: string; anchor: number; span: Span; args: (string | null)[] }[]>();
   const typedArray = (node: ts.Expression): TypedArrayName | null => {
     const symbol = type(node).symbol;
     const name = symbol?.name as TypedArrayName | undefined;
@@ -280,7 +284,9 @@ export function compileUnit(input: string): Unit {
       if (decl?.parent === source && ts.isFunctionDeclaration(decl) && decl.body && decl.name &&
           !symbol.declarations?.some(d => ts.isExportSpecifier(d) &&
             (d.isTypeOnly || d.parent.parent.isTypeOnly))) {
-        ir.exports.push({ name: symbol.name, id: id(decl) });
+        const fnId = id(decl);
+        ir.exports.push({ name: symbol.name, id: fnId });
+        exportedFnNames.set(fnId, symbol.name);
       }
     }
   }
@@ -291,9 +297,20 @@ export function compileUnit(input: string): Unit {
     if (ts.isSourceFile(fn)) {
       ir.moduleSites = sites;
       ir.moduleCalls = calls;
-    } else ir.functions.push({
-      id: id(fn), calls, name: fn.name.text, span: span(fn), sites, parameters: [],
-    });
+    } else {
+      const fnId = id(fn);
+      fnDecls.set(fnId, fn);
+      ir.functions.push({
+        id: fnId, calls, name: fn.name.text, span: span(fn), sites, parameters: [],
+      });
+    }
+    const fnId = ts.isSourceFile(fn) ? "" : id(fn);
+    const paramIndexByDecl = new Map<ts.Node, number>();
+    if (!ts.isSourceFile(fn)) {
+      fn.parameters.forEach((p, idx) => {
+        if (ts.isIdentifier(p.name)) paramIndexByDecl.set(p, idx);
+      });
+    }
 
     function access(node: ts.PropertyAccessExpression, kind: "load" | "store", value?: ts.Expression) {
       const receiver = node.expression;
@@ -359,8 +376,27 @@ export function compileUnit(input: string): Unit {
       }
       if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
         const decl = checker.getSymbolAtLocation(node.expression)?.valueDeclaration;
-        if (decl && ts.isFunctionDeclaration(decl) && decl.body && decl.getSourceFile() === source)
-          calls.push({ target: id(decl), span: span(node) });
+        if (decl && ts.isFunctionDeclaration(decl) && decl.body && decl.getSourceFile() === source) {
+          const targetId = id(decl);
+          calls.push({ target: targetId, span: span(node) });
+          const argExports = node.arguments.map(arg => {
+            if (!ts.isIdentifier(arg)) return null;
+            const ad = checker.getSymbolAtLocation(arg)?.valueDeclaration;
+            if (ad && ts.isFunctionDeclaration(ad) && ad.body && ad.getSourceFile() === source) {
+              return exportedFnNames.get(id(ad)) ?? null;
+            }
+            return null;
+          });
+          if (argExports.some(Boolean)) {
+            let list = callArgsByTarget.get(targetId);
+            if (!list) { list = []; callArgsByTarget.set(targetId, list); }
+            list.push({ caller: fnId, anchor: node.getStart(source), span: span(node), args: argExports });
+          }
+        } else if (decl && fnId && paramIndexByDecl.has(decl)) {
+          let list = paramCalls.get(fnId);
+          if (!list) { list = []; paramCalls.set(fnId, list); }
+          list.push({ paramIndex: paramIndexByDecl.get(decl)!, anchor: node.getStart(source), span: span(node) });
+        }
       }
       if (ts.isForOfStatement(node)) {
         const arr = arrayKind(node.expression);
@@ -523,6 +559,49 @@ export function compileUnit(input: string): Unit {
   }
   analyze(source);
   findFunctions(source);
+  // Resolve monomorphic and multi-target (2-4) callback specializations.
+  for (const fnIr of ir.functions) {
+    const pCalls = paramCalls.get(fnIr.id);
+    const incoming = callArgsByTarget.get(fnIr.id);
+    const decl = fnDecls.get(fnIr.id);
+    if (!pCalls?.length || !incoming?.length || !decl) continue;
+    const byParam = new Map<number, Set<string>>();
+    for (const c of incoming) {
+      c.args.forEach((cbName, idx) => {
+        if (!cbName) return;
+        let set = byParam.get(idx);
+        if (!set) { set = new Set(); byParam.set(idx, set); }
+        set.add(cbName);
+      });
+    }
+    for (const [paramIdx, cbSet] of byParam) {
+      const relevantCalls = pCalls.filter(pc => pc.paramIndex === paramIdx);
+      if (!relevantCalls.length) continue;
+      if (cbSet.size === 1) {
+        const [cbName] = cbSet;
+        for (const pc of relevantCalls) {
+          fnIr.sites.push({ kind: "call-target", anchor: pc.anchor, span: pc.span, target: cbName });
+        }
+      } else if (cbSet.size >= 2 && cbSet.size <= 4 && exportedFnNames.has(fnIr.id) &&
+                 decl.getText(source).length <= 4096) {
+        const param = decl.parameters[paramIdx];
+        if (!param || !ts.isIdentifier(param.name)) continue;
+        for (const cbName of cbSet) {
+          const matchingCallSites = incoming
+            .filter(c => c.args[paramIdx] === cbName)
+            .map(c => ({ caller: c.caller, anchor: c.anchor, span: c.span }));
+          (ir.callbackSpecs ??= []).push({
+            target: fnIr.id,
+            targetName: exportedFnNames.get(fnIr.id)!,
+            paramIndex: paramIdx,
+            paramName: param.name.text,
+            callback: cbName,
+            callSites: matchingCallSites,
+          });
+        }
+      }
+    }
+  }
   analyzeEscapes(source, checker, ir, id, numeric, objects);
   // A local layout is only a candidate. At the access V8 still verifies
   // the actual producer and descriptor before lowering the load or store.

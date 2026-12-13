@@ -361,7 +361,7 @@ index 93f22899..4ea7376a 100644
        int const num_gp_parameters = ParamField::decode(param_counts);
        int const num_fp_parameters = FPParamField::decode(param_counts);
 diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
-index 2e589c6d..79d68054 100644
+index 2e589c6d..c25d6cda 100644
 --- a/src/compiler/bytecode-graph-builder.cc
 +++ b/src/compiler/bytecode-graph-builder.cc
 @@ -5,7 +5,10 @@
@@ -1382,7 +1382,7 @@ index 2e589c6d..79d68054 100644
  void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
                                       Node* const* args, size_t arg_count,
                                       FeedbackSource feedback) {
-@@ -2652,13 +3485,118 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+@@ -2652,13 +3485,160 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
    SpeculationMode speculation_mode = GetSpeculationMode(feedback);
    CallFeedbackRelation call_feedback_relation =
        ComputeCallFeedbackRelation(feedback);
@@ -1458,6 +1458,48 @@ index 2e589c6d..79d68054 100644
 +      break;
 +    }
 +  }
++  if (auto* sites = TurbolightSites::current) {
++    const std::string* call_hint = sites->Find(
++        *shared_info_.object(), bytecode_iterator().current_offset());
++    if (call_hint != nullptr && call_hint->starts_with("call-target:") &&
++        !expected) {
++      std::string_view target_name = std::string_view(*call_hint).substr(12);
++      for (const auto& callee : sites->callees) {
++        if (callee.target->shared()->Name()->ToStdString() != target_name) continue;
++        expected = jsgraph()->HeapConstantNoHole(callee.target);
++        Node* same = NewNode(simplified()->ReferenceEqual(), args[0], expected);
++        NewNode(simplified()->CheckIf(DeoptimizeReason::kWrongCallTarget), same);
++        op = javascript()->Call(arg_count, CallFrequency(), FeedbackSource(),
++                                receiver_mode, SpeculationMode::kAllowSpeculation,
++                                CallFeedbackRelation::kUnrelated);
++        break;
++      }
++    } else if (call_hint != nullptr && call_hint->starts_with("redirect-call:") &&
++               expected) {
++      std::string_view rest = std::string_view(*call_hint).substr(14);
++      size_t c1 = rest.find(':');
++      size_t c2 = c1 == std::string_view::npos ? std::string_view::npos : rest.find(':', c1 + 1);
++      if (c1 != std::string_view::npos && c2 != std::string_view::npos) {
++        std::string_view spec_name = rest.substr(0, c1);
++        int param_idx = std::atoi(std::string(rest.substr(c1 + 1, c2 - c1 - 1)).c_str());
++        std::string_view cb_name = rest.substr(c2 + 1);
++        Handle<JSFunction> spec_fn, cb_fn;
++        for (const auto& callee : sites->callees) {
++          std::string cname = callee.target->shared()->Name()->ToStdString();
++          if (cname == spec_name) spec_fn = callee.target;
++          if (cname == cb_name) cb_fn = callee.target;
++        }
++        int arg_idx = JSCallNode::ArgumentIndex(param_idx);
++        if (!spec_fn.is_null() && !cb_fn.is_null() &&
++            arg_idx < static_cast<int>(arg_count)) {
++          Node* cb_expected = jsgraph()->HeapConstantNoHole(cb_fn);
++          Node* same = NewNode(simplified()->ReferenceEqual(), args[arg_idx], cb_expected);
++          NewNode(simplified()->CheckIf(DeoptimizeReason::kWrongCallTarget), same);
++          expected = jsgraph()->HeapConstantNoHole(spec_fn);
++        }
++      }
++    }
++  }
 +  // Private scalar calls above never publish. Only an ordinary call needs
 +  // a heap identity. Keep the original creation and stores in frame states
 +  // up to this point so an earlier guard failure needs no special handling.
@@ -1502,7 +1544,7 @@ index 2e589c6d..79d68054 100644
  }
  
  Node* const* BytecodeGraphBuilder::ProcessCallVarArgs(
-@@ -3232,37 +4170,42 @@ CallFeedbackRelation BytecodeGraphBuilder::ComputeCallFeedbackRelation(
+@@ -3232,37 +4212,42 @@ CallFeedbackRelation BytecodeGraphBuilder::ComputeCallFeedbackRelation(
  }
  
  void BytecodeGraphBuilder::VisitBitwiseNot() {
@@ -1555,7 +1597,7 @@ index 2e589c6d..79d68054 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Add(hint));
  }
  
-@@ -3289,79 +4232,90 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
+@@ -3289,79 +4274,90 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
  }
  
  void BytecodeGraphBuilder::VisitSub() {
@@ -1668,7 +1710,7 @@ index 2e589c6d..79d68054 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->ShiftRightLogical(hint));
  }
  
-@@ -3389,86 +4343,98 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
+@@ -3389,86 +4385,98 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitAddSmi() {
@@ -1791,7 +1833,7 @@ index 2e589c6d..79d68054 100644
    BuildBinarySmiOpWithEmbeddedFeedback(javascript()->ShiftRightLogical(hint));
  }
  
-@@ -3599,45 +4565,51 @@ void BytecodeGraphBuilder::BuildCompareOpWithEmbeddedFeedback(
+@@ -3599,45 +4607,51 @@ void BytecodeGraphBuilder::BuildCompareOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitTestEqual() {
@@ -1855,7 +1897,7 @@ index 2e589c6d..79d68054 100644
    BuildCompareOpWithEmbeddedFeedback(
        javascript()->GreaterThanOrEqual(type_hint));
  }
-@@ -4035,6 +5007,39 @@ void BytecodeGraphBuilder::VisitGetIterator() {
+@@ -4035,6 +5049,39 @@ void BytecodeGraphBuilder::VisitGetIterator() {
    PrepareEagerCheckpoint();
    Node* receiver =
        environment()->LookupRegister(bytecode_iterator().GetRegisterOperand(0));
@@ -1895,7 +1937,7 @@ index 2e589c6d..79d68054 100644
    FeedbackSource load_feedback = CreateFeedbackSourceForOperand(1);
    FeedbackSource call_feedback = CreateFeedbackSourceForOperand(2);
    const Operator* op = javascript()->GetIterator(load_feedback, call_feedback);
-@@ -4225,8 +5230,9 @@ void BytecodeGraphBuilder::VisitIllegal() {
+@@ -4225,8 +5272,9 @@ void BytecodeGraphBuilder::VisitIllegal() {
  }
  
  void BytecodeGraphBuilder::SwitchToMergeEnvironment(int current_offset) {
@@ -1907,7 +1949,7 @@ index 2e589c6d..79d68054 100644
      mark_as_needing_eager_checkpoint(true);
      if (environment() != nullptr) {
        it->second->Merge(environment(),
-@@ -4290,7 +5296,8 @@ void BytecodeGraphBuilder::MergeIntoSuccessorEnvironment(int target_offset) {
+@@ -4290,7 +5338,8 @@ void BytecodeGraphBuilder::MergeIntoSuccessorEnvironment(int target_offset) {
      PrepareEagerCheckpoint();
    }
    BuildLoopExitsForBranch(target_offset);
@@ -2966,10 +3008,10 @@ index ce2d91e3..b7cfc53f 100644
        case IrOpcode::kArgumentsLengthState:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..135d1564
+index 00000000..16413919
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,2948 @@
+@@ -0,0 +1,2974 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -3525,7 +3567,9 @@ index 00000000..135d1564
 +      update_prev();
 +      continue;
 +    }
-+    if (expected == "defer-result" && Bytecodes::IsCallOrConstruct(bc)) {
++    if ((expected == "defer-result" || expected.starts_with("call-target:") ||
++         expected.starts_with("redirect-call:")) &&
++        Bytecodes::IsCallOrConstruct(bc)) {
 +      sites->offsets.emplace(offset, expected);
 +      update_prev();
 +      continue;
@@ -4947,6 +4991,30 @@ index 00000000..135d1564
 +        if (!IsCell(cell) || !IsJSFunction(Cast<Cell>(cell)->value())) continue;
 +        auto fn = Cast<JSFunction>(Cast<Cell>(cell)->value());
 +        if (entries.contains(fn->shared()->EndPosition())) {
++          module_loads.push_back(i + 1);
++        }
++      }
++    }
++    std::unordered_set<std::string> hinted_exports;
++    for (const auto& [offset, op] : sites.offsets) {
++      if (op.starts_with("call-target:")) {
++        hinted_exports.insert(op.substr(12));
++      } else if (op.starts_with("redirect-call:")) {
++        std::string_view rest = std::string_view(op).substr(14);
++        size_t c1 = rest.find(':');
++        size_t c2 = c1 == std::string_view::npos ? std::string_view::npos : rest.find(':', c1 + 1);
++        if (c1 != std::string_view::npos && c2 != std::string_view::npos) {
++          hinted_exports.emplace(rest.substr(0, c1));
++          hinted_exports.emplace(rest.substr(c2 + 1));
++        }
++      }
++    }
++    if (!hinted_exports.empty()) {
++      for (uint32_t i = 0; i < cells->length().value(); ++i) {
++        auto cell = cells->get(i);
++        if (!IsCell(cell) || !IsJSFunction(Cast<Cell>(cell)->value())) continue;
++        auto fn = Cast<JSFunction>(Cast<Cell>(cell)->value());
++        if (hinted_exports.contains(fn->shared()->Name()->ToStdString())) {
 +          module_loads.push_back(i + 1);
 +        }
 +      }

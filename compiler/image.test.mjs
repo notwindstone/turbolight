@@ -1743,3 +1743,30 @@ test("ES2022 classes specialize instance fields and prototype methods with post-
   // a.x=1.5, b.y=4.5, a.dot(b)=16.5 -> 22.5/iter; mode=1 mutates dot -> 1005
   assert.equal(result.stdout, "225\n450\n1005\n1005\n");
 });
+
+test("interprocedural callback specialization handles monomorphic guards and multi-target monomorphization", t => {
+  const { run } = compileFixture(t, `
+    export function double(x: number): number { return x * 2; }
+    export function square(x: number): number { return x * x; }
+    export function applyOne(x: number, cb: (v: number) => number): number {
+      return cb(x) + 1;
+    }
+    export function transform(arr: number[], cb: (v: number) => number): number {
+      let total = 0;
+      for (let i = 0; i < arr.length; ++i) total += cb(arr[i]);
+      return total;
+    }
+    export function run(n: number) {
+      const vals: number[] = [];
+      for (let i = 1; i <= n; ++i) vals.push(i);
+      return applyOne(n, double) + transform(vals, double) + transform(vals, square);
+    }
+  `, "--module", "run", ["--no-inline"]);
+  const result = run("[4]", "[5]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
+    .map(m => m[1]), ["1", "1"], result.stderr);
+  // n=4: applyOne=9, double(1..4)=20, square(1..4)=30 -> 59
+  // n=5: applyOne=11, double(1..5)=30, square(1..5)=55 -> 96
+  assert.equal(result.stdout, "59\n96\n");
+});
