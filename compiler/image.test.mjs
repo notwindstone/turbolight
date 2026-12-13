@@ -1578,3 +1578,58 @@ test("polymorphic unions and string operations stay native and deopt cleanly on 
   // "ax": len=2, charCodeAt(0)=97, <"b" (+10) -> 109
   assert.equal(result.stdout, "209\n114\n109\n");
 });
+
+test("large discriminated unions (up to 64 shared-offset shapes) stay native and deopt on unknown shape", t => {
+  const { run } = compileFixture(t, `
+    interface N0 { kind: 0; a: number; }
+    interface N1 { kind: 1; b: number; }
+    interface N2 { kind: 2; c: number; }
+    interface N3 { kind: 3; d: number; }
+    interface N4 { kind: 4; e: number; }
+    interface N5 { kind: 5; f: number; }
+    interface N6 { kind: 6; g: number; }
+    interface N7 { kind: 7; h: number; }
+    interface N8 { kind: 8; i: number; }
+    interface N9 { kind: 9; j: number; }
+    interface N10 { kind: 10; k: number; }
+    interface N11 { kind: 11; l: number; }
+    type Node = N0 | N1 | N2 | N3 | N4 | N5 | N6 | N7 | N8 | N9 | N10 | N11;
+    export function evalNode(n: Node): number {
+      switch (n.kind) {
+        case 0: return n.a + 1;
+        case 1: return n.b + 2;
+        case 2: return n.c + 3;
+        case 3: return n.d + 4;
+        case 4: return n.e + 5;
+        case 5: return n.f + 6;
+        case 6: return n.g + 7;
+        case 7: return n.h + 8;
+        case 8: return n.i + 9;
+        case 9: return n.j + 10;
+        case 10: return n.k + 11;
+        case 11: return n.l + 12;
+      }
+    }
+    export function run(mode: number) {
+      if (mode < 0) {
+        const bad = { kind: 0, extra: 1, a: 5 } as unknown as Node;
+        return evalNode(bad);
+      }
+      const n0: N0 = { kind: 0, a: 1 }; const n1: N1 = { kind: 1, b: 2 };
+      const n2: N2 = { kind: 2, c: 3 }; const n3: N3 = { kind: 3, d: 4 };
+      const n4: N4 = { kind: 4, e: 5 }; const n5: N5 = { kind: 5, f: 6 };
+      const n6: N6 = { kind: 6, g: 7 }; const n7: N7 = { kind: 7, h: 8 };
+      const n8: N8 = { kind: 8, i: 9 }; const n9: N9 = { kind: 9, j: 10 };
+      const n10: N10 = { kind: 10, k: 11 }; const n11: N11 = { kind: 11, l: 12 };
+      const items: Node[] = [n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11];
+      let total = 0;
+      for (let i = 0; i < items.length; ++i) total += evalNode(items[i]);
+      return total;
+    }
+  `, "--module", "run", ["--no-inline"]);
+  const result = run("[1]", "[2]", "[-1]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
+    .map(m => m[1]), ["1", "1", "0"], result.stderr);
+  assert.equal(result.stdout, "156\n156\n6\n");
+});

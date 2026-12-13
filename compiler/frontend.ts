@@ -128,7 +128,7 @@ export function compileUnit(input: string): Unit {
         if (!k) return null;
         if (!keys.includes(k)) keys.push(k);
       }
-      return keys.length >= 1 && keys.length <= 4 ? keys : null;
+      return keys.length >= 1 && keys.length <= 64 ? keys : null;
     }
     const k = singleTypeKey(nonNull);
     return k ? [k] : null;
@@ -447,16 +447,26 @@ export function compileUnit(input: string): Unit {
               if (!collected.includes(s)) collected.push(s);
             }
           }
-          if (valid && collected.length >= 1 && collected.length <= 4) {
+          if (valid && collected.length >= 1 && collected.length <= 64) {
             let allHaveKey = true;
             let anyTagged = false;
+            let commonIdx = -1;
+            let commonRep = "";
+            let sameOffsetAndRep = true;
             for (const shapeSpec of collected) {
               const [keysPart, layoutPart] = shapeSpec.split("|");
               const keyIdx = keysPart.split(",").indexOf(site.key);
               if (keyIdx < 0) { allHaveKey = false; break; }
-              if (layoutPart && layoutPart[keyIdx] === "T") anyTagged = true;
+              const rep = layoutPart && layoutPart[keyIdx] === "T" ? "T" : "D";
+              if (rep === "T") anyTagged = true;
+              if (commonIdx < 0) {
+                commonIdx = keyIdx;
+                commonRep = rep;
+              } else if (commonIdx !== keyIdx || commonRep !== rep) {
+                sameOffsetAndRep = false;
+              }
             }
-            if (allHaveKey) {
+            if (allHaveKey && (collected.length <= 4 || sameOffsetAndRep)) {
               site.receiverShape = collected.join(";");
               if (!site.prediction) site.prediction = anyTagged ? "Tagged" : "Double";
             }

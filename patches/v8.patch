@@ -2147,7 +2147,7 @@ index f59eb176..19ec6919 100644
  }
  
 diff --git a/src/compiler/js-generic-lowering.cc b/src/compiler/js-generic-lowering.cc
-index 9c7d7c3a..1c851122 100644
+index 9c7d7c3a..de1a3065 100644
 --- a/src/compiler/js-generic-lowering.cc
 +++ b/src/compiler/js-generic-lowering.cc
 @@ -3,6 +3,7 @@
@@ -2232,7 +2232,19 @@ index 9c7d7c3a..1c851122 100644
    if (outer_state->opcode() != IrOpcode::kFrameState) {
      n->RemoveInput(JSDefineNamedOwnPropertyNode::FeedbackVectorIndex());
      node->InsertInput(zone(), 1, jsgraph()->ConstantNoHole(p.name(), broker()));
-@@ -751,6 +780,11 @@ void JSGenericLowering::LowerJSCreateLiteralArray(Node* node) {
+@@ -538,6 +567,11 @@ void JSGenericLowering::LowerJSStoreInArrayLiteral(Node* node) {
+   JSStoreInArrayLiteralNode n(node);
+   FeedbackParameter const& p = n.Parameters();
+   static_assert(JSStoreInArrayLiteralNode::FeedbackVectorIndex() == 3);
++  if (TurbolightAot::IsEmitting()) {
++    node->RemoveInput(JSStoreInArrayLiteralNode::FeedbackVectorIndex());
++    ReplaceWithRuntimeCall(node, Runtime::kCreateDataProperty);
++    return;
++  }
+   node->InsertInput(zone(), 3,
+                     jsgraph()->TaggedIndexConstant(p.feedback().index()));
+   ReplaceWithBuiltinCall(node, Builtin::kStoreInArrayLiteralIC);
+@@ -751,6 +785,11 @@ void JSGenericLowering::LowerJSCreateLiteralArray(Node* node) {
                      jsgraph()->ConstantNoHole(p.constant(), broker()));
    node->InsertInput(zone(), 3, jsgraph()->SmiConstant(p.flags()));
  
@@ -2244,7 +2256,7 @@ index 9c7d7c3a..1c851122 100644
    // Use the CreateShallowArrayLiteral builtin only for shallow boilerplates
    // without properties up to the number of elements that the stubs can handle.
    if ((p.flags() & AggregateLiteral::kIsShallow) != 0 &&
-@@ -823,6 +857,12 @@ void JSGenericLowering::LowerJSCreateLiteralObject(Node* node) {
+@@ -823,6 +862,12 @@ void JSGenericLowering::LowerJSCreateLiteralObject(Node* node) {
                      jsgraph()->ConstantNoHole(p.constant(), broker()));
    node->InsertInput(zone(), 3, jsgraph()->SmiConstant(p.flags()));
  
@@ -2258,7 +2270,7 @@ index 9c7d7c3a..1c851122 100644
    // without elements up to the number of properties that the stubs can handle.
    if ((p.flags() & AggregateLiteral::kIsShallow) != 0 &&
 diff --git a/src/compiler/js-native-context-specialization.cc b/src/compiler/js-native-context-specialization.cc
-index 8e22134c..3df7ca58 100644
+index 8e22134c..584ff9a9 100644
 --- a/src/compiler/js-native-context-specialization.cc
 +++ b/src/compiler/js-native-context-specialization.cc
 @@ -4,7 +4,9 @@
@@ -2280,7 +2292,7 @@ index 8e22134c..3df7ca58 100644
  #include "src/compiler/type-cache.h"
  #include "src/flags/flags.h"
  #include "src/handles/handles.h"
-@@ -2582,10 +2586,311 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
+@@ -2582,10 +2586,322 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
    }
  
    switch (feedback->kind()) {
@@ -2467,8 +2479,11 @@ index 8e22134c..3df7ca58 100644
 +              receiver_shape.find(';') != std::string_view::npos) {
 +            ZoneVector<MapRef> maps(zone());
 +            bool all_ok = true;
++            bool same_field = true;
++            int first_stub_key = -1;
++            Representation first_rep = Representation::None();
 +            size_t pos = 0;
-+            while (pos <= receiver_shape.size() && maps.size() < 4) {
++            while (pos <= receiver_shape.size() && maps.size() < 64) {
 +              size_t sep = receiver_shape.find(';', pos);
 +              std::string_view part = sep == std::string_view::npos
 +                                          ? receiver_shape.substr(pos)
@@ -2494,11 +2509,19 @@ index 8e22134c..3df7ca58 100644
 +                all_ok = false;
 +                break;
 +              }
++              int stub_key = ai.field_index().GetFieldAccessStubKey();
++              if (maps.empty()) {
++                first_stub_key = stub_key;
++                first_rep = ai.field_representation();
++              } else if (stub_key != first_stub_key ||
++                         !ai.field_representation().Equals(first_rep)) {
++                same_field = false;
++              }
 +              maps.push_back(mref);
 +              if (sep == std::string_view::npos) break;
 +              pos = sep + 1;
 +            }
-+            if (all_ok && !maps.empty()) {
++            if (all_ok && !maps.empty() && (maps.size() <= 4 || same_field)) {
 +              ZoneVector<OptionalObjectRef> handlers(maps.size(), zone());
 +              NamedAccessFeedback static_feedback(
 +                  broker(), *static_name, maps, handlers,
@@ -2822,10 +2845,10 @@ index ce2d91e3..b7cfc53f 100644
        case IrOpcode::kArgumentsLengthState:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..a9cdc576
+index 00000000..9a2d91a2
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,2748 @@
+@@ -0,0 +1,2765 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -4785,6 +4808,11 @@ index 00000000..a9cdc576
 +        return false;
 +      }
 +      rw.WriteU32(ext_idx);
++    } else if (RelocInfo::IsInternalReference(mode)) {
++      Address target_addr = rinfo->target_internal_reference();
++      int32_t target_off =
++          static_cast<int32_t>(target_addr - istream->instruction_start());
++      rw.WriteI32(target_off);
 +    } else {
 +      *error_out = "Unsupported RelocInfo::Mode in AOT artifact: " +
 +                   std::to_string(static_cast<int>(mode));
@@ -5161,6 +5189,7 @@ index 00000000..a9cdc576
 +    Handle<HeapObject> obj;
 +    Builtin builtin = Builtin::kNoBuiltinId;
 +    Address ext_addr = kNullAddress;
++    int32_t internal_off = 0;
 +  };
 +  uint32_t reloc_count = 0;
 +  if (!r.ReadU32(&reloc_count)) {
@@ -5206,6 +5235,12 @@ index 00000000..a9cdc576
 +        return false;
 +      }
 +      entry.ext_addr = isolate->external_reference_table()->address(ext_idx);
++    } else if (RelocInfo::IsInternalReference(entry.mode)) {
++      if (!r.ReadI32(&entry.internal_off) || entry.internal_off < 0 ||
++          static_cast<size_t>(entry.internal_off) > body_bytes.size()) {
++        *error_out = "Invalid INTERNAL_REFERENCE offset in artifact";
++        return false;
++      }
 +    } else {
 +      *error_out = "Unsupported RelocInfo::Mode in artifact";
 +      return false;
@@ -5498,6 +5533,11 @@ index 00000000..a9cdc576
 +        } else if (RelocInfo::IsExternalReference(entry.mode)) {
 +          it.rinfo()->set_target_external_reference(entry.ext_addr,
 +                                                    SKIP_ICACHE_FLUSH);
++        } else if (RelocInfo::IsInternalReference(entry.mode)) {
++          Assembler::deserialization_set_target_internal_reference_at(
++              it.rinfo()->pc(),
++              raw_istream->instruction_start() + entry.internal_off,
++              writable_allocation, entry.mode);
 +        }
 +      }
 +      if (reloc_idx != relocs.size()) {
@@ -6300,10 +6340,10 @@ index 00000000..47baa6c5
 +#endif  // V8_COMPILER_TURBOLIGHT_INTRINSICS_H_
 diff --git a/src/compiler/turbolight-layout.h b/src/compiler/turbolight-layout.h
 new file mode 100644
-index 00000000..98d7a7c4
+index 00000000..e6e25c4d
 --- /dev/null
 +++ b/src/compiler/turbolight-layout.h
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,170 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -6347,6 +6387,11 @@ index 00000000..98d7a7c4
 +    case 14: return handle(nc->js_array_holey_double_elements_map(), isolate);
 +    case 15: return handle(nc->js_array_packed_elements_map(), isolate);
 +    case 16: return handle(nc->js_array_holey_elements_map(), isolate);
++    case 17: return handle(nc->initial_object_prototype()->map(), isolate);
++    case 18: return handle(nc->initial_array_prototype()->map(), isolate);
++    case 19: return handle(nc->initial_map_prototype_map(), isolate);
++    case 20: return handle(nc->initial_set_prototype_map(), isolate);
++    case 21: return handle(nc->initial_string_prototype()->map(), isolate);
 +    default: return {};
 +  }
 +  if (!fun->has_initial_map()) return {};
@@ -6369,7 +6414,7 @@ index 00000000..98d7a7c4
 +
 +inline std::optional<uint8_t> TurbolightBuiltinMapKind(Isolate* isolate,
 +                                                       Tagged<Map> map) {
-+  for (uint8_t i = 0; i <= 16; ++i) {
++  for (uint8_t i = 0; i <= 21; ++i) {
 +    Handle<Map> candidate;
 +    if (TurbolightBuiltinMapByKind(isolate, i).ToHandle(&candidate) &&
 +        *candidate == map) {
