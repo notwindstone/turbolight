@@ -341,3 +341,35 @@ test("nullable recursive interfaces attach unique module shape hints to field ac
   assert.ok(ops.includes("load:left@value,left,right|DTT"), ops.join(","));
   assert.ok(ops.includes("load:right@value,left,right|DTT"), ops.join(","));
 });
+
+test("default-lib Map and Set method accesses emit load-method hints while shadowed types do not", t => {
+  const unit = compileUnit(source(t, `
+    export function ops(m: Map<number, number>, s: Set<number>, k: number) {
+      m.set(k, k * 2);
+      s.add(k);
+      const ok = m.has(k) && s.has(k);
+      const v = m.get(k) ?? 0;
+      m.delete(k);
+      s.delete(k);
+      return ok ? v : 0;
+    }
+  `));
+  const ops = generatedSites(unit).map(s => s.operation);
+  for (const expected of [
+    "load-method:Map.prototype.set",
+    "load-method:Map.prototype.get",
+    "load-method:Map.prototype.has",
+    "load-method:Map.prototype.delete",
+    "load-method:Set.prototype.add",
+    "load-method:Set.prototype.has",
+    "load-method:Set.prototype.delete",
+  ]) {
+    assert.ok(ops.includes(expected), ops.join(","));
+  }
+  const shadowed = compileUnit(source(t, `
+    interface Map<K, V> { get(k: K): V; }
+    export function read(m: Map<number, number>, k: number) { return m.get(k); }
+  `));
+  const shadowedOps = generatedSites(shadowed).map(s => s.operation);
+  assert.ok(!shadowedOps.some(op => op.startsWith("load-method:")), shadowedOps.join(","));
+});

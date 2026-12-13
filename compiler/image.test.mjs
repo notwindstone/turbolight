@@ -1478,3 +1478,40 @@ test("nullable recursive object shapes share maps across functions and deopt on 
   const sumRef = n => n === null ? 0 : n.value + sumRef(n.left) + sumRef(n.right);
   assert.equal(result.stdout, `${sumRef(buildRef(4, 1.5))}\n${sumRef(buildRef(3, 2.5))}\n7.5\n`);
 });
+
+test("frozen Map and Set method folding stays native and deopts on subclass or custom property", t => {
+  const { run } = compileFixture(t, `
+    export function sumMap(m: Map<number, number>, n: number): number {
+      let total = 0;
+      for (let i = 0; i < n; ++i) {
+        if (m.has(i)) total += m.get(i)!;
+      }
+      return total;
+    }
+    export function run(n: number, delta: number, override: boolean) {
+      const lookup = new Map<number, number>();
+      const seen = new Set<number>();
+      for (let i = 0; i < n; ++i) {
+        lookup.set(i, i * delta);
+        seen.add(i);
+      }
+      if (override) {
+        Object.defineProperty(lookup, "get", { value: () => 100 });
+        return sumMap(lookup, n);
+      }
+      let total = sumMap(lookup, n);
+      for (let i = 0; i < n; ++i) {
+        if (seen.has(i)) {
+          seen.delete(i);
+          lookup.delete(i);
+        }
+      }
+      return total + lookup.size + seen.size;
+    }
+  `, "--module", "run", ["--no-inline"]);
+  const result = run("[16,0.5,false]", "[8,1.5,false]", "[3,1,true]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
+    .map(m => m[1]), ["1", "1", "0"], result.stderr);
+  assert.equal(result.stdout, "60\n42\n300\n");
+});

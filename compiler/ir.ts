@@ -15,6 +15,7 @@ export type Site = Located & { anchor: number } & (
   | { kind: "unary"; op: string; operand: string; prediction: "Number" | null }
   | { kind: "load" | "store"; key: string; prediction: FieldRepresentation | null;
       receiverShape?: string;
+      builtinMethod?: string;
       binding?: Located & { captured: boolean } }
   | { kind: "element-load" | "element-store"; typedArray: TypedArrayName; op?: string;
       prediction: "Number" | null }

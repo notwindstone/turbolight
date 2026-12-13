@@ -59,6 +59,11 @@ const typedArrayNames = new Set<TypedArrayName>([
   "Float32Array", "Float64Array",
 ]);
 
+const builtinContainerMethods = new Map<string, Set<string>>([
+  ["Map", new Set(["get", "set", "has", "delete"])],
+  ["Set", new Set(["has", "add", "delete"])],
+]);
+
 function isNumber(type: ts.Type): boolean {
   return !!(type.flags & ts.TypeFlags.NumberLike) ||
     (type.isUnion() && type.types.every(isNumber));
@@ -120,6 +125,16 @@ export function compileUnit(input: string): Unit {
     }
     return name;
   };
+  const builtinContainer = (node: ts.Expression): string | null => {
+    const t = checker.getNonNullableType(type(node));
+    const symbol = t.symbol;
+    const name = symbol?.name;
+    if (!name || !builtinContainerMethods.has(name)) return null;
+    if (!symbol.declarations?.some(d => program.isSourceFileDefaultLibrary(d.getSourceFile()))) {
+      return null;
+    }
+    return name;
+  };
 
   for (const stmt of source.statements) {
     if (!ts.isInterfaceDeclaration(stmt)) continue;
@@ -165,9 +180,17 @@ export function compileUnit(input: string): Unit {
         const owner = ts.findAncestor(decl, ts.isFunctionLike);
         binding = { span: span(decl), captured: owner !== fn };
       }
+      let builtinMethod: string | undefined;
+      if (kind === "load") {
+        const container = builtinContainer(receiver);
+        if (container && builtinContainerMethods.get(container)?.has(node.name.text)) {
+          builtinMethod = `${container}.prototype.${node.name.text}`;
+        }
+      }
       const site: Site = {
         kind, anchor: value ? node.end : node.name.getStart(source), span: span(node), key: node.name.text,
         ...(binding && { binding }),
+        ...(builtinMethod && { builtinMethod }),
         prediction: numeric(node) && (!value || numeric(value)) ? "Double" : null,
       };
       const rKey = typeKey(type(receiver));

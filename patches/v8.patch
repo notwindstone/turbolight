@@ -361,7 +361,7 @@ index 93f22899..4ea7376a 100644
        int const num_gp_parameters = ParamField::decode(param_counts);
        int const num_fp_parameters = FPParamField::decode(param_counts);
 diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
-index 2e589c6d..7fbcbe78 100644
+index 2e589c6d..24f35c39 100644
 --- a/src/compiler/bytecode-graph-builder.cc
 +++ b/src/compiler/bytecode-graph-builder.cc
 @@ -5,7 +5,10 @@
@@ -672,21 +672,55 @@ index 2e589c6d..7fbcbe78 100644
    uint32_t feedback_slot_index = bytecode_iterator().GetFeedbackSlotOperand(1);
    Node* node =
        BuildLoadGlobal(name, feedback_slot_index, TypeofMode::kNotInside);
-@@ -2105,11 +2321,26 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
+@@ -2105,11 +2321,60 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
    Node* object =
        environment()->LookupRegister(bytecode_iterator().GetRegisterOperand(0));
    NameRef name = MakeRefForConstantPoolOperand<Name>(1);
 +  if (auto* sites = TurbolightSites::current;
-+      sites && sites->frozen && name.IsString() &&
-+      object->opcode() == IrOpcode::kHeapConstant) {
-+    for (const auto& intrinsic : sites->intrinsics) {
-+      if (intrinsic.parent < 0 ||
-+          object != jsgraph()->HeapConstantNoHole(
-+                        sites->intrinsics[intrinsic.parent].value) ||
-+          name.AsString().object()->ToStdString() != intrinsic.name) continue;
-+      environment()->BindAccumulator(
-+          jsgraph()->HeapConstantNoHole(intrinsic.value));
-+      return;
++      sites && sites->frozen && name.IsString()) {
++    if (object->opcode() == IrOpcode::kHeapConstant) {
++      for (const auto& intrinsic : sites->intrinsics) {
++        if (intrinsic.parent < 0 ||
++            object != jsgraph()->HeapConstantNoHole(
++                          sites->intrinsics[intrinsic.parent].value) ||
++            name.AsString().object()->ToStdString() != intrinsic.name) continue;
++        environment()->BindAccumulator(
++            jsgraph()->HeapConstantNoHole(intrinsic.value));
++        return;
++      }
++    }
++    const std::string* op_hint = sites->Find(
++        *shared_info_.object(), bytecode_iterator().current_offset());
++    if (op_hint != nullptr && op_hint->starts_with("load-method:")) {
++      std::string_view spec = std::string_view(*op_hint).substr(12);
++      constexpr std::string_view kProto = ".prototype.";
++      size_t sep = spec.find(kProto);
++      if (sep != std::string_view::npos) {
++        std::string_view ctor_name = spec.substr(0, sep);
++        std::string_view method_name = spec.substr(sep + kProto.size());
++        ZoneVector<MapRef> maps(graph_zone());
++        Tagged<NativeContext> nc = *isolate()->native_context();
++        if (ctor_name == "Map") {
++          maps.push_back(MakeRef(broker(), nc->js_map_map()));
++        } else if (ctor_name == "Set") {
++          maps.push_back(MakeRef(broker(), nc->js_set_map()));
++        }
++        if (!maps.empty()) {
++          for (const auto& intrinsic : sites->intrinsics) {
++            if (intrinsic.parent < 0 || intrinsic.name != method_name) continue;
++            const auto& proto = sites->intrinsics[intrinsic.parent];
++            if (proto.parent < 0 || std::string_view(proto.name) != "prototype") continue;
++            if (sites->intrinsics[proto.parent].name != ctor_name) continue;
++            NewNode(simplified()->CheckMaps(
++                        CheckMapsFlag::kNone,
++                        ZoneRefSet<Map>(maps.begin(), maps.end(), graph_zone())),
++                    object);
++            environment()->BindAccumulator(
++                jsgraph()->HeapConstantNoHole(intrinsic.value));
++            return;
++          }
++        }
++      }
 +    }
 +  }
    FeedbackSource feedback = CreateFeedbackSourceForOperand(2);
@@ -700,7 +734,7 @@ index 2e589c6d..7fbcbe78 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2157,7 +2388,9 @@ void BytecodeGraphBuilder::VisitGetKeyedProperty() {
+@@ -2157,7 +2422,9 @@ void BytecodeGraphBuilder::VisitGetKeyedProperty() {
    const Operator* op = javascript()->LoadProperty(feedback);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -711,7 +745,7 @@ index 2e589c6d..7fbcbe78 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2199,6 +2432,36 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+@@ -2199,6 +2466,36 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
    NameRef name = MakeRefForConstantPoolOperand<Name>(1);
    FeedbackSource feedback = CreateFeedbackSourceForOperand(2);
  
@@ -748,7 +782,7 @@ index 2e589c6d..7fbcbe78 100644
    const Operator* op;
    if (store_mode == NamedStoreMode::kDefineOwn) {
      DCHECK_EQ(FeedbackSlotKind::kDefineNamedOwn,
-@@ -2218,7 +2481,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+@@ -2218,7 +2515,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
    }
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -764,7 +798,7 @@ index 2e589c6d..7fbcbe78 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2249,7 +2519,9 @@ void BytecodeGraphBuilder::VisitGetPrivateField() {
+@@ -2249,7 +2553,9 @@ void BytecodeGraphBuilder::VisitGetPrivateField() {
    const Operator* op = javascript()->LoadProperty(feedback);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -775,7 +809,7 @@ index 2e589c6d..7fbcbe78 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2290,7 +2562,9 @@ void BytecodeGraphBuilder::VisitSetPrivateField() {
+@@ -2290,7 +2596,9 @@ void BytecodeGraphBuilder::VisitSetPrivateField() {
    const Operator* op = javascript()->SetKeyedProperty(language_mode, source);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -786,7 +820,7 @@ index 2e589c6d..7fbcbe78 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2348,7 +2622,9 @@ void BytecodeGraphBuilder::VisitSetKeyedProperty() {
+@@ -2348,7 +2656,9 @@ void BytecodeGraphBuilder::VisitSetKeyedProperty() {
    const Operator* op = javascript()->SetKeyedProperty(language_mode, source);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -797,7 +831,7 @@ index 2e589c6d..7fbcbe78 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2383,7 +2659,9 @@ void BytecodeGraphBuilder::VisitDefineKeyedOwnProperty() {
+@@ -2383,7 +2693,9 @@ void BytecodeGraphBuilder::VisitDefineKeyedOwnProperty() {
        javascript()->DefineKeyedOwnProperty(language_mode, source);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -808,7 +842,7 @@ index 2e589c6d..7fbcbe78 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2571,11 +2849,58 @@ void BytecodeGraphBuilder::VisitCreateObjectLiteral() {
+@@ -2571,11 +2883,58 @@ void BytecodeGraphBuilder::VisitCreateObjectLiteral() {
    int literal_flags =
        interpreter::CreateObjectLiteralFlags::FlagsBits::decode(bytecode_flags);
    int number_of_properties = constant_properties.boilerplate_properties_count();
@@ -867,7 +901,7 @@ index 2e589c6d..7fbcbe78 100644
    environment()->BindAccumulator(literal, Environment::kAttachFrameState);
  }
  
-@@ -2640,6 +2965,442 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
+@@ -2640,6 +2999,442 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
    return all;
  }
  
@@ -1310,10 +1344,11 @@ index 2e589c6d..7fbcbe78 100644
  void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
                                       Node* const* args, size_t arg_count,
                                       FeedbackSource feedback) {
-@@ -2650,6 +3411,42 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
- 
-   CallFrequency frequency = ComputeCallFrequency(feedback);
+@@ -2652,13 +3447,118 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
    SpeculationMode speculation_mode = GetSpeculationMode(feedback);
+   CallFeedbackRelation call_feedback_relation =
+       ComputeCallFeedbackRelation(feedback);
++  FeedbackSource call_feedback = feedback;
 +  // At this checkpoint all arguments have been evaluated. Guard the
 +  // primitive number case before any observable ToNumber conversion.
 +  if (auto* sites = TurbolightSites::current;
@@ -1332,7 +1367,7 @@ index 2e589c6d..7fbcbe78 100644
 +        case Builtin::kMathCeil: unary = simplified()->NumberCeil(); break;
 +        case Builtin::kMathRound: unary = simplified()->NumberRound(); break;
 +        case Builtin::kMathTrunc: unary = simplified()->NumberTrunc(); break;
-+        default: break;  // JSCallReducer handles Array.isArray, including proxies.
++        default: break;  // JSCallReducer / JSTypedLowering handle the rest.
 +      }
 +      if (std::getenv("TURBOLIGHT_EXPLAIN")) {
 +        std::cerr << "frozen-call=" << sites->intrinsics[intrinsic.parent].name
@@ -1347,13 +1382,15 @@ index 2e589c6d..7fbcbe78 100644
 +        environment()->BindAccumulator(NewNode(unary, number));
 +        return;
 +      }
++      speculation_mode = SpeculationMode::kAllowSpeculation;
++      call_feedback_relation = CallFeedbackRelation::kUnrelated;
++      call_feedback = FeedbackSource();
 +      break;
 +    }
 +  }
-   CallFeedbackRelation call_feedback_relation =
-       ComputeCallFeedbackRelation(feedback);
    const Operator* op =
-@@ -2657,8 +3454,73 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+-      javascript()->Call(arg_count, frequency, feedback, receiver_mode,
++      javascript()->Call(arg_count, frequency, call_feedback, receiver_mode,
                           speculation_mode, call_feedback_relation);
    DCHECK(IrOpcode::IsFeedbackCollectingOpcode(op->opcode()));
  
@@ -1427,7 +1464,7 @@ index 2e589c6d..7fbcbe78 100644
  }
  
  Node* const* BytecodeGraphBuilder::ProcessCallVarArgs(
-@@ -3232,37 +4094,42 @@ CallFeedbackRelation BytecodeGraphBuilder::ComputeCallFeedbackRelation(
+@@ -3232,37 +4132,42 @@ CallFeedbackRelation BytecodeGraphBuilder::ComputeCallFeedbackRelation(
  }
  
  void BytecodeGraphBuilder::VisitBitwiseNot() {
@@ -1480,7 +1517,7 @@ index 2e589c6d..7fbcbe78 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Add(hint));
  }
  
-@@ -3289,79 +4156,90 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
+@@ -3289,79 +4194,90 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
  }
  
  void BytecodeGraphBuilder::VisitSub() {
@@ -1593,7 +1630,7 @@ index 2e589c6d..7fbcbe78 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->ShiftRightLogical(hint));
  }
  
-@@ -3389,86 +4267,98 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
+@@ -3389,86 +4305,98 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitAddSmi() {
@@ -1716,7 +1753,7 @@ index 2e589c6d..7fbcbe78 100644
    BuildBinarySmiOpWithEmbeddedFeedback(javascript()->ShiftRightLogical(hint));
  }
  
-@@ -3599,45 +4489,51 @@ void BytecodeGraphBuilder::BuildCompareOpWithEmbeddedFeedback(
+@@ -3599,45 +4527,51 @@ void BytecodeGraphBuilder::BuildCompareOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitTestEqual() {
@@ -1780,7 +1817,7 @@ index 2e589c6d..7fbcbe78 100644
    BuildCompareOpWithEmbeddedFeedback(
        javascript()->GreaterThanOrEqual(type_hint));
  }
-@@ -4225,8 +5121,9 @@ void BytecodeGraphBuilder::VisitIllegal() {
+@@ -4225,8 +5159,9 @@ void BytecodeGraphBuilder::VisitIllegal() {
  }
  
  void BytecodeGraphBuilder::SwitchToMergeEnvironment(int current_offset) {
@@ -1792,7 +1829,7 @@ index 2e589c6d..7fbcbe78 100644
      mark_as_needing_eager_checkpoint(true);
      if (environment() != nullptr) {
        it->second->Merge(environment(),
-@@ -4290,7 +5187,8 @@ void BytecodeGraphBuilder::MergeIntoSuccessorEnvironment(int target_offset) {
+@@ -4290,7 +5225,8 @@ void BytecodeGraphBuilder::MergeIntoSuccessorEnvironment(int target_offset) {
      PrepareEagerCheckpoint();
    }
    BuildLoopExitsForBranch(target_offset);
@@ -2538,10 +2575,10 @@ index ce2d91e3..b7cfc53f 100644
        case IrOpcode::kArgumentsLengthState:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..1e40db19
+index 00000000..2d644d7b
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,2730 @@
+@@ -0,0 +1,2741 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -3154,6 +3191,10 @@ index 00000000..1e40db19
 +        op = (bc == Bytecode::kGetNamedProperty ? "load:" : "store:") + name;
 +        if (expected.starts_with(op + "@")) {
 +          op = expected;
++        } else if (bc == Bytecode::kGetNamedProperty &&
++                   expected.starts_with("load-method:") &&
++                   expected.ends_with("." + name)) {
++          op = expected;
 +        }
 +      }
 +    } else if (literal) {
@@ -3303,7 +3344,7 @@ index 00000000..1e40db19
 +  kFunctionContextMap,
 +  kCatchContextMap,
 +  kCatchScope,
-+  kTypedArrayMap,
++  kBuiltinMap,
 +  kProtectorCell,
 +
 +};
@@ -3400,7 +3441,12 @@ index 00000000..1e40db19
 +constexpr IntrinsicSpec kIntrinsics[] = {
 +    {"Math", -1}, {"Array", -1}, {"sqrt", 0}, {"abs", 0},
 +    {"ceil", 0}, {"floor", 0}, {"round", 0}, {"trunc", 0},
-+    {"isArray", 1}, {"prototype", 1}};
++    {"isArray", 1}, {"prototype", 1},
++    {"Map", -1}, {"prototype", 10}, {"get", 11}, {"set", 11},
++    {"has", 11}, {"delete", 11},
++    {"Set", -1}, {"prototype", 16}, {"has", 17}, {"add", 17},
++    {"delete", 17},
++    {"push", 9}, {"pop", 9}};
 +
 +Handle<JSReceiver> ResolveIntrinsic(Isolate* isolate, uint32_t index) {
 +  const auto& spec = kIntrinsics[index];
@@ -3413,7 +3459,9 @@ index 00000000..1e40db19
 +  if (parent.is_null()) return {};
 +  auto key = isolate->factory()->InternalizeUtf8String(spec.name);
 +  auto value = JSReceiver::GetDataProperty(isolate, parent, key);
-+  if (!IsJSReceiver(*value) || (spec.parent >= 0 && !IsJSFunction(*value))) {
++  bool is_prototype = std::string_view(spec.name) == "prototype";
++  if (!IsJSReceiver(*value) ||
++      (spec.parent >= 0 && !is_prototype && !IsJSFunction(*value))) {
 +    return {};
 +  }
 +  return Cast<JSReceiver>(value);
@@ -3832,9 +3880,9 @@ index 00000000..1e40db19
 +  }
 +  if (IsMap(obj)) {
 +    Tagged<Map> map = Cast<Map>(obj);
-+    if (auto ta_kind = TurbolightTypedArrayKind(isolate, map)) {
-+      w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kTypedArrayMap));
-+      w->WriteU8(*ta_kind);
++    if (auto builtin_kind = TurbolightBuiltinMapKind(isolate, map)) {
++      w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kBuiltinMap));
++      w->WriteU8(*builtin_kind);
 +      return true;
 +    }
 +    MapShapeDesc shape;
@@ -4170,15 +4218,15 @@ index 00000000..1e40db19
 +          base::VectorOf(units)).ToHandleChecked();
 +      return isolate->factory()->InternalizeString(string);
 +    }
-+    case ObjectRefKind::kTypedArrayMap: {
-+      uint8_t ta_kind = 0;
-+      if (!r->ReadU8(&ta_kind)) {
-+        *error_out = "Truncated kTypedArrayMap";
++    case ObjectRefKind::kBuiltinMap: {
++      uint8_t builtin_kind = 0;
++      if (!r->ReadU8(&builtin_kind)) {
++        *error_out = "Truncated kBuiltinMap";
 +        return {};
 +      }
 +      Handle<Map> map;
-+      if (!TurbolightTypedArrayMapByKind(isolate, ta_kind).ToHandle(&map)) {
-+        *error_out = "Invalid TypedArray kind in AOT artifact";
++      if (!TurbolightBuiltinMapByKind(isolate, builtin_kind).ToHandle(&map)) {
++        *error_out = "Invalid BuiltinMap kind in AOT artifact";
 +        return {};
 +      }
 +      return map;
@@ -5998,10 +6046,10 @@ index 00000000..47baa6c5
 +#endif  // V8_COMPILER_TURBOLIGHT_INTRINSICS_H_
 diff --git a/src/compiler/turbolight-layout.h b/src/compiler/turbolight-layout.h
 new file mode 100644
-index 00000000..deff7d26
+index 00000000..98d7a7c4
 --- /dev/null
 +++ b/src/compiler/turbolight-layout.h
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,165 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -6023,8 +6071,8 @@ index 00000000..deff7d26
 +
 +namespace v8::internal::compiler {
 +
-+inline MaybeHandle<Map> TurbolightTypedArrayMapByKind(Isolate* isolate,
-+                                                      uint8_t kind) {
++inline MaybeHandle<Map> TurbolightBuiltinMapByKind(Isolate* isolate,
++                                                   uint8_t kind) {
 +  Tagged<NativeContext> nc = *isolate->native_context();
 +  Tagged<JSFunction> fun;
 +  switch (kind) {
@@ -6037,6 +6085,14 @@ index 00000000..deff7d26
 +    case 6: fun = nc->uint32_array_fun(); break;
 +    case 7: fun = nc->float32_array_fun(); break;
 +    case 8: fun = nc->float64_array_fun(); break;
++    case 9: return handle(nc->js_map_map(), isolate);
++    case 10: return handle(nc->js_set_map(), isolate);
++    case 11: return handle(nc->js_array_packed_smi_elements_map(), isolate);
++    case 12: return handle(nc->js_array_holey_smi_elements_map(), isolate);
++    case 13: return handle(nc->js_array_packed_double_elements_map(), isolate);
++    case 14: return handle(nc->js_array_holey_double_elements_map(), isolate);
++    case 15: return handle(nc->js_array_packed_elements_map(), isolate);
++    case 16: return handle(nc->js_array_holey_elements_map(), isolate);
 +    default: return {};
 +  }
 +  if (!fun->has_initial_map()) return {};
@@ -6052,16 +6108,16 @@ index 00000000..deff7d26
 +      "Float32Array", "Float64Array",
 +  };
 +  for (uint8_t i = 0; i < std::size(kNames); ++i) {
-+    if (kNames[i] == name) return TurbolightTypedArrayMapByKind(isolate, i);
++    if (kNames[i] == name) return TurbolightBuiltinMapByKind(isolate, i);
 +  }
 +  return {};
 +}
 +
-+inline std::optional<uint8_t> TurbolightTypedArrayKind(Isolate* isolate,
++inline std::optional<uint8_t> TurbolightBuiltinMapKind(Isolate* isolate,
 +                                                       Tagged<Map> map) {
-+  for (uint8_t i = 0; i < 9; ++i) {
++  for (uint8_t i = 0; i <= 16; ++i) {
 +    Handle<Map> candidate;
-+    if (TurbolightTypedArrayMapByKind(isolate, i).ToHandle(&candidate) &&
++    if (TurbolightBuiltinMapByKind(isolate, i).ToHandle(&candidate) &&
 +        *candidate == map) {
 +      return i;
 +    }

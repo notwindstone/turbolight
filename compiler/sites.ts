@@ -117,8 +117,12 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
           ? "elem-load:" + site.typedArray
           : site.op ? `elem-compound:${site.typedArray}:${site.op}` : "elem-store:" + site.typedArray;
       } else if (site.kind === "load" || site.kind === "store") {
-        if (!site.prediction) return;
-        operation = site.kind + ":" + site.key + (site.receiverShape ? "@" + site.receiverShape : "");
+        if (site.kind === "load" && site.builtinMethod) {
+          operation = "load-method:" + site.builtinMethod;
+        } else {
+          if (!site.prediction) return;
+          operation = site.kind + ":" + site.key + (site.receiverShape ? "@" + site.receiverShape : "");
+        }
       } else {
         if (!site.prediction || !("op" in site) || !site.op) return;
         operation = site.op;
