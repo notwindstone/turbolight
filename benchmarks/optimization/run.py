@@ -1,9 +1,10 @@
-"""Compare three AOT configurations and two JS engines on identical modules."""
+"""Compare Turbolight, Go, Node and Bun on equivalent workloads."""
 import argparse
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 from statistics import median
 import subprocess
 from tempfile import TemporaryDirectory
@@ -13,9 +14,11 @@ ROOT = Path(__file__).resolve().parents[2]
 NODE = ROOT / "tools/node-v26.15.0-linux-x64/bin/node"
 BUN = ROOT / "tools/bun-linux-x64/bun"
 RUNNER = ROOT / "v8/out/x64.release/runtime/dist/tlrun"
-DRIVER = ROOT / "compiler/ts-hints/compile.mjs"
-INLINE_COUNTS = {"publication": 1, "mutation": 2, "paths": 2, "composition": 3}
+DRIVER = ROOT / "compiler/compile.mjs"
+INLINE_COUNTS = {"numeric": 0, "trees": 2, "arrays": 0, "maps": 0, "matrix": 0,
+                 "publication": 1, "mutation": 2, "paths": 2, "composition": 3}
 FIXTURES = {
+    "numeric": (), "arrays": (), "trees": (), "maps": (), "matrix": (),
     "publication": ("materialize-before-call=",),
     "mutation": ("writebacks=1 function=advance", "aggregate-call=advance inputs=DD outputs=D"),
     "composition": ("aggregate-call=particle inputs=DD", "aggregate-call=advance inputs=DD",
@@ -30,19 +33,28 @@ FIXTURES = {
 CONFIGS = {
     "ordinary": ["--no-inline", "--no-scalar-calls"],
     "private": ["--no-inline"],
-    "inline": ["--no-scalar-calls"],
+    "default": [],
 }
-ARGS = ["[1000000,0.01]"] + ["[10000000,0.01]"] * 7 + ["[1,0.25]"]
+HERE = Path(__file__).resolve().parent
+# First call, steady call and separate allocation probe. Trees use depth,
+# matrices use side length. All other fixtures take an iteration or item count.
+DEFAULT_SIZES = (1_000_000, 10_000_000, 1000)
+SIZES = {
+    "arrays": (32768, 262144, 1000),
+    "trees": (10, 14, 8),
+    "maps": (4096, 32768, 256),
+    "matrix": (24, 64, 8),
+}
 MEASURE = """
 import {run} from "./module.mjs";
 const rows = [];
-for (const [n, delta] of %s) {
+for (const [n, delta] of JSON.parse(process.argv[2])) {
   const start = performance.now();
   const result = run(n, delta);
-  rows.push([performance.now() - start, String(result)]);
+  rows.push([performance.now() - start, result]);
 }
 console.log(JSON.stringify(rows));
-""" % json.dumps([json.loads(arg) for arg in ARGS])
+"""
 
 
 def execute(*command, cwd=ROOT):
@@ -53,63 +65,151 @@ def execute(*command, cwd=ROOT):
     return process
 
 
-def measure(directory, label, name):
+def build(name, directory):
+    source = ROOT / "benchmarks" / name
+    artifacts = {}
+    runtime = sum(p.stat().st_size for p in RUNNER.parent.iterdir() if p.is_file())
+    for label, flags in CONFIGS.items():
+        dest = directory / label
+        start = perf_counter()
+        proc = execute(NODE, DRIVER, "--explain", *flags, source / "fixture.ts",
+                       "--module", "run", "[]", dest)
+        elapsed = (perf_counter() - start) * 1000
+        if label == "private" and any(marker not in proc.stderr for marker in FIXTURES[name]):
+            raise RuntimeError(f"Missing specialization for {name}\n{proc.stderr}")
+        # Default compilation can append scalar siblings. The source functions
+        # must still match the original JS that both JITs execute.
+        js = (dest / "module.mjs").read_text()
+        original = (directory / "ordinary/module.mjs").read_text()
+        if re.sub(r"^export function __tl_scalar_.*\n", "", js, flags=re.M) != original:
+            raise RuntimeError("The configurations changed the source functions")
+        size = (dest / "app.tli").stat().st_size
+        artifacts[label] = dict(build_ms=elapsed, image_bytes=size, deploy_bytes=runtime + size)
+    (directory / "ordinary/measure.mjs").write_text(MEASURE)
+    shutil.copy(HERE / "driver.go", directory)
+    shutil.copy(source / "fixture.go", directory)
+    modes = {"Go": [], "Go-noinline": ["-gcflags=-l"]}
+    if name == "publication":
+        shutil.copy(source / "explicit/fixture.go", directory / "explicit.go")
+        modes["Go-explicit"] = []
+    for label, flags in modes.items():
+        fixture = "explicit.go" if label == "Go-explicit" else "fixture.go"
+        start = perf_counter()
+        execute("go", "build", "-o", label, *flags, "driver.go", fixture, cwd=directory)
+        elapsed = (perf_counter() - start) * 1000
+        artifacts[label] = dict(build_ms=elapsed, deploy_bytes=(directory / label).stat().st_size)
+    for label, engine in [("Node", NODE), ("Bun", BUN)]:
+        size = sum((directory / "ordinary" / f).stat().st_size for f in ["module.mjs", "measure.mjs"])
+        artifacts[label] = dict(deploy_bytes=engine.stat().st_size + size)
+    return artifacts
+
+
+def invoke(name, directory, label, calls, probe=False):
     if label in CONFIGS:
-        trace = execute(RUNNER, "--trace", directory / label / "app.tli", *ARGS)
-        expected = INLINE_COUNTS.get(name, 1) if label == "inline" else 0
-        times = [int(x) / 1e6 for x in re.findall(
-            r"call_ns=(\d+) native=1 feedback=0 unchanged=1", trace.stderr)]
-        if (len(times) != len(ARGS) or "initializer_native=1\n" not in trace.stderr
-                or f"inlinees={expected}\n" not in trace.stderr):
-            raise RuntimeError(f"Unexpected execution mode for {label}\n{trace.stderr}")
-        values = trace.stdout.splitlines()
+        command = [RUNNER, "--trace", directory / label / "app.tli", *map(json.dumps, calls)]
+    elif label.startswith("Go"):
+        command = [directory / label]
+        if probe:
+            command.append("--alloc")
+        command.extend(str(arg) for call in calls for arg in call)
     else:
-        engine = NODE if label == "Node" else BUN
-        rows = execute(engine, "measure.mjs", cwd=directory / "ordinary")
-        times, values = zip(*json.loads(rows.stdout))
-    return times[0], median(times[1:-1]), list(values)
+        command = [NODE if label == "Node" else BUN,
+                   directory / "ordinary/measure.mjs", json.dumps(calls)]
+    proc = execute(directory.parent / "measure", *command)
+    stats = re.search(r"wall_ns=(\d+) peak_kib=(\d+)", proc.stderr)
+    record = dict(wall_ms=int(stats[1]) / 1e6, peak_kib=int(stats[2]))
+    if label in CONFIGS:
+        expected = INLINE_COUNTS.get(name, 1) if label == "default" else 0
+        times = [int(x) / 1e6 for x in re.findall(
+            r"call_ns=(\d+) native=1 feedback=0 unchanged=1", proc.stderr)]
+        if (len(times) != len(calls) or "initializer_native=1\n" not in proc.stderr
+                or f"inlinees={expected}\n" not in proc.stderr):
+            raise RuntimeError(f"Unexpected execution mode for {name}/{label}\n{proc.stderr}")
+        values = list(map(float, proc.stdout.splitlines()))
+        if probe:
+            count = re.search(r"young_bytes=(\w+)", proc.stderr)[1]
+            record["young_bytes"] = int(count) if count.isdecimal() else None
+    elif label.startswith("Go"):
+        rows = [line.split() for line in proc.stdout.splitlines()]
+        values = [float(row[-1]) for row in rows]
+        times = [int(row[0]) / 1e6 for row in rows] if not probe else []
+        if probe:
+            record.update(mallocs=int(rows[0][0]), heap_bytes=int(rows[0][1]))
+    else:
+        times, results = zip(*json.loads(proc.stdout))
+        values = list(results)
+    if len(values) != len(calls):
+        raise RuntimeError(f"Incomplete results for {label}")
+    record.update(values=values, times_ms=times)
+    return record
 
 
 def benchmark(name, directory, rounds):
-    print(f"\n{name}: build_ms  image_bytes")
-    source = ROOT / "benchmarks" / name / "fixture.ts"
-    for label, flags in CONFIGS.items():
-        if label == "inline" and (name == "nested" or name in INLINE_COUNTS):
-            flags = []
-        dest = directory / label
-        start = perf_counter()
-        build = execute(NODE, DRIVER, "--explain", *flags, source, "--module", "run", "[]", dest)
-        elapsed = (perf_counter() - start) * 1000
-        if label == "private" and any(marker not in build.stderr for marker in FIXTURES[name]):
-            raise RuntimeError(f"Missing specialization for {name}\n{build.stderr}")
-        if (dest / "module.mjs").read_bytes() != (directory / "ordinary/module.mjs").read_bytes():
-            raise RuntimeError("The configurations emitted different JavaScript")
-        print(f"{label:10} {elapsed:8.1f} {(dest / 'app.tli').stat().st_size:10}")
-    (directory / "ordinary/measure.mjs").write_text(MEASURE)
-    samples = {label: [] for label in [*CONFIGS, "Node", "Bun"]}
-    reference = None
-    for _ in range(rounds):
-        for label, rows in samples.items():
-            first, warm, values = measure(directory, label, name)
-            if reference is None:
-                reference = values
-            if len(values) != len(ARGS) or values != reference:
-                raise RuntimeError(f"{label} result mismatch: {values} vs {reference}")
-            rows.append((first, warm))
-    print("engine     first_ms_1M  steady_ms_10M")
+    directory.mkdir()
+    first, steady, probe = SIZES.get(name, DEFAULT_SIZES)
+    # Short workloads can still be tiering up after several full-size calls.
+    warmup = 24 if name in SIZES else 2
+    measured = slice(1 + warmup, 1 + warmup + 7)
+    calls = [(first, 0.01)] + [(steady, 0.01)] * (warmup + 7)
+    calls.extend([(1, 0.25), (2, -0.5), (3, -50.0)])
+    print(f"\n{name}  first={first} steady={steady} warmup={warmup} probe={probe}", flush=True)
+    artifacts = build(name, directory)
+    labels = list(artifacts)
+    reference = {}
+    samples = {label: [] for label in labels}
+
+    def checked(label, kind, inputs):
+        row = invoke(name, directory, label, inputs, kind == "probe")
+        expected = reference.setdefault(kind, row["values"])
+        if row["values"] != expected:
+            raise RuntimeError(f"{name}/{label}/{kind}: {row['values']} != {expected}")
+        return row
+
+    for r in range(rounds):
+        # Rotate process order. No two benchmark processes run concurrently.
+        offset = (r * 3) % len(labels)
+        for label in labels[offset:] + labels[:offset]:
+            start = checked(label, "startup", [(1, 0.25)])
+            run = checked(label, "timed", calls)
+            run.update(startup_ms=start["wall_ms"], first_ms=run["times_ms"][0],
+                       steady_ms=median(run["times_ms"][measured]))
+            samples[label].append(run)
+    print("engine       first_ms steady_ms start_ms RSS_MiB build_ms pkg_MiB mallocs heap_B young_B")
     for label, rows in samples.items():
-        first, warm = map(median, zip(*rows))
-        print(f"{label:10} {first:11.3f} {warm:14.3f}")
+        if label not in ("Node", "Bun"):
+            stats = checked(label, "probe", [(probe, 0.01)])
+            artifacts[label].update({k: stats[k] for k in ("mallocs", "heap_bytes", "young_bytes")
+                                     if k in stats})
+        summary = {k: median(row[k] for row in rows)
+                   for k in ("first_ms", "steady_ms", "startup_ms", "peak_kib")}
+        data = artifacts[label]
+        data.update(summary, samples=rows)
+        build_ms = f"{data['build_ms']:.1f}" if "build_ms" in data else "-"
+        print(f"{label:12} {data['first_ms']:8.3f} {data['steady_ms']:9.3f}"
+              f" {data['startup_ms']:8.2f} {data['peak_kib']/1024:7.1f} {build_ms:>8}"
+              f" {data['deploy_bytes']/2**20:7.2f} {data.get('mallocs', '-'):>7}"
+              f" {data.get('heap_bytes', '-'):>6} {str(data.get('young_bytes', '-')):>7}")
+    return dict(calls=calls, warmup=warmup, probe_n=probe, engines=artifacts)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixtures", nargs="*", help=", ".join(FIXTURES))
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--json", type=Path, help="Record each process and its individual calls")
     args = parser.parse_args()
     if args.rounds < 1 or any(name not in FIXTURES for name in args.fixtures):
         parser.error("Choose known fixtures and a positive round count")
-    print("Node", execute(NODE, "-v").stdout.strip(), "Bun", execute(BUN, "-v").stdout.strip())
-    for fixture in args.fixtures or FIXTURES:
-        with TemporaryDirectory() as temp:
-            benchmark(fixture, Path(temp), args.rounds)
+    if len(set(args.fixtures)) != len(args.fixtures):
+        parser.error("Choose each fixture only once")
+    versions = {"Node": execute(NODE, "-v").stdout.strip(), "Bun": execute(BUN, "-v").stdout.strip(),
+                "Go": execute("go", "version").stdout.strip()}
+    print(versions)
+    results = dict(versions=versions, rounds=args.rounds, fixtures={})
+    with TemporaryDirectory() as temp:
+        base = Path(temp)
+        execute("cc", "-O2", HERE / "measure.c", "-o", base / "measure")
+        for name in args.fixtures or FIXTURES:
+            results["fixtures"][name] = benchmark(name, base / name, args.rounds)
+            if args.json:
+                args.json.write_text(json.dumps(results, indent=2) + "\n")

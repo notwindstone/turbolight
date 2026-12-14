@@ -69,16 +69,18 @@ With inlining, the compiler puts the code for `step` directly in the loop.
 
 | Engine and configuration | First call, 1 million iterations | Later calls, 10 million iterations |
 | --- | ---: | ---: |
-| Turbolight with inlining | 1.44 ms | 14.21 ms |
-| Node.js 26.15.0 | 8.77 ms | 14.22 ms |
-| Bun 1.4.5 | 10.62 ms | 14.22 ms |
-| Turbolight without inlining, separate field values | 2.82 ms | 28.69 ms |
-| Turbolight without inlining, ordinary object | 47.04 ms | 374.06 ms |
+| Turbolight with inlining | 1.44 ms | 14.40 ms |
+| Node.js 26.15.0 | 9.49 ms | 14.65 ms |
+| Bun 1.4.5 | 9.97 ms | 14.61 ms |
+| Go 1.26.8 with a [nine-field struct](benchmarks/wide/fixture.go) | 10.05 ms | 99.17 ms |
+| Turbolight without inlining, separate field values | 3.07 ms | 30.39 ms |
+| Turbolight without inlining, ordinary object | 23.12 ms | 243.91 ms |
 
 The [benchmark suite](benchmarks/optimization/) ran on an AMD Ryzen 9 5950X.
-Each process made one initial call and seven later calls.
+Each process made one initial call, two warm-up calls and seven calls for the second measurement.
 The benchmark used the median time for the seven later calls.
 The table shows the median of three processes for each measurement.
 
 Times exclude the AOT build, process startup, and image load.
-These results apply only to this loop.
+These results apply only to this loop. In the matrix test, Go took 0.30 ms
+and Turbolight took 0.69 ms. See the [results for all 13 tests](benchmarks/optimization/RESULTS.md).

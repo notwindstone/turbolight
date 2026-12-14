@@ -839,14 +839,17 @@ stack load and store and absence of the result object's map.
 
 ### Comparing calling conventions
 
-Run `python3 benchmarks/optimization/run.py` for the optimization suite.
-Each fixture uses three configurations. The ordinary configuration disables
-inlining and scalar calls. The private configuration uses the private ABI
-with inlining disabled. The inline configuration lets TurboFan inline the
-original JS helper. The harness verifies the emitted JS, inline counts,
-native execution, feedback state and all results against Node and Bun.
-Use `--rounds 1` for a smoke test. The default uses three fresh processes
-per engine and configuration.
+Run `python3 benchmarks/optimization/run.py` for the
+[optimization suite](benchmarks/optimization/). Each workload pairs TypeScript
+with Go. Compare the default compilers first. Use the two Turbolight modes
+without inlining to isolate the effect of the private calling convention.
+Go also runs with inlining disabled in the test package. Node and Bun run
+the original JavaScript after TypeScript conversion.
+
+The suite checks the emitted JavaScript, specialization diagnostics, inline
+counts, native execution, feedback state and numeric results. It separates
+first calls, warm-up calls and steady-state samples. Use `--rounds 1` for
+a smoke test or `--json /tmp/turbolight.json` for individual measurements.
 
 Run `bash benchmarks/milestone1/compare_native.sh` with these options.
 
