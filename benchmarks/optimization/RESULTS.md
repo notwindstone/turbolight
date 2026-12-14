@@ -4,6 +4,33 @@ On 14 December 2026, the suite ran on an AMD Ryzen 9 5950X with Linux x64.
 It used Turbolight at `a32cba1`, Go 1.26.8 (`GOAMD64=v1`), Node.js 26.15.0
 and Bun 1.4.5. See the [method and inputs](README.md) to repeat the tests.
 
+## Follow-up on recursive calls and inline fields
+
+The original tables below predate closed recursive calls. With the new x64
+path, `python3 benchmarks/optimization/run.py trees --rounds 7` on the same
+CPU model and engine versions gave these medians in milliseconds.
+
+| Engine | First call, depth 10 | Steady, depth 14 | Young bytes, depth 8 |
+| --- | ---: | ---: | ---: |
+| Turbolight default | 0.046 | 0.360 | 12 |
+| Turbolight private | 0.037 | 0.370 | 12 |
+| Turbolight ordinary | 0.110 | 0.708 | 30,648 |
+| Node.js | 0.653 | 0.697 | — |
+| Bun | 0.739 | 0.412 | — |
+| Go | 0.104 | 0.895 | — |
+
+Each private node uses 16 bytes of stack storage outside the young
+generation. The remaining 12 bytes hold the fractional JS return. The
+private and ordinary configurations both disable inlining.
+
+A separate seven-process comparison kept inlining enabled in both builds
+and disabled private calls in the control with `--no-unboxed-calls`. Each
+process ran 32 identical calls and used the median of the final seven.
+At depth 14 the default took 0.358 ms versus 0.598 ms for delta 0.01,
+and 0.367 ms versus 0.552 ms for delta 1. At depth 15 with delta 0.01,
+the default took **1.570 ms versus 1.465 ms**. The graph exceeds 512 KiB
+and the original native computation runs after both private attempts.
+
 ## Conditional publication
 
 The [TypeScript loop](../publication/fixture.ts) creates a point on each

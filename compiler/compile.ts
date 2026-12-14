@@ -21,6 +21,7 @@ export interface CliOptions {
   inline: boolean;
   scalarCalls: boolean;
   unboxed: boolean;
+  closedCalls: boolean;
   fieldPruning: boolean;
   host: string;
 }
@@ -91,6 +92,7 @@ export function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv = proce
     inline: !values["no-inline"],
     scalarCalls: !values["no-scalar-calls"],
     unboxed,
+    closedCalls: direct && !values["no-scalar-calls"] && !values["no-unboxed-calls"],
     fieldPruning: !values["no-field-pruning"],
     host,
   };
@@ -121,6 +123,8 @@ export function buildImage(config: CliOptions) {
     fs.writeFileSync(bindings, encodeSites(javascript, sites, calls));
     const env: NodeJS.ProcessEnv = { ...process.env, TURBOLIGHT_SITES_FILE: bindings };
     delete env.TURBOLIGHT_HINTS_FILE;
+    if (config.closedCalls) env.TURBOLIGHT_CLOSED_CALLS = "1";
+    else delete env.TURBOLIGHT_CLOSED_CALLS;
     if (frozen) env.TURBOLIGHT_FROZEN = "1";
     else delete env.TURBOLIGHT_FROZEN;
     delete env.TURBOLIGHT_EXPLAIN;

@@ -102,14 +102,167 @@ compiled native frames requires the additional machinery below.
 | 5 | Composition through several independently compiled functions | Implemented for chains of closed numeric transforms |
 | 6 | Interprocedural mutation and alias analysis | Implemented for guarded numeric updates and immutable aliases |
 | 7 | Deferred materialization and coordinated deoptimization of affected frames | Implemented for conditional publication and shared heap identities |
-| 8 | Local, caller and ancestor stack allocation of objects | Deferred |
+| 8 | Local, caller and ancestor stack allocation of objects | Bounded ancestor storage for closed recursive groups on x64 |
 
 A stack argument slot in priority 3 carries a value. A stack object in
 priority 8 has an address, identity, lifetime and GC obligations. Keep these
 decisions separate.
 
-Priority 8 is next. The [Turboshaft optimization plan](#turboshaft-optimization-plan)
-uses its field analysis to specialize calls across function boundaries.
+The [closed recursive path](#closed-recursive-calls-on-x64) implements
+part of priority 8. The next steps, in proposed implementation order, are
+
+1. Replace stack retries with [reusable regions](#reusable-regions) for
+   variable-size graphs already proven private.
+2. Infer [signatures and layouts](#numeric-representations-across-calls-and-storage)
+   across branches, loops and calls with multiple record types.
+3. Lower [recursive groups through Turboshaft](#recursive-groups-in-turboshaft).
+4. Extend [escape and lifetime analysis](#escape-lifetime-and-placement)
+   so more programs qualify for scalar, stack or region placement.
+5. Support managed references in regions and
+   [coordinated materialization](#coordinated-deoptimization).
+6. Add inline doubles to escaping managed objects.
+7. Eliminate intermediate graphs through
+   [producer-consumer fusion](#producer-consumer-fusion) where legal.
+
+### Numeric representations across calls and storage
+
+**Plan.** Select the representation of each argument, return and field
+independently. Keep proven numbers in Float64 across linked calls, including
+recursive edges. Keep managed references tagged and visible at safepoints.
+Solve signatures together for mutually recursive functions. Check external
+inputs and live targets after argument evaluation. Retain the ordinary JS
+entry and use it when the private contract cannot be established.
+Use narrower integers only when every operation preserves JS rounding,
+overflow and negative zero. Preserve NaN and infinities.
+
+Extend the equality solver with facts about possible JS values, numeric
+ranges, allocation identities and nullability. Propagate these facts to
+a fixed point across calls and SSA joins. Select storage separately. At a
+Phi joining Int32 and Float64, convert the integer on its incoming edge.
+A number and a string can join as tagged values. Materialize a private
+reference before a tagged join unless all users support the private form.
+
+Infer layouts per allocation site. For a rectangle containing a point,
+the point can have its own layout and the rectangle can hold its offset.
+Flatten the point into the rectangle only when ownership, mutation and
+identity permit it. Preserve JS key order in reconstruction recipes even
+when the physical layout groups fields by representation.
+
+Keep the existing frameless leaf path. A general non-leaf entry needs stack
+checks, precise frame maps, exception continuations and deopt translations.
+If a callee can resume in Ignition, a suspended caller expecting Float64
+must have a continuation accepting a tagged return or deoptimize with it.
+Initially restrict private execution to closed computations with no such
+exit, guarding before entry and retaining a safe fallback on resource limits.
+
+For private aggregates store numeric fields directly as doubles. Separate
+layout from placement and keep references compressed where possible.
+For managed JS objects a Double descriptor currently denotes a mutable
+HeapNumber. Inline bytes require a distinct validated layout, GC scanning
+rules, load/store lowering, map migration, reflection, serialization and
+deopt support. Never write raw doubles into scanned tagged fields. A generic
+store of a string must preserve identity and may generalize the field without
+requiring dictionary mode. Keep ordinary layouts at observable boundaries
+until all consumers understand the new representation.
+
+For the first managed implementation, investigate reserving an eight-byte
+slot across a Double-to-Tagged transition. A generic store could then
+reuse the slot without resizing the object. Prove that concurrent marking
+and moving GC always agree with the active layout, including during map
+migration. Invalidate dependent code and apply the new write barriers.
+Test through aliases, reflection, Ignition and forced collections.
+
+Use the trees fixture at depth 8 with delta 0.01 and 1 as controls. The
+fractional baseline uses 30,648 young bytes for 511 nodes, versus 18,396
+for integer inputs. Isolate argument and return boxing from field storage.
+Check actual native calls and field accesses, total memory including private
+storage, GC, stack limits, exceptional exits and steady throughput against
+Node and Bun. Include unrelated shapes, recursion patterns, aliases and
+failed predictions. Reduced young allocation alone does not establish speed.
+
+Longer term, measure residual boxing in dynamic code including Function
+and eval before considering a universal 64-bit NaN-boxed value. This could
+eliminate primitive HeapNumbers in Ignition too, but widens compressed
+generic slots and changes the runtime ABI, snapshots, GC and NaN handling.
+Explicit Number wrapper objects must retain identity.
+
+### Closed recursive calls on x64
+
+**Implemented subset.** The compiler host binds a group of direct module
+functions from their actual Ignition bytecode. It requires a reachable call
+cycle, one or two arguments per function, a numeric public input signature
+and a numeric result. A union-find solver connects values, formal parameters,
+return values and named fields across every edge, including mutual recursion.
+It rejects conflicts and unresolved values. Supported operations include
+numeric constants, arithmetic, early returns, literal initialization,
+own field reads and direct calls. Writes to existing objects, untracked
+calls, exception handlers and control-flow joins decline specialization.
+
+All private literals in the group must have the same set of own keys.
+Only named reads can observe them, so field order can differ. The layout
+packs inline Float64 values followed by 32-bit offsets into the owning
+activation's buffer. Offset zero means null. No GC pointers enter the
+buffer. No raw offset reaches a public entry, frame state or GC map.
+This is a restricted use of ancestor stack storage. Managed objects still
+use V8's ordinary field representations.
+
+The graph guards the numeric inputs and all transitive module cells at
+entry. The existing aggregate descriptor carries doubles into a local
+x64 body and returns the numeric result and a fallback flag. The host
+uses V8's assembler for relative calls, numeric registers and offset
+registers inside the group. Each frame checks the isolate stack limit.
+There are no safepoints or interpreter exits within these frames.
+After 1,048,576 calls, a stack check failure or a null property
+read, unwind normally and run the original optimized graph. That graph
+retains the JS exception and deoptimization continuations.
+
+Numeric-only groups need no record buffer. Other groups first reserve
+32 KiB and probe the stack one page at a time. On capacity exhaustion
+they can retry once with 512 KiB, sharing the work budget. This replay
+is valid only because private execution cannot publish effects. Larger
+graphs fall back and pay for both attempts. The stack reservation is
+separate from the runner's young-generation counter.
+
+Use `--explain` to see `closed-call=run functions=3 record-bytes=16` for
+`trees`. This path works with or without inlining. Disable it with
+`--no-unboxed-calls` or `--no-scalar-calls`. The depth-8 probe now
+allocates 12 young bytes with delta 0.01 for the public return and zero
+with delta 1. Depth 15 exceeds the private capacity.
+
+### Reusable regions
+
+**Next experiment.** The [depth-15 comparison](benchmarks/optimization/RESULTS.md#follow-up-on-recursive-calls-and-inline-fields)
+shows the cost of building the same graph up to three times. Grow storage
+in place while preserving existing records. Keep the current admission
+proof initially. Allow only primitive fields and offsets within the same
+region. A growing buffer addresses storage exhaustion. Recursive stack
+checks and the work budget remain independent.
+
+* Reserve a contiguous virtual address range lazily for each execution
+  thread within an isolate. Keep a stable base, a cursor, a committed
+  limit and a reservation end. Reserve offset zero for null. Bound the
+  usable range by the offset width and the runtime memory budget.
+* Check alignment and remaining capacity before advancing the cursor.
+  On the slow path commit more pages in batches, then resume the pending
+  allocation. The current private ABI permits no safepoints. A growth
+  helper must preserve live values and avoid GC and JS reentry, or growth
+  must return to a frame with the required metadata.
+* Save the cursor at the owning activation. Forward the same region to
+  producers and consumers. Restore the mark on every exit, including
+  failure and exception paths. Nested owners may reset only their own
+  suffix. Reject stores that let a younger allocation outlive its mark.
+  Reuse committed pages and release excess idle pages after large runs.
+* On reservation or commit failure, unwind before taking the existing
+  fallback. Restart only computations proven safe to replay. Once effects
+  are admitted, resume at a recorded continuation or decline region
+  placement. Before admitting heap pointers, trace and update live slots
+  across moving GC, including partially initialized records.
+
+Measure reserved, committed, peak live and retained bytes separately from
+young allocation. Count growth calls, retries and fallbacks by reason.
+Compare small and large inputs on both sides of each capacity boundary,
+including repeated small calls after a large one. Test nested ownership,
+forced commit failure, offset overflow and cleanup after exceptions.
 
 ### Logical objects in the frontend
 
@@ -465,6 +618,39 @@ Further work builds on this analysis.
 For example, specializing a helper for a constant `debug = false` can remove
 a logging branch. Recompute the helper's escape summary after that change.
 An object that escaped only through the log call can then stay virtual.
+
+### Recursive groups in Turboshaft
+
+**Plan.** Reuse the aggregate call descriptor machinery for private
+signatures with register and stack arguments. Solve the signatures of a
+recursive group before compiling any body. Give each member a private
+entry and resolve internal call edges when linking the image. Keep the
+public JS entries and live binding guards. Use field demand, aliasing and
+register pressure to choose between scalar arguments and an addressable
+record with an explicit owner.
+
+Lower the existing closed subset first. Express branches, calls, checks
+and memory effects in the graph so V8 schedules instructions and allocates
+registers across calls. Compare the generated code, spills, image size and
+throughput with the current x64 assembler path. Extend to JS calls and
+managed allocation only once frame maps, exceptional exits and tagged
+return continuations can recover every suspended caller.
+
+### Producer-consumer fusion
+
+**Later experiment.** Deforestation can remove a temporary object graph
+when a consumer uses only the fields supplied by a known producer.
+Derive the opportunity from call summaries, field demand and value flow.
+For `sum(build(depth, delta))`, a fused recursive call could return each
+subtree's sum directly. Preserve the original addition order and the
+additions of zero for null children, which can affect negative zero.
+
+Fusion interleaves consumption with construction. Prove that this change
+preserves observable effects, exceptions and termination. Account for
+shared subgraphs, identity observations, evaluation counts and deopt
+state. Decline fusion when the proof fails. Keep a separate workload
+that requires a live graph and a way to disable fusion so allocation and
+traversal costs remain measurable.
 
 ### Loop analysis and native fallback
 

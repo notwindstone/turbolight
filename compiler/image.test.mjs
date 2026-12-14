@@ -1488,7 +1488,7 @@ test("protector dependencies deoptimize typed-array code when ArrayBuffer is det
 });
 
 test("nullable recursive object shapes share maps across functions and deopt on shape mismatch", t => {
-  const { run } = compileFixture(t, `
+  const source = `
     interface Tree { value: number; left: Tree | null; right: Tree | null; }
     export function build(depth: number, value: number): Tree {
       if (depth === 0) return { value, left: null, right: null };
@@ -1505,7 +1505,11 @@ test("nullable recursive object shapes share maps across functions and deopt on 
       }
       return sum(build(depth, delta));
     }
-  `, "--module", "run", ["--no-inline"]);
+  `;
+  // Exercise the managed map guard even when the private layout can
+  // canonicalize the reordered fields without exposing their key order.
+  const { run } = compileFixture(t, source, "--module", "run",
+    ["--no-inline", "--no-unboxed-calls"]);
   const result = run("[4,1.5]", "[3,2.5]", "[-1,7.5]");
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
@@ -1514,6 +1518,12 @@ test("nullable recursive object shapes share maps across functions and deopt on 
     : { value: v, left: buildRef(d - 1, v + 1), right: buildRef(d - 1, v + 2) };
   const sumRef = n => n === null ? 0 : n.value + sumRef(n.left) + sumRef(n.right);
   assert.equal(result.stdout, `${sumRef(buildRef(4, 1.5))}\n${sumRef(buildRef(3, 2.5))}\n7.5\n`);
+  const closed = compileFixture(t, source, "--module", "run", ["--no-inline", "--explain"]);
+  assert.match(closed.diagnostics, /closed-call=run/);
+  const reordered = closed.run("[4,1.5]", "[3,2.5]", "[-1,7.5]");
+  assert.equal(reordered.status, 0, reordered.stderr);
+  assert.equal(reordered.stdout, result.stdout);
+  assert.equal((reordered.stderr.match(/native=1 feedback=0 unchanged=1/g) ?? []).length, 3);
 });
 
 test("frozen Map and Set method folding stays native and deopts on subclass or custom property", t => {
@@ -1911,4 +1921,122 @@ test("deferred shape hints and recursive Phi map propagation stay native across 
   // [1,2]: p.x=1.5, cur.x=2.5 -> 4
   // [2,2]: p.x=1.5, cur.x=4.5 -> 6
   assert.equal(result.stdout, "5\n4\n6\n");
+});
+
+test("closed recursive calls store doubles inline and recover on overflow", t => {
+  const source = fs.readFileSync(path.join(root, "benchmarks/trees/fixture.ts"), "utf8");
+  const { diagnostics, run } = compileFixture(t, source, "--module", "run", ["--explain"]);
+  assert.match(diagnostics, /closed-call=run functions=3 record-bytes=16/);
+  const result = run("[8,0.01]", "[14,0.01]", "[15,0.01]", "[8,1]", '[1,"x"]');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split("\n"),
+    ["5384.109999999999", "639306.6699999999", "1376914.3499999999", "5890", "xx100x200"]);
+  const bytes = [...result.stderr.matchAll(/young_bytes=(\w+)/g)].map(m => m[1]);
+  assert.equal(bytes[0], "12"); // Public JS result only.
+  assert.equal(bytes[1], "12"); // Retry in the larger private buffer.
+  assert.equal(bytes[3], "0");
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(m => m[1]),
+    ["1", "1", "1", "1", "0"]);
+
+  const control = compileFixture(t, source, "--module", "run", ["--no-unboxed-calls", "--explain"]);
+  assert.doesNotMatch(control.diagnostics, /closed-call=/);
+  assert.match(control.run("[8,0.01]").stderr, /young_bytes=30648/);
+});
+
+test("closed recursive numeric entry preserves double arithmetic", t => {
+  const { diagnostics, run } = compileFixture(t, `
+    export function run(n: number, x: number): number {
+      if (n === 0) return 1 / x;
+      return run(n - 1, x * 0.5);
+    }`, "--module", "run", ["--explain"]);
+  assert.match(diagnostics, /closed-call=run functions=1 record-bytes=0/);
+  const result = run("[4,2]", "[3,-0]", "[10,3]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split("\n"), ["8", "-Infinity", String(1024 / 3)]);
+  assert.deepEqual([...result.stderr.matchAll(/young_bytes=(\d+)/g)].map(m => m[1]),
+    ["0", "12", "12"]);
+  const overflow = run("[1000000,1]");
+  assert.notEqual(overflow.status, 0);
+  assert.match(overflow.stderr, /RangeError: Maximum call stack size exceeded/);
+});
+
+test("mutual recursion keeps numeric and private reference parameters distinct", t => {
+  const { diagnostics, run } = compileFixture(t, `
+    interface Pair { a: number; b: number }
+    export function even(n: number, p: Pair): number {
+      if (n === 0) return p.a;
+      return odd(n - 1, p) + p.b;
+    }
+    export function odd(n: number, p: Pair): number {
+      if (n === 0) return p.b;
+      return even(n - 1, p) - p.a;
+    }
+    export function run(n: number, x: number) {
+      const pair = { b: x + 1, a: x };
+      return even(n, pair);
+    }`, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /closed-call=run functions=3 record-bytes=16/);
+  const result = run("[2,0.25]", "[3,0.25]", "[100,0.25]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split("\n"), ["1.25", "3.5", "50.25"]);
+  assert.equal((result.stderr.match(/young_bytes=12\n/g) ?? []).length, 3);
+});
+
+test("recursive effects retain ordinary JS evaluation and object identity", t => {
+  const { diagnostics, run } = compileFixture(t, `
+    let last = { x: 0 };
+    export function visit(n: number, x: number): number {
+      last = { x };
+      if (n === 0) return last.x;
+      return visit(n - 1, x + 1);
+    }
+    export function run(n: number, x: number) {
+      const before = last;
+      return visit(n, x) + before.x;
+    }`, "--module", "run", ["--explain"]);
+  assert.doesNotMatch(diagnostics, /closed-call=/);
+  const result = run("[2,0.25]", "[3,0.25]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "2.25\n5.5");
+});
+
+test("closed calls check transitive targets before private execution", t => {
+  const { diagnostics, image } = compileFixture(t, `
+    export function increment(x: number) { return x + 1; }
+    export function count(n: number): number {
+      if (n === 0) return 0;
+      return increment(count(n - 1));
+    }
+    export function run(n: number) { return count(n); }
+    export function replace() {
+      // @ts-expect-error Reassign the live JS binding.
+      increment = (x: number) => x + 2;
+    }`, "--module", "run,replace", ["--explain"]);
+  assert.match(diagnostics, /closed-call=run/);
+  const output = execFileSync(host, [...flags, "-e", `
+    const app = Turbolight.loadImage(arguments[0]);
+    print(app.run(5), Turbolight.isOptimized(app.run));
+    app.replace();
+    print(app.run(5), Turbolight.isOptimized(app.run));
+  `, "--", image], { env: frozenEnv, encoding: "utf8" });
+  assert.equal(output, "5 true\n10 false\n");
+});
+
+test("null reads leave private execution and preserve the original exception", t => {
+  const { diagnostics, image } = compileFixture(t, `
+    interface Item { x: number }
+    export function read(n: number, item: Item | null): number {
+      if (n === 0) return item!.x;
+      return read(n - 1, null);
+    }
+    export function run(n: number) { return read(n, { x: 2.5 }); }
+  `, "--module", "run", ["--explain"]);
+  assert.match(diagnostics, /closed-call=run/);
+  const output = execFileSync(host, [...flags, "-e", `
+    const app = Turbolight.loadImage(arguments[0]);
+    print(app.run(0));
+    try { app.run(1); } catch (e) { print(e instanceof TypeError); }
+    print(app.run(0));
+  `, "--", image], { env: frozenEnv, encoding: "utf8" });
+  assert.equal(output, "2.5\ntrue\n2.5\n");
 });

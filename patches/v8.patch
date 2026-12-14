@@ -361,7 +361,7 @@ index 93f22899..4ea7376a 100644
        int const num_gp_parameters = ParamField::decode(param_counts);
        int const num_fp_parameters = FPParamField::decode(param_counts);
 diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
-index 2e589c6d..e5a0fa56 100644
+index 2e589c6d..f6762864 100644
 --- a/src/compiler/bytecode-graph-builder.cc
 +++ b/src/compiler/bytecode-graph-builder.cc
 @@ -5,7 +5,10 @@
@@ -395,7 +395,17 @@ index 2e589c6d..e5a0fa56 100644
  #include "src/interpreter/bytecode-array-iterator.h"
  #include "src/interpreter/bytecode-flags-and-tokens.h"
  #include "src/interpreter/bytecode-register.h"
-@@ -73,6 +82,7 @@ class BytecodeGraphBuilder {
+@@ -37,6 +46,9 @@
+ #include "src/objects/literal-objects-inl.h"
+ #include "src/objects/scope-info.h"
+ #include "src/objects/template-objects-inl.h"
++#if V8_TARGET_ARCH_X64
++#include "src/compiler/turbolight-closed.h"
++#endif
+ 
+ namespace v8 {
+ namespace internal {
+@@ -73,6 +85,7 @@ class BytecodeGraphBuilder {
    void AdvanceIteratorsTo(int bytecode_offset);
  
    void VisitSingleBytecode();
@@ -403,7 +413,7 @@ index 2e589c6d..e5a0fa56 100644
    void VisitBytecodes();
  
    void AddBytecodePositionDecorator();
-@@ -494,6 +504,12 @@ class BytecodeGraphBuilder {
+@@ -494,6 +507,12 @@ class BytecodeGraphBuilder {
    // values from all predecessors of the merge in question. They are indexed by
    // the bytecode offset
    ZoneMap<int, Environment*> merge_environments_;
@@ -416,7 +426,7 @@ index 2e589c6d..e5a0fa56 100644
  
    // Generator merge environments are snapshots of the current resume
    // environment, tracing back through loop headers to the resume switch of a
-@@ -542,6 +558,149 @@ class BytecodeGraphBuilder {
+@@ -542,6 +561,149 @@ class BytecodeGraphBuilder {
  
    ObserveNodeInfo const observe_node_info_;
  
@@ -566,7 +576,7 @@ index 2e589c6d..e5a0fa56 100644
    static constexpr int kBinaryOperationHintIndex = 1;
    static constexpr int kCompareOperationHintIndex = 1;
    static constexpr int kCountOperationHintIndex = 0;
-@@ -602,6 +761,11 @@ class BytecodeGraphBuilder::Environment : public ZoneObject {
+@@ -602,6 +764,11 @@ class BytecodeGraphBuilder::Environment : public ZoneObject {
    void SetContext(Node* new_context) { context_ = new_context; }
  
    Environment* Copy();
@@ -578,7 +588,7 @@ index 2e589c6d..e5a0fa56 100644
    void Merge(Environment* other, const BytecodeLivenessState* liveness);
  
    void FillWithOsrValues();
-@@ -1098,6 +1262,7 @@ BytecodeGraphBuilder::BytecodeGraphBuilder(
+@@ -1098,6 +1265,7 @@ BytecodeGraphBuilder::BytecodeGraphBuilder(
        skip_first_stack_and_tierup_check_(
            flags & BytecodeGraphBuilderFlag::kSkipFirstStackAndTierupCheck),
        merge_environments_(local_zone),
@@ -586,7 +596,7 @@ index 2e589c6d..e5a0fa56 100644
        generator_merge_environments_(local_zone),
        cached_parameters_(local_zone),
        exception_handlers_(local_zone),
-@@ -1482,17 +1647,42 @@ void BytecodeGraphBuilder::VisitSingleBytecode() {
+@@ -1482,17 +1650,42 @@ void BytecodeGraphBuilder::VisitSingleBytecode() {
              current_offset);
    SwitchToMergeEnvironment(current_offset);
  
@@ -632,10 +642,54 @@ index 2e589c6d..e5a0fa56 100644
    }
  }
  
-@@ -1521,6 +1711,31 @@ void BytecodeGraphBuilder::VisitBytecodes() {
+@@ -1521,6 +1714,75 @@ void BytecodeGraphBuilder::VisitBytecodes() {
      AdvanceToOsrEntryAndPeelLoops();
    } else {
      BuildFunctionEntryStackCheck();
++#if V8_TARGET_ARCH_X64
++    // A failed private computation has no observable effects. Resume the
++    // original graph on exhaustion, without invalidating the optimized entry.
++    if (auto* sites = TurbolightSites::current;
++        sites && *sites->owner == *shared_info_.object() &&
++        broker()->IsMainThread() && std::getenv("TURBOLIGHT_CLOSED_CALLS") &&
++        ClosedGroup().Compile(isolate(), *sites)) {
++      PrepareEagerCheckpoint();
++      Node* module = NewNode(
++          javascript()->LoadContextNoCell(0, Context::EXTENSION_INDEX, true));
++      auto guard_target = [&](int index, Node* expected) {
++        Node* current = NewNode(javascript()->LoadModule(index), module);
++        Node* same = NewNode(simplified()->ReferenceEqual(), current, expected);
++        NewNode(simplified()->CheckIf(DeoptimizeReason::kWrongCallTarget), same);
++      };
++      if (sites->cell_index) guard_target(sites->cell_index, GetFunctionClosure());
++      for (const auto& callee : sites->callees) {
++        guard_target(callee.cell_index, jsgraph()->HeapConstantNoHole(callee.target));
++      }
++      const auto& plan = *sites->closed_entry;
++      std::vector<Node*> inputs{jsgraph()->UndefinedConstant()};
++      for (int i = 0; i < plan.arity; ++i) {
++        inputs.push_back(NewNode(simplified()->CheckNumber(FeedbackSource()),
++                                 GetParameter(i + 1)));
++      }
++      auto* desc = plan.Descriptor(graph_zone());
++      sites->leaves.emplace_back(desc, &plan);
++      Node* call = MakeNode(common()->Call(desc), plan.arity + 1, inputs.data());
++      auto output = [&](int index) {
++        return NewNode(common()->TypeGuard(Type::Number()),
++                       NewNode(common()->Projection(index), call));
++      };
++      NewBranch(NewNode(simplified()->NumberEqual(), output(1),
++                        jsgraph()->ZeroConstant()));
++      {
++        SubEnvironment sub(this);
++        NewIfTrue();
++        environment()->BindAccumulator(output(0));
++        BuildReturn(bytecode_analysis().GetInLivenessFor(
++            bytecode_iterator().current_offset()));
++      }
++      NewIfFalse();
++    }
++#endif
 +    // Only after TurboFan selects this linked callee for inlining. A closed
 +    // literal has no effects before its return. Guard its arguments at the
 +    // original bytecode entry so Ignition can execute the entire function.
@@ -664,7 +718,7 @@ index 2e589c6d..e5a0fa56 100644
    }
  
    for (; !bytecode_iterator().done(); bytecode_iterator().Advance()) {
-@@ -1629,6 +1844,17 @@ Node* BytecodeGraphBuilder::BuildLoadGlobal(NameRef name,
+@@ -1629,6 +1891,17 @@ Node* BytecodeGraphBuilder::BuildLoadGlobal(NameRef name,
  void BytecodeGraphBuilder::VisitLdaGlobal() {
    PrepareEagerCheckpoint();
    NameRef name = MakeRefForConstantPoolOperand<Name>(0);
@@ -682,7 +736,7 @@ index 2e589c6d..e5a0fa56 100644
    uint32_t feedback_slot_index = bytecode_iterator().GetFeedbackSlotOperand(1);
    Node* node =
        BuildLoadGlobal(name, feedback_slot_index, TypeofMode::kNotInside);
-@@ -2105,11 +2331,86 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
+@@ -2105,11 +2378,86 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
    Node* object =
        environment()->LookupRegister(bytecode_iterator().GetRegisterOperand(0));
    NameRef name = MakeRefForConstantPoolOperand<Name>(1);
@@ -770,7 +824,7 @@ index 2e589c6d..e5a0fa56 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2157,7 +2458,9 @@ void BytecodeGraphBuilder::VisitGetKeyedProperty() {
+@@ -2157,7 +2505,9 @@ void BytecodeGraphBuilder::VisitGetKeyedProperty() {
    const Operator* op = javascript()->LoadProperty(feedback);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -781,7 +835,7 @@ index 2e589c6d..e5a0fa56 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2199,6 +2502,36 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+@@ -2199,6 +2549,36 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
    NameRef name = MakeRefForConstantPoolOperand<Name>(1);
    FeedbackSource feedback = CreateFeedbackSourceForOperand(2);
  
@@ -818,7 +872,7 @@ index 2e589c6d..e5a0fa56 100644
    const Operator* op;
    if (store_mode == NamedStoreMode::kDefineOwn) {
      DCHECK_EQ(FeedbackSlotKind::kDefineNamedOwn,
-@@ -2218,7 +2551,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+@@ -2218,7 +2598,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
    }
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -834,7 +888,7 @@ index 2e589c6d..e5a0fa56 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2249,7 +2589,9 @@ void BytecodeGraphBuilder::VisitGetPrivateField() {
+@@ -2249,7 +2636,9 @@ void BytecodeGraphBuilder::VisitGetPrivateField() {
    const Operator* op = javascript()->LoadProperty(feedback);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -845,7 +899,7 @@ index 2e589c6d..e5a0fa56 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2290,7 +2632,9 @@ void BytecodeGraphBuilder::VisitSetPrivateField() {
+@@ -2290,7 +2679,9 @@ void BytecodeGraphBuilder::VisitSetPrivateField() {
    const Operator* op = javascript()->SetKeyedProperty(language_mode, source);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -856,7 +910,7 @@ index 2e589c6d..e5a0fa56 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2348,7 +2692,9 @@ void BytecodeGraphBuilder::VisitSetKeyedProperty() {
+@@ -2348,7 +2739,9 @@ void BytecodeGraphBuilder::VisitSetKeyedProperty() {
    const Operator* op = javascript()->SetKeyedProperty(language_mode, source);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -867,7 +921,7 @@ index 2e589c6d..e5a0fa56 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2383,7 +2729,9 @@ void BytecodeGraphBuilder::VisitDefineKeyedOwnProperty() {
+@@ -2383,7 +2776,9 @@ void BytecodeGraphBuilder::VisitDefineKeyedOwnProperty() {
        javascript()->DefineKeyedOwnProperty(language_mode, source);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -878,7 +932,7 @@ index 2e589c6d..e5a0fa56 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2441,6 +2789,13 @@ void BytecodeGraphBuilder::VisitCreateClosure() {
+@@ -2441,6 +2836,13 @@ void BytecodeGraphBuilder::VisitCreateClosure() {
    const Operator* op = javascript()->CreateClosure(shared_info);
    Node* closure = NewNode(
        op, BuildLoadFeedbackCell(bytecode_iterator().GetFeedbackSlotOperand(1)));
@@ -892,7 +946,7 @@ index 2e589c6d..e5a0fa56 100644
    environment()->BindAccumulator(closure);
  }
  
-@@ -2571,11 +2926,58 @@ void BytecodeGraphBuilder::VisitCreateObjectLiteral() {
+@@ -2571,11 +2973,58 @@ void BytecodeGraphBuilder::VisitCreateObjectLiteral() {
    int literal_flags =
        interpreter::CreateObjectLiteralFlags::FlagsBits::decode(bytecode_flags);
    int number_of_properties = constant_properties.boilerplate_properties_count();
@@ -951,7 +1005,7 @@ index 2e589c6d..e5a0fa56 100644
    environment()->BindAccumulator(literal, Environment::kAttachFrameState);
  }
  
-@@ -2640,6 +3042,442 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
+@@ -2640,6 +3089,442 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
    return all;
  }
  
@@ -1394,7 +1448,7 @@ index 2e589c6d..e5a0fa56 100644
  void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
                                       Node* const* args, size_t arg_count,
                                       FeedbackSource feedback) {
-@@ -2652,13 +3490,166 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+@@ -2652,13 +3537,166 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
    SpeculationMode speculation_mode = GetSpeculationMode(feedback);
    CallFeedbackRelation call_feedback_relation =
        ComputeCallFeedbackRelation(feedback);
@@ -1562,7 +1616,7 @@ index 2e589c6d..e5a0fa56 100644
  }
  
  Node* const* BytecodeGraphBuilder::ProcessCallVarArgs(
-@@ -3232,37 +4223,42 @@ CallFeedbackRelation BytecodeGraphBuilder::ComputeCallFeedbackRelation(
+@@ -3232,37 +4270,42 @@ CallFeedbackRelation BytecodeGraphBuilder::ComputeCallFeedbackRelation(
  }
  
  void BytecodeGraphBuilder::VisitBitwiseNot() {
@@ -1615,7 +1669,7 @@ index 2e589c6d..e5a0fa56 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Add(hint));
  }
  
-@@ -3289,79 +4285,90 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
+@@ -3289,79 +4332,90 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
  }
  
  void BytecodeGraphBuilder::VisitSub() {
@@ -1728,7 +1782,7 @@ index 2e589c6d..e5a0fa56 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->ShiftRightLogical(hint));
  }
  
-@@ -3389,86 +4396,98 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
+@@ -3389,86 +4443,98 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitAddSmi() {
@@ -1851,7 +1905,7 @@ index 2e589c6d..e5a0fa56 100644
    BuildBinarySmiOpWithEmbeddedFeedback(javascript()->ShiftRightLogical(hint));
  }
  
-@@ -3599,45 +4618,51 @@ void BytecodeGraphBuilder::BuildCompareOpWithEmbeddedFeedback(
+@@ -3599,45 +4665,51 @@ void BytecodeGraphBuilder::BuildCompareOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitTestEqual() {
@@ -1915,7 +1969,7 @@ index 2e589c6d..e5a0fa56 100644
    BuildCompareOpWithEmbeddedFeedback(
        javascript()->GreaterThanOrEqual(type_hint));
  }
-@@ -4035,6 +5060,39 @@ void BytecodeGraphBuilder::VisitGetIterator() {
+@@ -4035,6 +5107,39 @@ void BytecodeGraphBuilder::VisitGetIterator() {
    PrepareEagerCheckpoint();
    Node* receiver =
        environment()->LookupRegister(bytecode_iterator().GetRegisterOperand(0));
@@ -1955,7 +2009,7 @@ index 2e589c6d..e5a0fa56 100644
    FeedbackSource load_feedback = CreateFeedbackSourceForOperand(1);
    FeedbackSource call_feedback = CreateFeedbackSourceForOperand(2);
    const Operator* op = javascript()->GetIterator(load_feedback, call_feedback);
-@@ -4225,8 +5283,9 @@ void BytecodeGraphBuilder::VisitIllegal() {
+@@ -4225,8 +5330,9 @@ void BytecodeGraphBuilder::VisitIllegal() {
  }
  
  void BytecodeGraphBuilder::SwitchToMergeEnvironment(int current_offset) {
@@ -1967,7 +2021,7 @@ index 2e589c6d..e5a0fa56 100644
      mark_as_needing_eager_checkpoint(true);
      if (environment() != nullptr) {
        it->second->Merge(environment(),
-@@ -4290,7 +5349,8 @@ void BytecodeGraphBuilder::MergeIntoSuccessorEnvironment(int target_offset) {
+@@ -4290,7 +5396,8 @@ void BytecodeGraphBuilder::MergeIntoSuccessorEnvironment(int target_offset) {
      PrepareEagerCheckpoint();
    }
    BuildLoopExitsForBranch(target_offset);
@@ -3190,10 +3244,10 @@ index ce2d91e3..b7cfc53f 100644
        case IrOpcode::kArgumentsLengthState:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..82716e33
+index 00000000..45dd57c2
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,3270 @@
+@@ -0,0 +1,3274 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -5356,7 +5410,11 @@ index 00000000..82716e33
 +      auto cell = cells->get(i);
 +      if (!IsCell(cell) || !IsJSFunction(Cast<Cell>(cell)->value())) continue;
 +      auto target = handle(Cast<JSFunction>(Cast<Cell>(cell)->value()), isolate);
-+      if (*target == *function || target->context() != function->context() ||
++      if (*target == *function) {
++        sites.cell_index = index;
++        continue;
++      }
++      if (target->context() != function->context() ||
 +          target->shared()->script() != function->shared()->script() ||
 +          !target->shared()->HasBytecodeArray()) continue;
 +      TurbolightSites callee;
@@ -6571,6 +6629,574 @@ index 00000000..10281d2a
 +}  // namespace v8
 +
 +#endif  // V8_COMPILER_TURBOLIGHT_AOT_H_
+diff --git a/src/compiler/turbolight-closed.h b/src/compiler/turbolight-closed.h
+new file mode 100644
+index 00000000..4c0b5f85
+--- /dev/null
++++ b/src/compiler/turbolight-closed.h
+@@ -0,0 +1,562 @@
++// Copyright 2026 Turbolight. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_COMPILER_TURBOLIGHT_CLOSED_H_
++#define V8_COMPILER_TURBOLIGHT_CLOSED_H_
++
++#include <map>
++
++#include "src/codegen/assembler.h"
++#include "src/codegen/code-desc.h"
++#include "src/execution/isolate-data.h"
++
++namespace v8::internal::compiler {
++
++// A closed group has one observable result and no externally visible stores.
++// Bind from executable bytecode, including the actual operand order and cell
++// indices. Unknown effects, joins and heterogeneous layouts decline the group.
++class ClosedGroup {
++  using BC = interpreter::Bytecode;
++  using Iterator = interpreter::BytecodeArrayIterator;
++  enum Op {
++    Constant,
++    Add,
++    Sub,
++    Mul,
++    Div,
++    Allocate,
++    Load,
++    Store,
++    Call,
++    UnlessEqual,
++    UnlessLess,
++    IfNonNull,
++    Target,
++    Return
++  };
++  struct Instruction {
++    Op op;
++    int dst, x, y;
++    uint64_t bits;
++  };
++  struct Function {
++    std::vector<int> args;
++    int result;
++    std::vector<Instruction> body;
++    std::map<int, int> slots;
++    int state = 0;
++    int frame() const { return static_cast<int>(slots.size()) * 8; }
++  };
++  struct Field {
++    Handle<String> key;
++    int type;
++    int offset;
++  };
++
++  // Equality constraints on SSA values, field representations and signatures.
++  // Connecting formal parameters and results before solving handles cycles.
++  static constexpr int kNumber = 0, kReference = 1;
++  std::vector<int> parent_{0, 1};
++  std::vector<Function> functions_;
++  std::vector<Field> fields_;
++  int record_size_ = 0;
++  bool valid_ = true;
++
++  int Fresh() {
++    int id = static_cast<int>(parent_.size());
++    parent_.push_back(id);
++    return id;
++  }
++  int Find(int id) {
++    while (parent_[id] != id) {
++      parent_[id] = parent_[parent_[id]];
++      id = parent_[id];
++    }
++    return id;
++  }
++  void Link(int a, int b) {
++    if (a < 0 || b < 0) {
++      valid_ = false;
++      return;
++    }
++    a = Find(a);
++    b = Find(b);
++    if (a != b && std::max(a, b) == kReference)
++      valid_ = false;
++    else
++      parent_[std::max(a, b)] = std::min(a, b);
++  }
++
++  int FieldIndex(Tagged<Object> key, Isolate* isolate) {
++    if (!IsInternalizedString(key)) return -1;
++    for (size_t i = 0; i < fields_.size(); ++i) {
++      if (*fields_[i].key == key) return static_cast<int>(i);
++    }
++    if (fields_.size() == 32) return -1;
++    fields_.push_back({handle(Cast<String>(key), isolate), Fresh(), 0});
++    return static_cast<int>(fields_.size()) - 1;
++  }
++
++  // Module targets are negative, distinct from all runtime value IDs.
++  bool Bind(Isolate* isolate, const TurbolightSites& sites, int index) {
++    Function& f = functions_[index];
++    auto& site = index ? sites.callees[index - 1] : sites;
++    Handle<BytecodeArray> code(site.owner->GetBytecodeArray(isolate), isolate);
++    if (code->handler_table()->length().value() || code->length() > 512 ||
++        site.owner->kind() != FunctionKind::kNormalFunction)
++      return false;
++    Iterator it(code);
++    std::map<int, int> regs, saved;
++    for (int i = 0; i < static_cast<int>(f.args.size()); ++i) {
++      regs[it.GetParameter(i).index()] = f.args[i];
++    }
++    auto emit = [&](Op op, int x = 0, int y = 0, uint64_t bits = 0) {
++      int id = Fresh();
++      f.body.push_back({op, id, x, y, bits});
++      return id;
++    };
++    auto constant = [&](double value, int type = kNumber) {
++      int id = emit(Constant, 0, 0, base::bit_cast<uint64_t>(value));
++      Link(id, type);
++      return id;
++    };
++    auto reg = [&](int operand) {
++      auto pos = regs.find(it.GetRegisterOperand(operand).index());
++      if (pos == regs.end()) {
++        valid_ = false;
++        return 0;
++      }
++      return pos->second;
++    };
++    int acc = -1, target = -1, saved_acc = -1;
++    bool returned = false;
++    std::map<int, std::unordered_set<int>> pending;
++    for (; !it.done(); it.Advance()) {
++      if (!valid_ || f.body.size() > 128) return false;
++      if (returned) {
++        if (it.current_offset() != target) return false;
++        emit(Target);
++        regs = saved;
++        acc = saved_acc;
++        returned = false;
++        target = -1;
++      }
++      BC bc = it.current_bytecode();
++      if (interpreter::Bytecodes::IsAnyStar(bc)) {
++        regs[it.GetStarTargetRegister().index()] = acc;
++        continue;
++      }
++      switch (bc) {
++        case BC::kLdar:
++          acc = reg(0);
++          break;
++        case BC::kMov:
++          regs[it.GetRegisterOperand(1).index()] = reg(0);
++          break;
++        case BC::kLdaZero:
++          acc = constant(0);
++          break;
++        case BC::kLdaSmi:
++          acc = constant(it.GetImmediateOperand(0));
++          break;
++        case BC::kLdaNull:
++          acc = constant(0, kReference);
++          break;
++        case BC::kLdaConstant: {
++          auto value = it.GetConstantForOperand(0, isolate);
++          if (!IsNumber(*value)) return false;
++          acc = constant(Object::NumberValue(*value));
++          break;
++        }
++        case BC::kLdaModuleVariable: {
++          if (it.GetUnsignedImmediateOperand(1)) return false;
++          int cell = it.GetImmediateOperand(0);
++          acc = cell > 0 && cell == sites.cell_index ? -2 : -1;
++          for (size_t i = 0; i < sites.callees.size(); ++i) {
++            if (sites.callees[i].cell_index == cell)
++              acc = -3 - static_cast<int>(i);
++          }
++          if (acc == -1) return false;
++          break;
++        }
++        case BC::kCallUndefinedReceiver1:
++        case BC::kCallUndefinedReceiver2: {
++          int callee = -2 - reg(0);
++          if (callee < 0) return false;
++          Function& other = functions_[callee];
++          int arity = bc == BC::kCallUndefinedReceiver1 ? 1 : 2;
++          if (static_cast<int>(other.args.size()) != arity) return false;
++          int a = reg(1), b = arity == 2 ? reg(2) : 0;
++          if (pending.contains(a) || pending.contains(b)) return false;
++          Link(a, other.args[0]);
++          if (arity == 2) Link(b, other.args[1]);
++          acc = emit(Call, a, b, callee);
++          Link(acc, other.result);
++          break;
++        }
++        case BC::kAdd:
++        case BC::kSub:
++        case BC::kMul:
++        case BC::kDiv:
++        case BC::kAddSmi:
++        case BC::kSubSmi:
++        case BC::kMulSmi:
++        case BC::kDivSmi: {
++          bool imm = bc == BC::kAddSmi || bc == BC::kSubSmi ||
++                     bc == BC::kMulSmi || bc == BC::kDivSmi;
++          int x = imm ? acc : reg(0);
++          int y = imm ? constant(it.GetImmediateOperand(0)) : acc;
++          Link(x, kNumber);
++          Link(y, kNumber);
++          Op op = bc == BC::kAdd || bc == BC::kAddSmi   ? Add
++                  : bc == BC::kSub || bc == BC::kSubSmi ? Sub
++                  : bc == BC::kMul || bc == BC::kMulSmi ? Mul
++                                                        : Div;
++          acc = emit(op, x, y);
++          Link(acc, kNumber);
++          break;
++        }
++        case BC::kTestEqualStrict:
++        case BC::kTestLessThan:
++        case BC::kJumpIfNotNull: {
++          if (target >= 0 || !pending.empty()) return false;
++          if (bc == BC::kJumpIfNotNull) {
++            Link(acc, kReference);
++            emit(IfNonNull, acc);
++          } else {
++            int x = reg(0);
++            Link(x, kNumber);
++            Link(acc, kNumber);
++            emit(bc == BC::kTestEqualStrict ? UnlessEqual : UnlessLess, x, acc);
++            it.Advance();
++            if (it.done() || it.current_bytecode() != BC::kJumpIfFalse)
++              return false;
++            acc = -1;
++          }
++          target = it.GetJumpTargetOffset();
++          saved = regs;
++          saved_acc = acc;
++          break;
++        }
++        case BC::kCreateObjectLiteral: {
++          auto literal = it.GetConstantForOperand(0, isolate);
++          if (!IsObjectBoilerplateDescription(*literal)) return false;
++          auto boiler = Cast<ObjectBoilerplateDescription>(literal);
++          int count = boiler->boilerplate_properties_count();
++          if (!count || count > 32 || count != boiler->backing_store_size())
++            return false;
++          acc = emit(Allocate, count);
++          Link(acc, kReference);
++          std::unordered_set<int> keys;
++          for (int i = 0; i < count; ++i) {
++            int key = FieldIndex(boiler->name(i), isolate);
++            if (key < 0 || !keys.insert(key).second) return false;
++            auto value = boiler->value(i);
++            if (IsUninitializedHole(value)) {
++              pending[acc].insert(key);
++              continue;
++            }
++            if (!IsNumber(value) && !IsNull(value)) return false;
++            int id = IsNull(value) ? constant(0, kReference)
++                                   : constant(Object::NumberValue(value));
++            Link(id, fields_[key].type);
++            emit(Store, acc, id, key);
++          }
++          break;
++        }
++        case BC::kDefineNamedOwnPropertyInLiteral:
++        case BC::kGetNamedProperty: {
++          int object = reg(0);
++          Link(object, kReference);
++          int key = FieldIndex(*it.GetConstantForOperand(1, isolate), isolate);
++          if (key < 0) return false;
++          if (bc == BC::kGetNamedProperty) {
++            if (pending.contains(object)) return false;
++            acc = emit(Load, object, 0, key);
++            Link(acc, fields_[key].type);
++          } else {
++            if (pending.contains(acc) || !pending[object].erase(key))
++              return false;
++            if (pending[object].empty()) pending.erase(object);
++            Link(acc, fields_[key].type);
++            emit(Store, object, acc, key);
++            acc = -1;
++          }
++          break;
++        }
++        case BC::kReturn:
++          if (!pending.empty()) return false;
++          Link(acc, f.result);
++          emit(Return, acc);
++          returned = true;
++          break;
++        default:
++          return false;
++      }
++    }
++    return valid_ && returned && target < 0;
++  }
++
++  bool Recursive(Function& f) {
++    if (f.state) return f.state == 1;
++    f.state = 1;
++    for (auto op : f.body) {
++      if (op.op == Call && Recursive(functions_[op.bits])) return true;
++    }
++    f.state = 2;
++    return false;
++  }
++
++  // r8 is the caller-owned buffer base, r9d the next free offset (zero
++  // denotes null), r10d a shared work budget. No calls out or safepoints.
++  // edx signals exhaustion. Unwind each call normally, including on CET.
++  void Generate(Isolate* isolate, TurbolightSites::ScalarCall& plan) {
++    Assembler a(AssemblerOptions{});
++    Label entries[16], failure, finish;
++    Operand limit(kRootRegister, IsolateData::jslimit_offset());
++    a.movl(r10, Immediate(1 << 20));
++    if (record_size_) {
++      // Avoid faulting in a large stack for small graphs. Only a full
++      // buffer merits a retry. The shared work budget still applies.
++      a.movapd(xmm2, xmm0);
++      if (plan.arity == 2) a.movapd(xmm3, xmm1);
++      auto attempt = [&](int bytes) {
++        a.leaq(rax, Operand(rsp, -bytes - 4096));
++        a.cmpq(rax, limit);
++        a.j(below_equal, &failure);
++        // Probe pages in order, never jumping over a stack guard page.
++        a.movl(rcx, Immediate(bytes / 4096));
++        Label probe;
++        a.bind(&probe);
++        a.subq(rsp, Immediate(4096));
++        a.movl(Operand(rsp, 0), rcx);
++        a.decl(rcx);
++        a.j(not_zero, &probe);
++        a.movq(r8, rsp);
++        a.movl(r9, Immediate(8));
++        a.movl(r11, Immediate(bytes - record_size_));
++        a.call(&entries[0]);
++        a.addq(rsp, Immediate(bytes));
++      };
++      Label done;
++      attempt(32 * 1024);
++      a.testl(rdx, rdx);
++      a.j(zero, &done);
++      a.cmpl(r9, r11);
++      a.j(below_equal, &failure);
++      a.testl(r10, r10);
++      a.j(less_equal, &failure);
++      a.movapd(xmm0, xmm2);
++      if (plan.arity == 2) a.movapd(xmm1, xmm3);
++      attempt(512 * 1024);
++      a.bind(&done);
++    } else {
++      a.call(&entries[0]);
++    }
++    a.testl(rdx, rdx);
++    a.j(not_zero, &failure);
++    a.xorpd(xmm1, xmm1);
++    a.jmp(&finish);
++    a.bind(&failure);
++    a.xorpd(xmm0, xmm0);
++    a.movq(rax, base::bit_cast<uint64_t>(1.0));
++    a.movq(xmm1, rax);
++    a.bind(&finish);
++    a.ret(0);
++
++    for (size_t i = 0; i < functions_.size(); ++i) {
++      auto& f = functions_[i];
++      auto slot = [&](int id) { return Operand(rsp, f.slots.at(id)); };
++      auto number = [&](int id) { return Find(id) == kNumber; };
++      // Each position has its own FP and integer argument location.
++      constexpr Register gp[] = {rax, rcx};
++      constexpr XMMRegister fp[] = {xmm0, xmm1};
++      Label abort, exhausted, next;
++      a.bind(&entries[i]);
++      a.decl(r10);
++      a.j(sign, &exhausted);
++      a.leaq(rdx, Operand(rsp, -f.frame() - 64));
++      a.cmpq(rdx, limit);
++      a.j(below_equal, &exhausted);
++      a.subq(rsp, Immediate(f.frame()));
++      for (size_t j = 0; j < f.args.size(); ++j) {
++        if (number(f.args[j]))
++          a.movsd(slot(f.args[j]), fp[j]);
++        else
++          a.movl(slot(f.args[j]), gp[j]);
++      }
++      for (auto op : f.body) {
++        switch (op.op) {
++          case Constant:
++            a.movq(rax, op.bits);
++            a.movq(slot(op.dst), rax);
++            break;
++          case Add:
++          case Sub:
++          case Mul:
++          case Div:
++            a.movsd(xmm0, slot(op.x));
++            if (op.op == Add) a.addsd(xmm0, slot(op.y));
++            if (op.op == Sub) a.subsd(xmm0, slot(op.y));
++            if (op.op == Mul) a.mulsd(xmm0, slot(op.y));
++            if (op.op == Div) a.divsd(xmm0, slot(op.y));
++            a.movsd(slot(op.dst), xmm0);
++            break;
++          case Allocate:
++            a.cmpl(r9, r11);
++            a.j(above, &abort);
++            a.movl(slot(op.dst), r9);
++            a.addl(r9, Immediate(record_size_));
++            break;
++          case Load:
++          case Store: {
++            a.movl(rax, slot(op.x));
++            Operand field(r8, rax, times_1, fields_[op.bits].offset);
++            if (op.op == Load) {
++              a.testl(rax, rax);
++              a.j(zero, &abort);
++              if (number(op.dst)) {
++                a.movsd(xmm0, field);
++                a.movsd(slot(op.dst), xmm0);
++              } else {
++                a.movl(rcx, field);
++                a.movl(slot(op.dst), rcx);
++              }
++            } else if (number(op.y)) {
++              a.movsd(xmm0, slot(op.y));
++              a.movsd(field, xmm0);
++            } else {
++              a.movl(rcx, slot(op.y));
++              a.movl(field, rcx);
++            }
++            break;
++          }
++          case Call: {
++            for (size_t j = 0; j < functions_[op.bits].args.size(); ++j) {
++              int id = j ? op.y : op.x;
++              if (number(id))
++                a.movsd(fp[j], slot(id));
++              else
++                a.movl(gp[j], slot(id));
++            }
++            a.call(&entries[op.bits]);
++            a.testl(rdx, rdx);
++            a.j(not_zero, &abort);
++            if (number(op.dst))
++              a.movsd(slot(op.dst), xmm0);
++            else
++              a.movl(slot(op.dst), rax);
++            break;
++          }
++          case UnlessEqual:
++          case UnlessLess:
++            a.movsd(xmm0, slot(op.x));
++            a.ucomisd(xmm0, slot(op.y));
++            a.j(parity_even, &next);
++            a.j(op.op == UnlessEqual ? not_equal : above_equal, &next);
++            break;
++          case IfNonNull:
++            a.cmpl(slot(op.x), Immediate(0));
++            a.j(not_zero, &next);
++            break;
++          case Target:
++            a.bind(&next);
++            next.Unuse();
++            break;
++          case Return:
++            if (number(op.x))
++              a.movsd(xmm0, slot(op.x));
++            else
++              a.movl(rax, slot(op.x));
++            a.xorl(rdx, rdx);
++            a.addq(rsp, Immediate(f.frame()));
++            a.ret(0);
++            break;
++        }
++      }
++      a.bind(&abort);
++      a.addq(rsp, Immediate(f.frame()));
++      a.bind(&exhausted);
++      a.movl(rdx, Immediate(1));
++      a.ret(0);
++    }
++    CodeDesc desc;
++    a.GetCode(isolate, &desc);  // Resolve shared constants before copying.
++    CHECK_EQ(desc.reloc_size, 0);
++    plan.code.assign(desc.buffer, desc.buffer + desc.instr_size);
++  }
++
++ public:
++  bool Compile(Isolate* isolate, const TurbolightSites& sites) {
++    if ((!sites.cell_index && sites.callees.empty()) ||
++        sites.callees.size() >= 16)
++      return false;
++    functions_.resize(1 + sites.callees.size());
++    for (size_t i = 0; i < functions_.size(); ++i) {
++      auto& site = i ? sites.callees[i - 1] : sites;
++      int count =
++          site.owner->internal_formal_parameter_count_without_receiver();
++      if (count < 1 || count > 2) return false;
++      auto& f = functions_[i];
++      for (int j = 0; j < count; ++j) f.args.push_back(Fresh());
++      f.result = Fresh();
++    }
++    auto& root = functions_.front();
++    for (int arg : root.args) Link(arg, kNumber);
++    Link(root.result, kNumber);
++    for (size_t i = 0; i < functions_.size(); ++i) {
++      if (!Bind(isolate, sites, static_cast<int>(i))) return false;
++    }
++    if (!Recursive(root)) return false;
++    for (auto& f : functions_) {
++      auto assign = [&](int id) {
++        if (Find(id) > kReference) return false;
++        f.slots.emplace(id, f.frame());
++        return true;
++      };
++      for (int id : f.args)
++        if (!assign(id)) return false;
++      for (auto op : f.body) {
++        if (op.op == Allocate && op.x != static_cast<int>(fields_.size()))
++          return false;
++        switch (op.op) {
++          case Constant:
++          case Add:
++          case Sub:
++          case Mul:
++          case Div:
++          case Allocate:
++          case Load:
++          case Call:
++            if (!assign(op.dst)) return false;
++            break;
++          default:
++            break;
++        }
++      }
++    }
++    for (int type : {kNumber, kReference}) {
++      for (auto& field : fields_) {
++        if (Find(field.type) != type) continue;
++        field.offset = record_size_;
++        record_size_ += type == kNumber ? 8 : 4;
++      }
++    }
++    record_size_ = (record_size_ + 7) & ~7;
++    auto& plan = sites.closed_entry.emplace();
++    plan.arity = static_cast<int>(root.args.size());
++    plan.inputs.assign(plan.arity, 'D');
++    plan.outputs = "DD";  // Numeric value and fallback flag.
++    Generate(isolate, plan);
++    if (std::getenv("TURBOLIGHT_EXPLAIN")) {
++      std::cerr << "closed-call=" << sites.owner->DebugNameCStr().get()
++                << " functions=" << functions_.size()
++                << " record-bytes=" << record_size_ << std::endl;
++    }
++    return true;
++  }
++};
++
++}  // namespace v8::internal::compiler
++#endif  // V8_COMPILER_TURBOLIGHT_CLOSED_H_
 diff --git a/src/compiler/turbolight-collection-fusion.h b/src/compiler/turbolight-collection-fusion.h
 new file mode 100644
 index 00000000..94ad5cd4
@@ -7488,10 +8114,10 @@ index 00000000..37c4cf10
 +}  // namespace v8
 diff --git a/src/compiler/turbolight-hints.h b/src/compiler/turbolight-hints.h
 new file mode 100644
-index 00000000..79c42a8e
+index 00000000..ab1bfe09
 --- /dev/null
 +++ b/src/compiler/turbolight-hints.h
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,179 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -7591,6 +8217,8 @@ index 00000000..79c42a8e
 +    bool Compile(Isolate* isolate);
 +  };
 +  std::optional<ScalarCall> numeric_leaf;
++  // Owned for the entire synchronous instruction selection and emission.
++  mutable std::optional<ScalarCall> closed_entry;
 +  Handle<ObjectBoilerplateDescription> result_literal;
 +  int result_slot = -1;
 +  int result_flags = 0;

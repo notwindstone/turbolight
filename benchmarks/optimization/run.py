@@ -18,7 +18,7 @@ DRIVER = ROOT / "compiler/compile.mjs"
 INLINE_COUNTS = {"numeric": 0, "trees": 2, "arrays": 0, "maps": 0, "matrix": 0,
                  "publication": 1, "mutation": 2, "paths": 2, "composition": 3}
 FIXTURES = {
-    "numeric": (), "arrays": (), "trees": (), "maps": (), "matrix": (),
+    "numeric": (), "arrays": (), "trees": ("closed-call=run functions=3 record-bytes=16",), "maps": (), "matrix": (),
     "publication": ("materialize-before-call=",),
     "mutation": ("writebacks=1 function=advance", "aggregate-call=advance inputs=DD outputs=D"),
     "composition": ("aggregate-call=particle inputs=DD", "aggregate-call=advance inputs=DD",
