@@ -1112,11 +1112,57 @@ hash, parameter count and frame size, and reconstructs protected bytecode
 and shared function references in the receiving isolate. Version 1 bodies
 still load with empty inlining metadata.
 
+The loader resolves BigInt literals, tagged template descriptions and
+class, block and catch scopes by index in the defining function's bytecode
+constant pool. For inlined code the reference also identifies the owning
+export. The loader checks the index and expected constant kind, including
+the scope type. It resolves context maps in the receiving isolate.
+
+At final lowering, operations whose V8 entry points accept an optional
+feedback vector receive `undefined` during AOT compilation. These include
+object spread, computed literal properties, RegExp literals and tagged
+templates. V8 still creates the RegExp on each evaluation and caches
+template objects by site. The generic `instanceof` builtin performs the
+runtime lookup of `Symbol.hasInstance`, avoiding dependencies on the
+compiler isolate's constructor maps.
+
 A failed guard inside an inlined body retires the optimized caller. Its
 standalone helpers can stay native. Ignition receives a frame for each
 active call and an undefined feedback slot wherever no vector exists.
 The nested deoptimization test forces GC before a guard failure and checks
 that an earlier counter increment occurs exactly once.
+
+#### AOT coverage and performance limits
+
+The serializer can resolve an inlined constant only when it can identify
+the owning bytecode. Cross-function references use a linked module export.
+If the owner cannot be resolved, emission fails.
+
+An entry can stay native while calling generic V8 builtins or runtime
+helpers. Object spread, computed keys, RegExp literals and tagged templates
+can pay this cost on every evaluation. The generic `instanceof` path also
+forgoes constructor specialization. In a local test of 100,000 iterations
+of `{ ...source, [key]: i }` with `source = { x: 2, y: 1 }`, `key = "x"`
+and both fields summed, Turbolight took 7.49 ms, Node 26.15.0 took 1.34 ms
+and Bun 1.4.5 took 1.60 ms. These are medians across five processes, each
+using the median of 15 calls after five warmups. This measures the combined
+loop and does not isolate the cost of each operation.
+
+Two examples show how an AOT entry can fall back to Ignition on its first
+call. Both return `1` for `x = { a: 3 }` in the frozen profile.
+
+* In `const xs: any[] = []; xs.push(x); return xs.length`, the empty array
+  starts with `PACKED_SMI_ELEMENTS`. The optimized push checks that `x` is a
+  tagged small integer. An object or `1.5` fails that check before the write.
+  Ignition resumes at the method lookup and performs the push once. Passing
+  `1` to a fresh entry keeps it native.
+* In `return Object.values(x).length`, the builtin completes and returns
+  an array with `HOLEY_ELEMENTS`, even though the single element is present.
+  The `ArrayAny` length specialization accepts only packed maps. Ignition
+  resumes at the length read with the existing array.
+
+The deployed runtime does not reoptimize a retired entry. Later calls on
+the same instance continue in Ignition.
 
 Use the same patched engine and runtime flags that produced the cache.
 Enabling other flags such as `--expose-gc` can change V8's cache identity.

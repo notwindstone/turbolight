@@ -41,6 +41,79 @@ const tree = fs.readFileSync(new URL("../../benchmarks/trees/fixture.ts", import
 
 const fixtures = [
   {
+    name: "computed-spread",
+    source: `export function run(key: string) {
+      let reads = 0;
+      const symbol = Symbol();
+      const source = { get x() { return ++reads }, [symbol]: 42 };
+      const copy = { ...source, [key]: 7 };
+      const methods = { [key]: () => reads };
+      return observe(reads, copy.x, copy[symbol], (copy as Record<string, number>)[key],
+        Object.getPrototypeOf(copy) === Object.prototype, methods[key].name);
+    }`,
+    batches: independent(['["x"]', '["__proto__"]', '["0"]'], 3),
+  },
+  {
+    name: "regexp-literal",
+    source: `export function run(text: string) {
+      const pattern = /a+b/ig;
+      return observe(pattern.test(text), pattern.lastIndex,
+        pattern.test(text), pattern.lastIndex, text.replace(/a/g, "_"));
+    }`,
+    batches: [{ calls: ['["aabAB"]', '["aabAB"]', '["none"]'], nativePrefix: 3 }],
+  },
+  {
+    name: "template-sites",
+    source: `let previous: TemplateStringsArray | undefined;
+    const tag = (parts: TemplateStringsArray) => parts;
+    const inspect = (first: TemplateStringsArray, second: TemplateStringsArray) => {
+      const same = previous === first;
+      previous = first;
+      return observe(same, first === second, first[0], first.raw[0], Object.isFrozen(first));
+    };
+    export function run() {
+      const first = tag\`a\\n\`;
+      const second = tag\`a\\n\`;
+      return inspect(first, second);
+    }`,
+    batches: [{ calls: ["[]", "[]", "[]"], nativePrefix: 3 }],
+  },
+  {
+    name: "local-classes",
+    source: `export function run(n: number) {
+      class A { get value() { return n } }
+      class B extends A {
+        #offset = 2;
+        read() { return super.value + this.#offset }
+      }
+      const b = new B();
+      const even = { [Symbol.hasInstance](value: B) { return value.read() % 2 === 0 } };
+      return observe(b.read(), b instanceof A, b instanceof Object, b instanceof Array,
+        b instanceof even);
+    }`,
+    batches: [{ calls: ["[4]", "[-3]"], nativePrefix: 2 }],
+  },
+  {
+    name: "block-captures",
+    source: `export function run(n: number) {
+      let read = () => n;
+      if (n > 0) {
+        let local = n;
+        read = () => ++local;
+      }
+      return observe(read(), read());
+    }`,
+    batches: independent(["[3]", "[-1]"], 2),
+  },
+  {
+    name: "bigint-literals",
+    source: `export function run(value: string) {
+      const x = BigInt(value);
+      return observe(x + 123456789012345678901234567890n, x * -3n, x === 0n);
+    }`,
+    batches: independent(['["0"]', '["-999999999999999999999999"]'], 2),
+  },
+  {
     name: "trees",
     source: tree.replace("export function run(", "export function total(") + `
       export function run(depth: number, x: number) {

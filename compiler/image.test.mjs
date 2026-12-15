@@ -262,6 +262,18 @@ function enableGcForImage(image) {
   fs.writeFileSync(image, Buffer.concat([payload, createHash("sha256").update(payload).digest()]));
 }
 
+test("inlined BigInt literals resolve in the defining helper's pool", t => {
+  const { run } = compileFixture(t, `
+    export function offset(n: bigint) { return n + 123456789012345678901234567890n }
+    export function run(text: string) { return String(offset(BigInt(text)) + 11n) }
+  `, "--module", "run");
+  const result = run('["-11"]', '["1"]');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /inlinees=1\b/);
+  assert.equal(result.stdout, "123456789012345678901234567890\n123456789012345678901234567902\n");
+  assert.equal(result.stderr.match(/native=1 feedback=0 unchanged=1/g)?.length, 2);
+});
+
 test("nested inline frames resume after the last visible effect", t => {
   const { run, image } = compileFixture(t, `
     let count = 0;

@@ -2314,7 +2314,7 @@ index f59eb176..19ec6919 100644
  }
  
 diff --git a/src/compiler/js-generic-lowering.cc b/src/compiler/js-generic-lowering.cc
-index 9c7d7c3a..89150e69 100644
+index 9c7d7c3a..a32d6539 100644
 --- a/src/compiler/js-generic-lowering.cc
 +++ b/src/compiler/js-generic-lowering.cc
 @@ -3,6 +3,7 @@
@@ -2325,7 +2325,24 @@ index 9c7d7c3a..89150e69 100644
  
  #include <vector>
  
-@@ -244,7 +245,7 @@ void JSGenericLowering::LowerJSDetachContextCell(Node* node) {
+@@ -29,6 +30,16 @@ namespace compiler {
+ 
+ namespace {
+ 
++// Keep feedback available to earlier optimization passes. At the final
++// lowering boundary only use this for ABIs accepting Undefined|FeedbackVector,
++// before inserting slots or otherwise reordering the node's inputs.
++template <typename JSNode>
++void OmitOptionalAotFeedback(JSGraph* graph, JSNode node) {
++  if (TurbolightAot::IsEmitting()) {
++    node->ReplaceInput(JSNode::FeedbackVectorIndex(), graph->UndefinedConstant());
++  }
++}
++
+ CallDescriptor::Flags FrameStateFlagForCall(Node* node) {
+   return OperatorProperties::HasFrameStateInput(node->op())
+              ? CallDescriptor::kNeedsFrameState
+@@ -244,7 +255,7 @@ void JSGenericLowering::LowerJSDetachContextCell(Node* node) {
  void JSGenericLowering::LowerJSHasProperty(Node* node) {
    JSHasPropertyNode n(node);
    const PropertyAccess& p = n.Parameters();
@@ -2334,7 +2351,7 @@ index 9c7d7c3a..89150e69 100644
      node->RemoveInput(JSHasPropertyNode::FeedbackVectorIndex());
      ReplaceWithBuiltinCall(node, Builtin::kHasProperty);
    } else {
-@@ -261,6 +262,12 @@ void JSGenericLowering::LowerJSLoadProperty(Node* node) {
+@@ -261,6 +272,12 @@ void JSGenericLowering::LowerJSLoadProperty(Node* node) {
    FrameState frame_state = n.frame_state();
    Node* outer_state = frame_state.outer_frame_state();
    static_assert(JSLoadPropertyNode::FeedbackVectorIndex() == 2);
@@ -2347,7 +2364,7 @@ index 9c7d7c3a..89150e69 100644
    if (outer_state->opcode() != IrOpcode::kFrameState) {
      n->RemoveInput(JSLoadPropertyNode::FeedbackVectorIndex());
      n->InsertInput(zone(), 2,
-@@ -287,7 +294,7 @@ void JSGenericLowering::LowerJSLoadNamed(Node* node) {
+@@ -287,7 +304,7 @@ void JSGenericLowering::LowerJSLoadNamed(Node* node) {
    FrameState frame_state = n.frame_state();
    Node* outer_state = frame_state.outer_frame_state();
    static_assert(JSLoadNamedNode::FeedbackVectorIndex() == 1);
@@ -2356,7 +2373,7 @@ index 9c7d7c3a..89150e69 100644
      n->RemoveInput(JSLoadNamedNode::FeedbackVectorIndex());
      node->InsertInput(zone(), 1, jsgraph()->ConstantNoHole(p.name(), broker()));
      ReplaceWithBuiltinCall(node, Builtin::kGetProperty);
-@@ -348,6 +355,16 @@ void JSGenericLowering::LowerJSLoadGlobal(Node* node) {
+@@ -348,6 +365,16 @@ void JSGenericLowering::LowerJSLoadGlobal(Node* node) {
    FrameState frame_state = n.frame_state();
    Node* outer_state = frame_state.outer_frame_state();
    static_assert(JSLoadGlobalNode::FeedbackVectorIndex() == 0);
@@ -2373,18 +2390,15 @@ index 9c7d7c3a..89150e69 100644
    if (outer_state->opcode() != IrOpcode::kFrameState) {
      n->RemoveInput(JSLoadGlobalNode::FeedbackVectorIndex());
      node->InsertInput(zone(), 0, jsgraph()->ConstantNoHole(p.name(), broker()));
-@@ -383,6 +400,10 @@ void JSGenericLowering::LowerJSGetIterator(Node* node) {
+@@ -383,6 +410,7 @@ void JSGenericLowering::LowerJSGetIterator(Node* node) {
    Node* call_slot =
        jsgraph()->TaggedIndexConstant(p.callFeedback().slot.ToInt());
    static_assert(JSGetIteratorNode::FeedbackVectorIndex() == 1);
-+  if (TurbolightAot::IsEmitting()) {
-+    node->ReplaceInput(JSGetIteratorNode::FeedbackVectorIndex(),
-+                       jsgraph()->UndefinedConstant());
-+  }
++  OmitOptionalAotFeedback(jsgraph(), n);
    node->InsertInput(zone(), 1, load_slot);
    node->InsertInput(zone(), 2, call_slot);
  
-@@ -395,6 +416,12 @@ void JSGenericLowering::LowerJSSetKeyedProperty(Node* node) {
+@@ -395,6 +423,12 @@ void JSGenericLowering::LowerJSSetKeyedProperty(Node* node) {
    FrameState frame_state = n.frame_state();
    Node* outer_state = frame_state.outer_frame_state();
    static_assert(JSSetKeyedPropertyNode::FeedbackVectorIndex() == 3);
@@ -2397,7 +2411,7 @@ index 9c7d7c3a..89150e69 100644
    if (outer_state->opcode() != IrOpcode::kFrameState) {
      n->RemoveInput(JSSetKeyedPropertyNode::FeedbackVectorIndex());
      node->InsertInput(zone(), 3,
-@@ -445,7 +472,7 @@ void JSGenericLowering::LowerJSSetNamedProperty(Node* node) {
+@@ -445,7 +479,7 @@ void JSGenericLowering::LowerJSSetNamedProperty(Node* node) {
    FrameState frame_state = n.frame_state();
    Node* outer_state = frame_state.outer_frame_state();
    static_assert(JSSetNamedPropertyNode::FeedbackVectorIndex() == 2);
@@ -2406,7 +2420,7 @@ index 9c7d7c3a..89150e69 100644
      n->RemoveInput(JSSetNamedPropertyNode::FeedbackVectorIndex());
      node->InsertInput(zone(), 1, jsgraph()->ConstantNoHole(p.name(), broker()));
      ReplaceWithRuntimeCall(node, Runtime::kSetNamedProperty);
-@@ -483,6 +510,12 @@ void JSGenericLowering::LowerJSDefineNamedOwnProperty(Node* node) {
+@@ -483,6 +517,12 @@ void JSGenericLowering::LowerJSDefineNamedOwnProperty(Node* node) {
    FrameState frame_state = n.frame_state();
    Node* outer_state = frame_state.outer_frame_state();
    static_assert(JSDefineNamedOwnPropertyNode::FeedbackVectorIndex() == 2);
@@ -2419,7 +2433,15 @@ index 9c7d7c3a..89150e69 100644
    if (outer_state->opcode() != IrOpcode::kFrameState) {
      n->RemoveInput(JSDefineNamedOwnPropertyNode::FeedbackVectorIndex());
      node->InsertInput(zone(), 1, jsgraph()->ConstantNoHole(p.name(), broker()));
-@@ -538,6 +571,11 @@ void JSGenericLowering::LowerJSStoreInArrayLiteral(Node* node) {
+@@ -529,6 +569,7 @@ void JSGenericLowering::LowerJSDefineKeyedOwnPropertyInLiteral(Node* node) {
+   FeedbackParameter const& p = n.Parameters();
+   static_assert(JSDefineKeyedOwnPropertyInLiteralNode::FeedbackVectorIndex() ==
+                 4);
++  OmitOptionalAotFeedback(jsgraph(), n);
+   node->InsertInput(zone(), 5,
+                     jsgraph()->TaggedIndexConstant(p.feedback().index()));
+   ReplaceWithRuntimeCall(node, Runtime::kDefineKeyedOwnPropertyInLiteral);
+@@ -538,6 +579,11 @@ void JSGenericLowering::LowerJSStoreInArrayLiteral(Node* node) {
    JSStoreInArrayLiteralNode n(node);
    FeedbackParameter const& p = n.Parameters();
    static_assert(JSStoreInArrayLiteralNode::FeedbackVectorIndex() == 3);
@@ -2431,45 +2453,78 @@ index 9c7d7c3a..89150e69 100644
    node->InsertInput(zone(), 3,
                      jsgraph()->TaggedIndexConstant(p.feedback().index()));
    ReplaceWithBuiltinCall(node, Builtin::kStoreInArrayLiteralIC);
-@@ -751,6 +789,11 @@ void JSGenericLowering::LowerJSCreateLiteralArray(Node* node) {
+@@ -745,12 +791,17 @@ void JSGenericLowering::LowerJSCreateLiteralArray(Node* node) {
+   JSCreateLiteralArrayNode n(node);
+   CreateLiteralParameters const& p = n.Parameters();
+   static_assert(JSCreateLiteralArrayNode::FeedbackVectorIndex() == 0);
++  OmitOptionalAotFeedback(jsgraph(), n);
+   node->InsertInput(zone(), 1,
+                     jsgraph()->TaggedIndexConstant(p.feedback().index()));
+   node->InsertInput(zone(), 2,
                      jsgraph()->ConstantNoHole(p.constant(), broker()));
    node->InsertInput(zone(), 3, jsgraph()->SmiConstant(p.flags()));
  
 +  if (TurbolightAot::IsEmitting()) {
-+    node->ReplaceInput(0, jsgraph()->UndefinedConstant());
 +    ReplaceWithRuntimeCall(node, Runtime::kCreateArrayLiteral);
 +    return;
 +  }
    // Use the CreateShallowArrayLiteral builtin only for shallow boilerplates
    // without properties up to the number of elements that the stubs can handle.
    if ((p.flags() & AggregateLiteral::kIsShallow) != 0 &&
-@@ -823,6 +866,12 @@ void JSGenericLowering::LowerJSCreateLiteralObject(Node* node) {
+@@ -768,6 +819,7 @@ void JSGenericLowering::LowerJSGetTemplateObject(Node* node) {
+   TemplateObjectDescriptionRef description = p.description();
+ 
+   static_assert(JSGetTemplateObjectNode::FeedbackVectorIndex() == 0);
++  OmitOptionalAotFeedback(jsgraph(), n);
+   node->InsertInput(zone(), 0, jsgraph()->ConstantNoHole(shared, broker()));
+   node->InsertInput(zone(), 1,
+                     jsgraph()->ConstantNoHole(description, broker()));
+@@ -817,12 +869,18 @@ void JSGenericLowering::LowerJSCreateLiteralObject(Node* node) {
+   JSCreateLiteralObjectNode n(node);
+   CreateLiteralParameters const& p = n.Parameters();
+   static_assert(JSCreateLiteralObjectNode::FeedbackVectorIndex() == 0);
++  OmitOptionalAotFeedback(jsgraph(), n);
+   node->InsertInput(zone(), 1,
+                     jsgraph()->TaggedIndexConstant(p.feedback().index()));
+   node->InsertInput(zone(), 2,
                      jsgraph()->ConstantNoHole(p.constant(), broker()));
    node->InsertInput(zone(), 3, jsgraph()->SmiConstant(p.flags()));
  
 +  if (TurbolightAot::IsEmitting()) {
 +    // Includes literals beyond the fast in-object layout capacity.
-+    node->ReplaceInput(0, jsgraph()->UndefinedConstant());
 +    ReplaceWithRuntimeCall(node, Runtime::kCreateObjectLiteral);
 +    return;
 +  }
    // Use the CreateShallowObjectLiteratal builtin only for shallow boilerplates
    // without elements up to the number of properties that the stubs can handle.
    if ((p.flags() & AggregateLiteral::kIsShallow) != 0 &&
-@@ -1152,7 +1201,10 @@ void JSGenericLowering::LowerJSForOfNext(Node* node) {
+@@ -838,6 +896,7 @@ void JSGenericLowering::LowerJSCloneObject(Node* node) {
+   JSCloneObjectNode n(node);
+   CloneObjectParameters const& p = n.Parameters();
+   static_assert(JSCloneObjectNode::FeedbackVectorIndex() == 1);
++  OmitOptionalAotFeedback(jsgraph(), n);
+   node->InsertInput(zone(), 1, jsgraph()->SmiConstant(p.flags()));
+   node->InsertInput(zone(), 2,
+                     jsgraph()->TaggedIndexConstant(p.feedback().index()));
+@@ -852,6 +911,7 @@ void JSGenericLowering::LowerJSCreateLiteralRegExp(Node* node) {
+   JSCreateLiteralRegExpNode n(node);
+   CreateLiteralParameters const& p = n.Parameters();
+   static_assert(JSCreateLiteralRegExpNode::FeedbackVectorIndex() == 0);
++  OmitOptionalAotFeedback(jsgraph(), n);
+   node->InsertInput(zone(), 1,
+                     jsgraph()->TaggedIndexConstant(p.feedback().index()));
+   node->InsertInput(zone(), 2,
+@@ -1152,7 +1212,7 @@ void JSGenericLowering::LowerJSForOfNext(Node* node) {
  
    Node* call_slot = jsgraph()->SmiConstant(p.callFeedback().slot.ToInt());
    static_assert(JSForOfNextNode::FeedbackVectorIndex() == 2);
 -
-+  if (TurbolightAot::IsEmitting()) {
-+    node->ReplaceInput(JSForOfNextNode::FeedbackVectorIndex(),
-+                       jsgraph()->UndefinedConstant());
-+  }
++  OmitOptionalAotFeedback(jsgraph(), n);
    node->InsertInput(zone(), 3, call_slot);
    ReplaceWithBuiltinCall(node, Builtin::kForOfNext);
  }
 diff --git a/src/compiler/js-native-context-specialization.cc b/src/compiler/js-native-context-specialization.cc
-index 8e22134c..66d79744 100644
+index 8e22134c..4b08b2e2 100644
 --- a/src/compiler/js-native-context-specialization.cc
 +++ b/src/compiler/js-native-context-specialization.cc
 @@ -4,7 +4,9 @@
@@ -2509,7 +2564,18 @@ index 8e22134c..66d79744 100644
  Reduction JSNativeContextSpecialization::Reduce(Node* node) {
    switch (node->opcode()) {
      case IrOpcode::kJSAdd:
-@@ -1919,6 +1934,10 @@ Reduction JSNativeContextSpecialization::ReduceJSLoadNamedFromSuper(
+@@ -623,6 +638,10 @@ JSNativeContextSpecialization::ReduceJSFindNonDefaultConstructorOrConstruct(
+ }
+ 
+ Reduction JSNativeContextSpecialization::ReduceJSInstanceOf(Node* node) {
++  // Specializing @@hasInstance records dependencies on constructor and
++  // prototype maps that a deployed image cannot reconstruct by shape.
++  // Leave the full lookup (including user hooks) to the InstanceOf builtin.
++  if (TurbolightAot::IsEmitting()) return NoChange();
+   JSInstanceOfNode n(node);
+   FeedbackParameter const& p = n.Parameters();
+   Node* object = n.left();
+@@ -1919,6 +1938,10 @@ Reduction JSNativeContextSpecialization::ReduceJSLoadNamedFromSuper(
  }
  
  Reduction JSNativeContextSpecialization::ReduceJSGetIterator(Node* node) {
@@ -2520,7 +2586,7 @@ index 8e22134c..66d79744 100644
    JSGetIteratorNode n(node);
    GetIteratorParameters const& p = n.Parameters();
  
-@@ -2582,10 +2601,417 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
+@@ -2582,10 +2605,417 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
    }
  
    switch (feedback->kind()) {
@@ -3276,10 +3342,10 @@ index ce2d91e3..b7cfc53f 100644
        case IrOpcode::kArgumentsLengthState:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..00971823
+index 00000000..c826f0ad
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,3225 @@
+@@ -0,0 +1,3256 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -3293,6 +3359,7 @@ index 00000000..00971823
 +#include <fstream>
 +#include <iostream>
 +#include <iterator>
++#include <optional>
 +#include <sstream>
 +#include <string>
 +#include <unordered_map>
@@ -3311,6 +3378,7 @@ index 00000000..00971823
 +#include "src/interpreter/bytecode-array-iterator.h"
 +#include "src/interpreter/bytecode-flags-and-tokens.h"
 +#include "src/objects/literal-objects-inl.h"
++#include "src/objects/template-objects-inl.h"
 +#include "src/objects/feedback-vector-inl.h"
 +#include "src/objects/source-text-module-inl.h"
 +#include "src/codegen/external-reference-table.h"
@@ -4081,7 +4149,35 @@ index 00000000..00971823
 +  kClassMethod,
 +  kExportClosureCell,
 +  kPrivateLayoutMap,
++  kBlockContextMap,
++  kPoolConstant,
++  kExportPoolConstant,
 +};
++
++// Resolve immutable metadata from the same cached bytecode as Ignition.
++// Use explicit wire tags: neither raw instance types nor arbitrary heap
++// objects belong in the image. Keep previously emitted reference tags valid.
++enum class PoolConstant : uint8_t {
++  kBigInt,
++  kTemplate,
++  kClassScope,
++  kBlockScope,
++  kCatchScope,
++};
++
++std::optional<PoolConstant> ClassifyPoolConstant(Tagged<Object> value) {
++  if (IsBigInt(value)) return PoolConstant::kBigInt;
++  if (IsTemplateObjectDescription(value)) return PoolConstant::kTemplate;
++  if (IsScopeInfo(value)) {
++    switch (Cast<ScopeInfo>(value)->scope_type()) {
++      case CLASS_SCOPE: return PoolConstant::kClassScope;
++      case BLOCK_SCOPE: return PoolConstant::kBlockScope;
++      case CATCH_SCOPE: return PoolConstant::kCatchScope;
++      default: break;
++    }
++  }
++  return std::nullopt;
++}
 +
 +enum class ProtectorKind : uint8_t {
 +  kArrayBufferDetaching = 0,
@@ -4471,14 +4567,9 @@ index 00000000..00971823
 +    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kCatchContextMap));
 +    return true;
 +  }
-+  if (IsScopeInfo(obj) && Cast<ScopeInfo>(obj)->scope_type() == CATCH_SCOPE) {
-+    auto pool = function->shared()->GetBytecodeArray(isolate)->constant_pool();
-+    for (uint32_t i = 0; i < pool->length().value(); ++i) {
-+      if (pool->get(i) != obj) continue;
-+      w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kCatchScope));
-+      w->WriteU32(i);
-+      return true;
-+    }
++  if (obj == isolate->native_context()->block_context_map()) {
++    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kBlockContextMap));
++    return true;
 +  }
 +  if (obj == isolate->native_context()->function_context_map()) {
 +    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kFunctionContextMap));
@@ -4558,56 +4649,45 @@ index 00000000..00971823
 +      return true;
 +    }
 +  }
-+  if (IsObjectBoilerplateDescription(obj) || IsArrayBoilerplateDescription(obj) ||
-+      IsClassBoilerplate(obj)) {
-+    auto pool = function->shared()->GetBytecodeArray(isolate)->constant_pool();
-+    for (uint32_t i = 0; i < pool->length().value(); ++i) {
-+      if (pool->get(i) != obj) continue;
-+      w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kLiteralBoilerplate));
-+      w->WriteU32(i);
++  // An inlined literal belongs to its defining export. Lookup by identity
++  // so equal template strings at distinct sites never share a template.
++  auto constant = ClassifyPoolConstant(obj);
++  bool boilerplate = IsObjectBoilerplateDescription(obj) ||
++                     IsArrayBoilerplateDescription(obj) || IsClassBoilerplate(obj);
++  bool declarations = IsFixedArray(obj) && IsModule(function->shared()->kind());
++  if (constant || boilerplate || IsSharedFunctionInfo(obj) || declarations) {
++    auto index_in = [&](Tagged<SharedFunctionInfo> owner) -> std::optional<uint32_t> {
++      if (!owner->HasBytecodeArray()) return {};
++      auto pool = owner->GetBytecodeArray(isolate)->constant_pool();
++      for (uint32_t i = 0; i < pool->length().value(); ++i) {
++        if (pool->get(i) == obj) return i;
++      }
++      return {};
++    };
++    if (auto index = index_in(function->shared())) {
++      ObjectRefKind kind = ObjectRefKind::kLiteralBoilerplate;
++      if (constant) kind = ObjectRefKind::kPoolConstant;
++      else if (IsSharedFunctionInfo(obj)) kind = ObjectRefKind::kNestedFunction;
++      else if (declarations && !boilerplate) kind = ObjectRefKind::kModuleDeclarations;
++      w->WriteU8(static_cast<uint8_t>(kind));
++      if (constant) w->WriteU8(static_cast<uint8_t>(*constant));
++      w->WriteU32(*index);
 +      return true;
 +    }
-+    // Inlining can leave a nested literal on the generic creation path.
-+    // Its pool belongs to the linked declaration, not the compiled caller.
-+    for (const auto& callee : sites.callees) {
-+      if (!callee.owner->HasBytecodeArray()) continue;
-+      auto constants = callee.owner->GetBytecodeArray(isolate)->constant_pool();
-+      for (uint32_t i = 0; i < constants->length().value(); ++i) {
-+        if (constants->get(i) != obj) continue;
-+        w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kExportLiteralBoilerplate));
++    if (!declarations || boilerplate) {
++      for (const auto& callee : sites.callees) {
++        auto index = index_in(*callee.owner);
++        if (!index) continue;
++        w->WriteU8(static_cast<uint8_t>(constant
++            ? ObjectRefKind::kExportPoolConstant
++            : ObjectRefKind::kExportLiteralBoilerplate));
 +        if (!WriteExport(function, *callee.owner, w)) {
-+          *error_out = "Missing owner of inlined literal";
++          *error_out = "Missing owner of inlined constant";
 +          return false;
 +        }
-+        w->WriteU32(i);
++        if (constant) w->WriteU8(static_cast<uint8_t>(*constant));
++        w->WriteU32(*index);
 +        return true;
-+      }
-+    }
-+  }
-+  if (IsSharedFunctionInfo(obj) ||
-+      (IsFixedArray(obj) && IsModule(function->shared()->kind()))) {
-+    auto pool = function->shared()->GetBytecodeArray(isolate)->constant_pool();
-+    for (uint32_t i = 0; i < pool->length().value(); ++i) {
-+      if (pool->get(i) != obj) continue;
-+      w->WriteU8(static_cast<uint8_t>(IsFixedArray(obj)
-+          ? ObjectRefKind::kModuleDeclarations : ObjectRefKind::kNestedFunction));
-+      w->WriteU32(i);
-+      return true;
-+    }
-+    if (IsSharedFunctionInfo(obj)) {
-+      for (const auto& callee : sites.callees) {
-+        if (!callee.owner->HasBytecodeArray()) continue;
-+        auto constants = callee.owner->GetBytecodeArray(isolate)->constant_pool();
-+        for (uint32_t i = 0; i < constants->length().value(); ++i) {
-+          if (constants->get(i) != obj) continue;
-+          w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kExportLiteralBoilerplate));
-+          if (!WriteExport(function, *callee.owner, w)) {
-+            *error_out = "Missing owner of inlined nested function";
-+            return false;
-+          }
-+          w->WriteU32(i);
-+          return true;
-+        }
 +      }
 +    }
 +  }
@@ -4833,6 +4913,8 @@ index 00000000..00971823
 +      *error_out = "Unknown frozen intrinsic";
 +      return {};
 +    }
++    case ObjectRefKind::kBlockContextMap:
++      return handle(isolate->native_context()->block_context_map(), isolate);
 +    case ObjectRefKind::kCatchContextMap:
 +      return handle(isolate->native_context()->catch_context_map(), isolate);
 +    case ObjectRefKind::kCatchScope: {
@@ -4926,26 +5008,41 @@ index 00000000..00971823
 +      }
 +      return handle(cells->get(index), isolate);
 +    }
++    case ObjectRefKind::kPoolConstant:
++    case ObjectRefKind::kExportPoolConstant:
 +    case ObjectRefKind::kExportLiteralBoilerplate:
 +    case ObjectRefKind::kLiteralBoilerplate: {
 +      Handle<JSFunction> owner = function;
-+      if (kind == ObjectRefKind::kExportLiteralBoilerplate &&
-+          (!ReadExport(isolate, function, r).ToHandle(&owner) ||
-+           !owner->shared()->HasBytecodeArray())) {
-+        *error_out = "Invalid owner of inlined literal";
++      if ((kind == ObjectRefKind::kExportPoolConstant ||
++           kind == ObjectRefKind::kExportLiteralBoilerplate) &&
++          !ReadExport(isolate, function, r).ToHandle(&owner)) {
++        *error_out = "Invalid owner of inlined constant";
 +        return {};
 +      }
++      bool typed = kind == ObjectRefKind::kPoolConstant ||
++                   kind == ObjectRefKind::kExportPoolConstant;
++      uint8_t expected = 0;
 +      uint32_t index;
 +      auto pool = owner->shared()->GetBytecodeArray(isolate)->constant_pool();
-+      if (!r->ReadU32(&index) || index >= pool->length().value() ||
-+          (!IsObjectBoilerplateDescription(pool->get(index)) &&
-+           !IsArrayBoilerplateDescription(pool->get(index)) &&
-+           !IsClassBoilerplate(pool->get(index)) &&
-+           !IsSharedFunctionInfo(pool->get(index)))) {
++      if ((typed && !r->ReadU8(&expected)) || !r->ReadU32(&index) ||
++          index >= pool->length().value()) {
++        *error_out = "Missing bytecode constant";
++        return {};
++      }
++      auto value = pool->get(index);
++      if (typed) {
++        auto actual = ClassifyPoolConstant(value);
++        if (!actual || static_cast<uint8_t>(*actual) != expected) {
++          *error_out = "Bytecode constant kind mismatch";
++          return {};
++        }
++      } else if (!IsObjectBoilerplateDescription(value) &&
++                 !IsArrayBoilerplateDescription(value) &&
++                 !IsClassBoilerplate(value) && !IsSharedFunctionInfo(value)) {
 +        *error_out = "Missing literal boilerplate";
 +        return {};
 +      }
-+      return handle(pool->get(index), isolate);
++      return handle(value, isolate);
 +    }
 +    case ObjectRefKind::kNestedFunction:
 +    case ObjectRefKind::kModuleDeclarations: {
