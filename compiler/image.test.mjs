@@ -7,7 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { encodeImage } from "./image.ts";
 import { encodeSites } from "./sites.ts";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
@@ -1818,7 +1818,160 @@ test("interprocedural callback specialization handles monomorphic guards and mul
   assert.equal(result.stdout, "59\n96\n");
 });
 
-test("collection fusion eliminates intermediate arrays for filter/map/reduce, toSorted/reverse, and Object.values", t => {
+test("collection pipelines preserve holes, densification, and property presence", t => {
+  const { run } = compileFixture(t, `
+    export function run() {
+      const xs = [10, , 20] as number[];
+      const reversed = xs.map(x => x + 1).toReversed();
+      const sorted = xs.map(x => x + 1).toSorted((x, y) => x - y);
+      return [
+        xs.toReversed().reduce(n => n + 1, 0),
+        xs.map(x => x + 1).toReversed().reduce(n => n + 1, 0),
+        xs.map(x => x + 1).reverse().reduce(n => n + 1, 0),
+        xs.filter(x => x > 0).toReversed().reduce(n => n + 1, 0),
+        1 in reversed, 2 in sorted, 1 in xs
+      ].join(",");
+    }
+  `, "--module", "run");
+  const result = run("[]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "3,3,2,2,true,true,false\n");
+});
+
+test("in uses ordinary property semantics without a deployment feedback vector", t => {
+  const { run } = compileFixture(t, `
+    export function run(key: string, receiver: object) {
+      return key in receiver;
+    }
+  `, "--module", "run");
+  const result = run('["1",[2,3]]', '["1",{}]', '["toString",{}]', '["x",{"x":null}]');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "true\nfalse\ntrue\ntrue\n");
+  assert.equal(result.stderr.match(/call_ns=\d+ native=1 feedback=0/g)?.length, 4);
+});
+
+test("numeric pipeline guards precede observable coercion and preserve stage order", t => {
+  const { run } = compileFixture(t, `
+    export function run(mode: number) {
+      let log = 0;
+      const xs = [
+        { valueOf() {
+          log = log * 10 + 1;
+          if (mode === 1) xs.length = 1;
+          if (mode === 2) xs[1] = { valueOf() { return 100; } };
+          return 1;
+        }},
+        { valueOf() { log = log * 10 + 2; return 2; } }
+      ];
+      const sum = mode === 0
+        ? xs.filter(x => +x > 0).map(x => +x + 1).reduce((a,b) => a+b, 0)
+        : xs.map(x => +x + 1).reverse().reduce((a,b) => a+b, 0);
+      return log * 1000 + sum;
+    }
+  `, "--module", "run");
+  // Start a fresh image each time so one deoptimization cannot hide another.
+  for (const [mode, expected] of [1212005, 1002, 1103, 12005].entries()) {
+    const result = run(JSON.stringify([mode]));
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(Number(result.stdout), expected, result.stderr);
+  }
+});
+
+test("fused numeric stages agree with emitted JavaScript across representations", async t => {
+  const { image, run, diagnostics } = compileFixture(t, `
+    export function run(xs: number[]) {
+      const indexed = xs.filter(x => x >= 0).map((x, i) => x * 2 + i)
+        .filter((x, i) => x > i).map((x, i) => x - i).reduce((a, b) => a + b, 0);
+      const reverse = xs.map(x => 3 - x).toReversed().reduce((a, b) => a / 2 + b, 1);
+      const last = xs.map(x => -x).reduce((a, b) => b, 1);
+      return [indexed, reverse, 1 / last].join(",");
+    }
+  `, "--module", "run", ["--explain"]);
+  assert.match(diagnostics, /collection-fusion stages=4 reversed=0/);
+  assert.match(diagnostics, /collection-fusion stages=\d+ reversed=1/);
+  const reference = await import(pathToFileURL(path.join(path.dirname(image), "module.mjs")).href);
+  const inputs = ["[[]]", "[[0]]", "[[-2,1,4,0,9]]", "[[0.5,-1.25,2.25]]",
+    "[[-0,1e308,-1e308,-0]]", "[[1,2,3,\"4\"]]"];
+  const result = run(...inputs);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, inputs.map(input => reference.run(...JSON.parse(input)) + "\n").join(""));
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(m => m[1]),
+    ["1", "1", "1", "1", "1", "0"], result.stderr);
+});
+
+test("numeric reversal guards late failures and keeps packed doubles unboxed", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    export function run(xs: number[]) {
+      return xs.map(x => 3 - x).toReversed().reduce((a, b) => a / 2 + b, 1);
+    }
+  `, "--module", "run", ["--explain"]);
+  assert.match(diagnostics, /collection-fusion stages=1 reversed=1/);
+  const large = Array.from({ length: 2048 }, (_, i) => i + 0.5);
+  const expected = large.map(x => 3 - x).toReversed().reduce((a, b) => a / 2 + b, 1);
+  const result = run("[[1,2,3]]", JSON.stringify([large]), '[["1",2,3]]');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, `2.625\n${expected}\n2.625\n`);
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(m => m[1]),
+    ["1", "1", "0"], result.stderr);
+  const bytes = [...result.stderr.matchAll(/young_bytes=(\w+)/g)];
+  assert.ok(Number(bytes[1]?.[1]) < 512, result.stderr);
+});
+
+test("fusion keeps shared receivers, observable initializers and indexed reversal intact", t => {
+  const { run } = compileFixture(t, `
+    export function run(xs: number[]) {
+      const alias = xs.map(x => x + 1);
+      const sum = alias.reverse().reduce((a, b) => a + b, 0);
+      const digits = xs.map((x, i) => i).toReversed().reduce((a, b) => a * 10 + b, 0);
+      let calls = 0;
+      const seed = { valueOf() { calls++; xs[1] = 100; return 10; } };
+      const total = xs.map(x => x * 2).reduce((a, b) => +a + b, seed as unknown as number);
+      return [alias[0], sum, digits, total, calls, xs[1]].join(",");
+    }
+  `, "--module", "run");
+  const result = run("[[1,2,3]]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "4,9,210,22,1,100\n");
+});
+
+test("eager exit after two numeric elements does not replay a preceding call", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    export function run() {
+      let calls = 0;
+      const xs = [1, 2, { valueOf() { ++calls; return 3; } }];
+      function mark() { calls += 10; return xs; }
+      const sum = mark().map(x => +x).reduce((a, b) => a + b, 0);
+      return 100 * calls + sum;
+    }
+  `, "--module", "run", ["--explain"]);
+  assert.match(diagnostics, /collection-fusion stages=1 reversed=0/);
+  const result = run("[]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /call_ns=\d+ native=0 feedback=0 unchanged=1/);
+  assert.equal(result.stdout, "1106\n");
+});
+
+test("a throwing coercion under a local handler retains the original exception edge", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    export function run() {
+      let log = 0;
+      const xs = [1, 2, { valueOf() { ++log; throw new Error("stop"); } }];
+      function mark() { log += 10; return xs; }
+      try {
+        return mark().map(x => +x).reduce((a,b) => a+b, 0);
+      } catch (e) {
+        return log;
+      }
+    }
+  `, "--module", "run", ["--explain"]);
+  // Calls under a local exception handler must keep their original edges.
+  assert.doesNotMatch(diagnostics, /collection-fusion/);
+  const result = run("[]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "11\n");
+});
+
+test("collection fusion composes with sorting, reversal and Object.values", t => {
   const { run } = compileFixture(t, `
     interface Vec3 { x: number; y: number; z: number; }
     export function pipeline(arr: number[]): number {

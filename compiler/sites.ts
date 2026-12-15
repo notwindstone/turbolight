@@ -85,7 +85,7 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
   function visit(node: ts.Node, scope: Scope | undefined) {
     if (ts.isFunctionLike(node)) {
       if (scope && (ts.isArrowFunction(node) || ts.isFunctionExpression(node))) {
-        bind("pure-closure", node.getStart(js), node.end);
+        bind("numeric-callback", node.getStart(js), node.end);
       }
       scope = undefined;
       if (ts.isFunctionDeclaration(node) && node.body) {
@@ -120,8 +120,8 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
         operation = "for-of:" + site.arrayKind;
       } else if (site.kind === "call-target") {
         operation = "call-target:" + site.target;
-      } else if (site.kind === "pure-closure") {
-        operation = site.usesSecondParam ? "pure-fn:1" : "pure-fn:0";
+      } else if (site.kind === "numeric-callback") {
+        operation = site.kind;
       } else if (site.kind === "element-load" || site.kind === "element-store") {
         if (!site.prediction) return;
         operation = site.kind === "element-load"

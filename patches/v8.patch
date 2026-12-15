@@ -361,7 +361,7 @@ index 93f22899..4ea7376a 100644
        int const num_gp_parameters = ParamField::decode(param_counts);
        int const num_fp_parameters = FPParamField::decode(param_counts);
 diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
-index 2e589c6d..f6762864 100644
+index 2e589c6d..ddd01927 100644
 --- a/src/compiler/bytecode-graph-builder.cc
 +++ b/src/compiler/bytecode-graph-builder.cc
 @@ -5,7 +5,10 @@
@@ -939,8 +939,8 @@ index 2e589c6d..f6762864 100644
 +  if (auto* sites = TurbolightSites::current) {
 +    const std::string* hint = sites->Find(
 +        *shared_info_.object(), bytecode_iterator().current_offset());
-+    if (hint != nullptr && (*hint == "pure-fn:0" || *hint == "pure-fn:1")) {
-+      sites->pure_closures.emplace(closure, *hint == "pure-fn:1");
++    if (hint != nullptr && *hint == "numeric-callback") {
++      sites->numeric_callbacks.insert(closure);
 +    }
 +  }
    environment()->BindAccumulator(closure);
@@ -2314,7 +2314,7 @@ index f59eb176..19ec6919 100644
  }
  
 diff --git a/src/compiler/js-generic-lowering.cc b/src/compiler/js-generic-lowering.cc
-index 9c7d7c3a..29b3d547 100644
+index 9c7d7c3a..5829179d 100644
 --- a/src/compiler/js-generic-lowering.cc
 +++ b/src/compiler/js-generic-lowering.cc
 @@ -3,6 +3,7 @@
@@ -2325,6 +2325,15 @@ index 9c7d7c3a..29b3d547 100644
  
  #include <vector>
  
+@@ -244,7 +245,7 @@ void JSGenericLowering::LowerJSDetachContextCell(Node* node) {
+ void JSGenericLowering::LowerJSHasProperty(Node* node) {
+   JSHasPropertyNode n(node);
+   const PropertyAccess& p = n.Parameters();
+-  if (!p.feedback().IsValid()) {
++  if (TurbolightAot::IsEmitting() || !p.feedback().IsValid()) {
+     node->RemoveInput(JSHasPropertyNode::FeedbackVectorIndex());
+     ReplaceWithBuiltinCall(node, Builtin::kHasProperty);
+   } else {
 @@ -261,6 +262,12 @@ void JSGenericLowering::LowerJSLoadProperty(Node* node) {
    FrameState frame_state = n.frame_state();
    Node* outer_state = frame_state.outer_frame_state();
@@ -2930,7 +2939,7 @@ index dac06ff4..9e15426c 100644
                     IndirectHandle<String>::equal_to>
        created_strings_;
 diff --git a/src/compiler/pipeline.cc b/src/compiler/pipeline.cc
-index 9c2d3510..a865b976 100644
+index 9c2d3510..e56275ed 100644
 --- a/src/compiler/pipeline.cc
 +++ b/src/compiler/pipeline.cc
 @@ -3,6 +3,10 @@
@@ -2973,7 +2982,7 @@ index 9c2d3510..a865b976 100644
 +    TurbolightCollectionFusion collection_fusion(
 +        &graph_reducer, data->jsgraph(), data->broker(), data->dependencies());
 +    const TurbolightSites* tl_sites = TurbolightSites::current;
-+    if (tl_sites && tl_sites->frozen && !tl_sites->pure_closures.empty()) {
++    if (tl_sites && tl_sites->frozen && !tl_sites->numeric_callbacks.empty()) {
 +      // Inline module helpers before fusing collection pipelines, and fuse
 +      // pipelines before JSCallReducer can lower inner filter/map calls.
 +      GraphReducer pre_reducer(temp_zone, data->graph(), &info->tick_counter(),
@@ -3244,10 +3253,10 @@ index ce2d91e3..b7cfc53f 100644
        case IrOpcode::kArgumentsLengthState:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..45dd57c2
+index 00000000..00971823
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,3274 @@
+@@ -0,0 +1,3225 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -3818,7 +3827,7 @@ index 00000000..45dd57c2
 +        int end_pos = sfi->EndPosition();
 +        auto pred = predictions.find(end_pos);
 +        if (pred != predictions.end() &&
-+            (pred->second == "pure-fn:0" || pred->second == "pure-fn:1")) {
++            pred->second == "numeric-callback") {
 +          sites->offsets.emplace(offset, pred->second);
 +          if (!sfi->is_compiled()) {
 +            IsCompiledScope is_compiled_scope;
@@ -5430,55 +5439,6 @@ index 00000000..45dd57c2
 +
 +  // Ensure feedback vector exists for cold TurboFan compilation.
 +  JSFunction::EnsureFeedbackVector(isolate, function, &is_compiled_scope);
-+
-+  // Allocate compile-time FeedbackVectors on pure nested closures so V8's
-+  // JSInliningHeuristic can inline them directly into fused loops.
-+  auto ensure_pure_closures = [&](Handle<JSFunction> fn,
-+                                  const TurbolightSites& fn_sites) {
-+    if (!fn->has_feedback_vector() || !fn->shared()->HasBytecodeArray()) {
-+      return;
-+    }
-+    Handle<BytecodeArray> bc_arr(fn->shared()->GetBytecodeArray(isolate),
-+                                 isolate);
-+    Handle<ClosureFeedbackCellArray> closure_cells(
-+        fn->feedback_vector()->closure_feedback_cell_array(), isolate);
-+    for (interpreter::BytecodeArrayIterator it(bc_arr); !it.done();
-+         it.Advance()) {
-+      if (it.current_bytecode() != interpreter::Bytecode::kCreateClosure) {
-+        continue;
-+      }
-+      auto found = fn_sites.offsets.find(it.current_offset());
-+      if (found == fn_sites.offsets.end() ||
-+          (found->second != "pure-fn:0" && found->second != "pure-fn:1")) {
-+        continue;
-+      }
-+      auto entry = it.GetConstantForOperand(0, isolate);
-+      if (!IsSharedFunctionInfo(*entry)) continue;
-+      Handle<SharedFunctionInfo> sfi(Cast<SharedFunctionInfo>(*entry), isolate);
-+      IsCompiledScope compiled;
-+      if (!sfi->is_compiled()) {
-+        Compiler::Compile(isolate, sfi, Compiler::CLEAR_EXCEPTION, &compiled);
-+      } else {
-+        compiled = sfi->is_compiled_scope(isolate);
-+      }
-+      if (!compiled.is_compiled()) continue;
-+      uint32_t slot = it.GetFeedbackSlotOperand(1);
-+      if (slot >= closure_cells->length().value()) continue;
-+      Handle<FeedbackCell> cell(closure_cells->get(slot), isolate);
-+      if (!IsFeedbackVector(cell->value())) {
-+        auto sub_cells = ClosureFeedbackCellArray::New(isolate, sfi);
-+        auto new_cell = isolate->factory()->NewOneClosureCell(sub_cells);
-+        FeedbackVector::New(isolate, sfi, sub_cells, new_cell, &compiled);
-+        closure_cells->set(slot, *new_cell);
-+      }
-+    }
-+  };
-+  ensure_pure_closures(function, sites);
-+  for (const auto& callee : sites.callees) {
-+    if (!callee.target.is_null()) {
-+      ensure_pure_closures(callee.target, callee);
-+    }
-+  }
 +
 +  // Compile cold with TurboFan while recording reloc info for serialization
 +  // and capturing installed compilation dependencies.
@@ -7199,10 +7159,10 @@ index 00000000..4c0b5f85
 +#endif  // V8_COMPILER_TURBOLIGHT_CLOSED_H_
 diff --git a/src/compiler/turbolight-collection-fusion.h b/src/compiler/turbolight-collection-fusion.h
 new file mode 100644
-index 00000000..94ad5cd4
+index 00000000..cc5703a1
 --- /dev/null
 +++ b/src/compiler/turbolight-collection-fusion.h
-@@ -0,0 +1,497 @@
+@@ -0,0 +1,634 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -7211,7 +7171,12 @@ index 00000000..94ad5cd4
 +#define V8_COMPILER_TURBOLIGHT_COLLECTION_FUSION_H_
 +
 +#include <algorithm>
++#include <cstdlib>
++#include <iostream>
++#include <optional>
++#include <unordered_map>
 +#include <unordered_set>
++#include <utility>
 +#include <vector>
 +
 +#include "src/builtins/builtins.h"
@@ -7225,17 +7190,14 @@ index 00000000..94ad5cd4
 +#include "src/compiler/node-matchers.h"
 +#include "src/compiler/node-properties.h"
 +#include "src/compiler/turbolight-hints.h"
++#include "src/interpreter/bytecode-array-iterator.h"
 +#include "src/objects/js-function-inl.h"
 +
 +namespace v8::internal::compiler {
 +
-+// SSA-level segmented collection pipeline fusion as a TurboFan AdvancedReducer.
-+// Runs inside InliningPhase alongside JSInlining and before JSCallReducer:
-+//   - Rewrites non-mutating barriers (toSorted/toReversed) on freshly allocated,
-+//     single-use intermediate arrays to in-place sort/reverse.
-+//   - Fuses pure single-use filter/map (and optional reverse/toReversed) regions
-+//     ending in reduce(cb, init) into a single loop whose callbacks remain
-+//     ordinary JSCall nodes so V8's JSInlining inlines them natively.
++// Fuse a single-use chain of numeric array operations into one TurboFan
++// loop. Keep copying methods intact outside the loop: replacing them with
++// mutating methods would preserve holes and could expose the receiver.
 +class TurbolightCollectionFusion final : public AdvancedReducer {
 + public:
 +  TurbolightCollectionFusion(Editor* editor, JSGraph* jsgraph,
@@ -7253,21 +7215,10 @@ index 00000000..94ad5cd4
 +  Reduction Reduce(Node* node) final {
 +    if (node->opcode() != IrOpcode::kJSCall) return NoChange();
 +    const TurbolightSites* sites = TurbolightSites::current;
-+    if (!sites || !sites->frozen || sites->pure_closures.empty()) {
++    if (!sites || !sites->frozen || sites->numeric_callbacks.empty() ||
++        GetBuiltinTarget(node) != Builtin::kArrayReduce)
 +      return NoChange();
-+    }
-+
-+    Builtin b = GetBuiltinTarget(node);
-+    if (b == Builtin::kArrayReduce) {
-+      return TryFuseReduceRegion(node, sites);
-+    }
-+
-+    if (b == Builtin::kArrayPrototypeToSorted ||
-+        b == Builtin::kArrayPrototypeToReversed) {
-+      return TryRewriteInplaceBarrier(node, b, sites);
-+    }
-+
-+    return NoChange();
++    return TryFuseReduceRegion(node);
 +  }
 +
 + private:
@@ -7311,50 +7262,197 @@ index 00000000..94ad5cd4
 +    return NodeProperties::IsExceptionalCall(node);
 +  }
 +
-+  Reduction TryRewriteInplaceBarrier(Node* node, Builtin b,
-+                                     const TurbolightSites* sites) {
-+    JSCallNode call(node);
-+    Node* recv = call.receiver();
-+    Builtin producer = GetBuiltinTarget(recv);
-+    if ((producer != Builtin::kArrayFilter && producer != Builtin::kArrayMap) ||
-+        !HasSingleValueUse(recv, node)) {
-+      return NoChange();
++  // A candidate hint only requests bytecode. Bind the actual closure to
++  // pure TurboFan operators over numeric inputs. Delay creating graph nodes
++  // until the entire region is legal. No JSCall or lazy exit in the loop.
++  struct Expression {
++    struct Operation {
++      const Operator* op;
++      int left, right;
++    };
++    // Slots 0 and 1 are the arguments. Subsequent slots contain constants
++    // and binary results, in definition order.
++    std::vector<Operation> operations;
++    int result = -1;
++
++    int Add(const Operator* op, int left = -1, int right = -1) {
++      operations.push_back({op, left, right});
++      return static_cast<int>(operations.size()) + 1;
 +    }
-+    if (b == Builtin::kArrayPrototypeToSorted) {
-+      if (call.ArgumentCount() != 1 ||
-+          !sites->pure_closures.contains(call.Argument(0))) {
-+        return NoChange();
++
++    Node* Bind(TFGraph* graph, Node* a, Node* b) const {
++      std::vector<Node*> values{a, b};
++      for (auto [op, left, right] : operations) {
++        values.push_back(left < 0
++                             ? graph->NewNode(op)
++                             : graph->NewNode(op, values[left], values[right]));
++      }
++      return values[result];
++    }
++  };
++
++  std::optional<Expression> NumericExpression(Node* closure, bool predicate,
++                                              bool allow_second) {
++    if (closure->opcode() != IrOpcode::kJSCreateClosure ||
++        !TurbolightSites::current->numeric_callbacks.contains(closure))
++      return {};
++    SharedFunctionInfoRef info = SharedFunctionInfoOf(closure->op());
++    if (!info.HasBytecodeArray() ||
++        (info.kind() != FunctionKind::kArrowFunction &&
++         info.kind() != FunctionKind::kNormalFunction))
++      return {};
++    BytecodeArrayRef code = info.GetBytecodeArray(broker_);
++    if (code.handler_table_size() || code.length() > 256 ||
++        code.parameter_count_without_receiver() > 2)
++      return {};
++
++    using BC = interpreter::Bytecode;
++    interpreter::BytecodeArrayIterator it(code.object());
++    Expression expr;
++    auto* ops = jsgraph_->simplified();
++    auto constant = [&](double value) {
++      return expr.Add(jsgraph_->common()->NumberConstant(value));
++    };
++    std::unordered_map<int, int> regs;
++    regs[it.GetParameter(0).index()] = 0;
++    if (allow_second) regs[it.GetParameter(1).index()] = 1;
++    auto reg = [&](int operand) {
++      auto pos = regs.find(it.GetRegisterOperand(operand).index());
++      return pos == regs.end() ? -1 : pos->second;
++    };
++    int acc = -1;
++    bool boolean = false;
++    for (; !it.done(); it.Advance()) {
++      BC bc = it.current_bytecode();
++      if (bc == BC::kReturn) {
++        if (acc < 0) return {};
++        expr.result = acc;
++        return expr;
++      }
++      // Only a filter may return a comparison. Never feed a Boolean into
++      // an operator that assumes Number inputs.
++      if (boolean) return {};
++      if (interpreter::Bytecodes::IsAnyStar(bc)) {
++        regs[it.GetStarTargetRegister().index()] = acc;
++        continue;
++      }
++      switch (bc) {
++        case BC::kLdar:
++          acc = reg(0);
++          break;
++        case BC::kMov:
++          regs[it.GetRegisterOperand(1).index()] = reg(0);
++          break;
++        case BC::kLdaZero:
++          acc = constant(0);
++          break;
++        case BC::kLdaSmi:
++          acc = constant(it.GetImmediateOperand(0));
++          break;
++        case BC::kLdaConstant: {
++          auto value = it.GetConstantForOperand(0, broker_->isolate());
++          if (!IsNumber(*value)) return {};
++          acc = constant(Object::NumberValue(*value));
++          break;
++        }
++        case BC::kToNumber:
++          if (acc < 0) return {};
++          break;
++        case BC::kNegate:
++          if (acc < 0) return {};
++          acc = expr.Add(ops->NumberMultiply(), acc, constant(-1));
++          break;
++        default: {
++          if (acc < 0) return {};
++          const Operator* op;
++          bool swap = false;
++          switch (bc) {
++            case BC::kAdd:
++            case BC::kAddSmi:
++              op = ops->NumberAdd();
++              break;
++            case BC::kSub:
++            case BC::kSubSmi:
++              op = ops->NumberSubtract();
++              break;
++            case BC::kMul:
++            case BC::kMulSmi:
++              op = ops->NumberMultiply();
++              break;
++            case BC::kDiv:
++            case BC::kDivSmi:
++              op = ops->NumberDivide();
++              break;
++            case BC::kMod:
++            case BC::kModSmi:
++              op = ops->NumberModulus();
++              break;
++            case BC::kTestGreaterThan:
++              swap = true;
++              [[fallthrough]];
++            case BC::kTestLessThan:
++              boolean = true;
++              op = ops->NumberLessThan();
++              break;
++            case BC::kTestGreaterThanOrEqual:
++              swap = true;
++              [[fallthrough]];
++            case BC::kTestLessThanOrEqual:
++              boolean = true;
++              op = ops->NumberLessThanOrEqual();
++              break;
++            case BC::kTestEqualStrict:
++              boolean = true;
++              op = ops->NumberEqual();
++              break;
++            default:
++              return {};
++          }
++          if (boolean && !predicate) return {};
++          bool imm = interpreter::Bytecodes::GetOperandType(bc, 0) ==
++                     interpreter::OperandType::kImm;
++          int left = imm ? acc : reg(0);
++          int right = imm ? constant(it.GetImmediateOperand(0)) : acc;
++          if (left < 0) return {};
++          if (swap) std::swap(left, right);
++          acc = expr.Add(op, left, right);
++          break;
++        }
 +      }
 +    }
-+    const char* inplace_name =
-+        b == Builtin::kArrayPrototypeToSorted ? "sort" : "reverse";
-+    for (const auto& intr : sites->intrinsics) {
-+      if (intr.parent == 9 && std::string_view(intr.name) == inplace_name) {
-+        NodeProperties::ReplaceValueInput(
-+            node, jsgraph_->HeapConstantNoHole(intr.value),
-+            JSCallNode::TargetIndex());
-+        return Changed(node);
++    return {};
++  }
++
++  // An eager exit can replay only effects that cannot write. Stop at
++  // joins and unknown effects even if an earlier checkpoint exists.
++  static Node* ReplayState(Node* effect) {
++    for (int steps = 0; steps < 64; ++steps) {
++      if (effect->opcode() == IrOpcode::kCheckpoint) {
++        Node* state = NodeProperties::GetFrameStateInput(effect);
++        return state->opcode() == IrOpcode::kFrameState ? state : nullptr;
 +      }
++      if (effect->op()->EffectInputCount() != 1 ||
++          !effect->op()->HasProperty(Operator::kNoWrite))
++        return nullptr;
++      effect = NodeProperties::GetEffectInput(effect);
 +    }
-+    return NoChange();
++    return nullptr;
 +  }
 +
 +  struct Stage {
-+    Builtin kind;  // kArrayFilter or kArrayMap
-+    Node* call_node;
-+    Node* callback;
-+    bool uses_index;
++    Builtin kind;
++    Expression expression;
 +  };
 +
-+  Reduction TryFuseReduceRegion(Node* reduce_node,
-+                                const TurbolightSites* sites) {
++  Reduction TryFuseReduceRegion(Node* reduce_node) {
 +    JSCallNode reduce_call(reduce_node);
 +    if (reduce_call.ArgumentCount() != 2) return NoChange();
-+    Node* reduce_cb = reduce_call.Argument(0);
-+    auto reduce_pure = sites->pure_closures.find(reduce_cb);
-+    if (reduce_pure == sites->pure_closures.end()) return NoChange();
 +    Node* init_val = reduce_call.Argument(1);
-+    if (IsExceptional(reduce_node)) return NoChange();
++    if (init_val->opcode() != IrOpcode::kNumberConstant ||
++        IsExceptional(reduce_node))
++      return NoChange();
++    auto reducer = NumericExpression(reduce_call.Argument(0), false, true);
++    if (!reducer) return NoChange();
 +
 +    std::vector<Stage> stages;
 +    std::vector<Node*> intermediate_calls;
@@ -7366,10 +7464,9 @@ index 00000000..94ad5cd4
 +    // immediately before .reduce().
 +    Builtin maybe_rev = GetBuiltinTarget(cur);
 +    if ((maybe_rev == Builtin::kArrayPrototypeToReversed ||
-+         (maybe_rev == Builtin::kArrayPrototypeReverse &&
-+          (GetBuiltinTarget(JSCallNode(cur).receiver()) == Builtin::kArrayFilter ||
-+           GetBuiltinTarget(JSCallNode(cur).receiver()) == Builtin::kArrayMap))) &&
-+        !IsExceptional(cur) && HasSingleValueUse(cur, consumer)) {
++         maybe_rev == Builtin::kArrayPrototypeReverse) &&
++        JSCallNode(cur).ArgumentCount() == 0 && !IsExceptional(cur) &&
++        HasSingleValueUse(cur, consumer)) {
 +      reversed = true;
 +      intermediate_calls.push_back(cur);
 +      consumer = cur;
@@ -7384,126 +7481,137 @@ index 00000000..94ad5cd4
 +      }
 +      JSCallNode stage_call(cur);
 +      if (stage_call.ArgumentCount() != 1) return NoChange();
-+      Node* cb = stage_call.Argument(0);
-+      auto it = sites->pure_closures.find(cb);
-+      if (it == sites->pure_closures.end()) return NoChange();
-+      stages.push_back({b, cur, cb, it->second});
++      auto callback = NumericExpression(stage_call.Argument(0),
++                                        b == Builtin::kArrayFilter, !reversed);
++      if (!callback) return NoChange();
++      stages.push_back({b, std::move(*callback)});
 +      intermediate_calls.push_back(cur);
 +      consumer = cur;
 +      cur = stage_call.receiver();
 +    }
 +
-+    if (stages.empty() && !reversed) return NoChange();
++    // A mutating reverse can disappear only together with its fresh,
++    // unobservable producer. A shared producer ends the scan above.
++    if (stages.empty() &&
++        (!reversed || maybe_rev == Builtin::kArrayPrototypeReverse))
++      return NoChange();
 +    std::reverse(stages.begin(), stages.end());
-+    if (reversed) {
-+      for (const auto& s : stages) {
-+        if (s.uses_index) return NoChange();
-+      }
-+    }
-+
 +    Node* source_arr = cur;
 +    Node* first_call = intermediate_calls.back();
 +
-+    // Ensure no mutating effect lies between first_call and reduce_node.
-+    std::unordered_set<Node*> stage_set(intermediate_calls.begin(),
-+                                        intermediate_calls.end());
-+    {
-+      Node* e = NodeProperties::GetEffectInput(reduce_node);
-+      int steps = 0;
-+      bool reached = false;
-+      while (e && steps++ < 64) {
-+        if (e == first_call) {
-+          reached = true;
-+          break;
-+        }
-+        IrOpcode::Value op = e->opcode();
-+        bool safe = stage_set.contains(e) ||
-+                    op == IrOpcode::kCheckMaps ||
-+                    op == IrOpcode::kJSCreateClosure ||
-+                    op == IrOpcode::kCheckpoint ||
-+                    op == IrOpcode::kLoadField ||
-+                    op == IrOpcode::kCheckHeapObject ||
-+                    op == IrOpcode::kCheckSmi ||
-+                    op == IrOpcode::kCheckNumber ||
-+                    op == IrOpcode::kCheckString;
-+        if (!safe || e->op()->EffectInputCount() != 1) return NoChange();
-+        e = NodeProperties::GetEffectInput(e);
++    // Require a straight-line effect and control chain. Only guards on the
++    // eliminated stage results can disappear. In particular, never move
++    // arbitrary loads or eager deoptimizations ahead of the producer.
++    std::unordered_set<Node*> calls(intermediate_calls.begin(),
++                                    intermediate_calls.end());
++    std::unordered_set<Node*> region{reduce_node};
++    std::vector<Node*> checks;
++    Node* control = NodeProperties::GetControlInput(reduce_node);
++    Node* next = reduce_node;
++    size_t pending = 0;
++    while (next != first_call) {
++      Node* e = NodeProperties::GetEffectInput(next);
++      if (region.size() > 128 || !region.insert(e).second ||
++          e->op()->EffectInputCount() != 1)
++        return NoChange();
++      for (Edge edge : e->use_edges()) {
++        if (NodeProperties::IsEffectEdge(edge) && edge.from() != next)
++          return NoChange();
 +      }
-+      if (!reached) return NoChange();
++      if (calls.contains(e)) {
++        if (pending >= intermediate_calls.size() ||
++            e != intermediate_calls[pending++] || control != e)
++          return NoChange();
++        control = NodeProperties::GetControlInput(e);
++      } else if (e->opcode() == IrOpcode::kCheckMaps) {
++        if (!calls.contains(NodeProperties::GetValueInput(e, 0)))
++          return NoChange();
++        checks.push_back(e);
++      } else if (e->opcode() == IrOpcode::kCheckpoint) {
++        checks.push_back(e);
++      } else if (e->opcode() != IrOpcode::kJSCreateClosure) {
++        return NoChange();
++      }
++      next = e;
++    }
++    if (pending != intermediate_calls.size()) return NoChange();
++
++    // A surviving deopt state must never see a placeholder in place of
++    // an intermediate array. Follow shared StateValues to all their users.
++    std::vector<Node*> work = intermediate_calls;
++    std::unordered_set<Node*> visited;
++    while (!work.empty()) {
++      Node* n = work.back();
++      work.pop_back();
++      if (!visited.insert(n).second) continue;
++      for (Node* user : n->uses()) {
++        if (region.contains(user)) continue;
++        if (user->opcode() != IrOpcode::kStateValues &&
++            user->opcode() != IrOpcode::kFrameState)
++          return NoChange();
++        work.push_back(user);
++      }
 +    }
 +
-+    Effect first_effect(NodeProperties::GetEffectInput(first_call));
-+    Node* context = NodeProperties::GetContextInput(reduce_node);
-+    // Use first_call's FrameState so any deoptimization restarts cleanly at
-+    // first_call with source_arr intact and no intermediate arrays needed.
-+    Node* frame_state = NodeProperties::GetFrameStateInput(first_call);
++    // Only eager guards can exit the numeric loop. Replay from the original
++    // pre-call checkpoint: no callback or observable store has run yet.
++    Node* first_effect = NodeProperties::GetEffectInput(first_call);
++    Node* frame_state = ReplayState(first_effect);
++    if (!frame_state) return NoChange();
 +
-+    MapInference inference(broker_, source_arr, first_effect);
++    MapInference inference(broker_, source_arr, Effect(first_effect));
 +    if (!inference.HaveMaps()) return NoChange();
 +    ZoneRefSet<Map> const& maps = inference.GetMaps();
 +    bool has_double = false;
 +    bool has_tagged = false;
-+    bool has_object = false;
 +    bool has_holey = false;
-+    ElementsKind single_kind = TERMINAL_FAST_ELEMENTS_KIND;
 +    for (MapRef m : maps) {
-+      if (!m.IsJSArrayMap()) return NoChange();
 +      ElementsKind k = m.elements_kind();
-+      if (!IsFastPackedElementsKind(k) && k != HOLEY_ELEMENTS &&
-+          k != HOLEY_SMI_ELEMENTS) {
-+        return NoChange();
-+      }
-+      if (k == HOLEY_ELEMENTS || k == HOLEY_SMI_ELEMENTS) has_holey = true;
-+      if (k == PACKED_DOUBLE_ELEMENTS) {
-+        has_double = true;
-+      } else {
-+        has_tagged = true;
-+        if (k == PACKED_ELEMENTS || k == HOLEY_ELEMENTS) has_object = true;
-+      }
-+      if (single_kind == TERMINAL_FAST_ELEMENTS_KIND) {
-+        single_kind = k;
-+      } else if (single_kind != k) {
-+        single_kind = PACKED_ELEMENTS;
-+      }
++      if ((!IsFastPackedElementsKind(k) && k != HOLEY_ELEMENTS &&
++           k != HOLEY_SMI_ELEMENTS) ||
++          !m.equals(broker_->target_native_context().GetInitialJSArrayMap(
++              broker_, k)))
++        return inference.NoChange();
++      has_holey |= IsHoleyElementsKind(k);
++      has_double |= k == PACKED_DOUBLE_ELEMENTS;
++      has_tagged |= k != PACKED_DOUBLE_ELEMENTS;
 +    }
-+    if (!has_double && !has_tagged) return NoChange();
 +    if (!dependencies_->DependOnNoElementsProtector() ||
-+        !dependencies_->DependOnArraySpeciesProtector()) {
-+      return NoChange();
-+    }
++        !dependencies_->DependOnArraySpeciesProtector() ||
++        !inference.RelyOnMapsViaStability(dependencies_))
++      return inference.NoChange();
 +
-+    // Build a single fused loop in TurboFan IR at reduce_node's position using
-+    // ordinary JSCall nodes for each pure callback so V8's JSInlining inlines
-+    // them natively.
++    if (std::getenv("TURBOLIGHT_EXPLAIN"))
++      std::cerr << "collection-fusion stages=" << stages.size()
++                << " reversed=" << reversed << std::endl;
 +    TFGraph* graph = jsgraph_->graph();
 +    CommonOperatorBuilder* common = jsgraph_->common();
 +    SimplifiedOperatorBuilder* simplified = jsgraph_->simplified();
-+    JSOperatorBuilder* javascript = jsgraph_->javascript();
 +
 +    Node* effect = NodeProperties::GetEffectInput(reduce_node);
-+    Node* control = NodeProperties::GetControlInput(reduce_node);
++    control = NodeProperties::GetControlInput(reduce_node);
 +
-+    Node* length = effect = graph->NewNode(
-+        simplified->LoadField(AccessBuilder::ForJSArrayLength(
-+            has_double && !has_tagged ? PACKED_DOUBLE_ELEMENTS : PACKED_ELEMENTS)),
-+        source_arr, effect, control);
++    Node* length = effect =
++        graph->NewNode(simplified->LoadField(AccessBuilder::ForJSArrayLength(
++                           has_double && !has_tagged ? PACKED_DOUBLE_ELEMENTS
++                                                     : PACKED_ELEMENTS)),
++                       source_arr, effect, control);
 +    Node* elements = effect = graph->NewNode(
-+        simplified->LoadField(AccessBuilder::ForJSObjectElements()),
-+        source_arr, effect, control);
++        simplified->LoadField(AccessBuilder::ForJSObjectElements()), source_arr,
++        effect, control);
 +
 +    Node* is_double = nullptr;
 +    if (has_double && has_tagged) {
-+      Node* elem_map = effect = graph->NewNode(
-+          simplified->LoadField(AccessBuilder::ForMap()),
-+          elements, effect, control);
-+      is_double = graph->NewNode(
-+          simplified->ReferenceEqual(), elem_map,
-+          jsgraph_->FixedDoubleArrayMapConstant());
++      Node* elem_map = effect =
++          graph->NewNode(simplified->LoadField(AccessBuilder::ForMap()),
++                         elements, effect, control);
++      is_double = graph->NewNode(simplified->ReferenceEqual(), elem_map,
++                                 jsgraph_->FixedDoubleArrayMapConstant());
 +    }
 +
-+    Node* start_idx = reversed
-+        ? graph->NewNode(simplified->NumberSubtract(), length, jsgraph_->OneConstant())
-+        : jsgraph_->ZeroConstant();
++    Node* start_idx = reversed ? graph->NewNode(simplified->NumberSubtract(),
++                                                length, jsgraph_->OneConstant())
++                               : jsgraph_->ZeroConstant();
 +
 +    int filter_count = 0;
 +    for (const auto& s : stages) {
@@ -7512,10 +7620,12 @@ index 00000000..94ad5cd4
 +
 +    Node* loop = graph->NewNode(common->Loop(2), control, control);
 +    Node* ephi = graph->NewNode(common->EffectPhi(2), effect, effect, loop);
-+    Node* idx_phi = graph->NewNode(
-+        common->Phi(MachineRepresentation::kTagged, 2), start_idx, start_idx, loop);
-+    Node* acc_phi = graph->NewNode(
-+        common->Phi(MachineRepresentation::kTagged, 2), init_val, init_val, loop);
++    Node* idx_phi =
++        graph->NewNode(common->Phi(MachineRepresentation::kTagged, 2),
++                       start_idx, start_idx, loop);
++    Node* acc_phi =
++        graph->NewNode(common->Phi(MachineRepresentation::kTagged, 2), init_val,
++                       init_val, loop);
 +    std::vector<Node*> j_phis;
 +    for (int f = 0; f < filter_count; ++f) {
 +      j_phis.push_back(graph->NewNode(
@@ -7523,43 +7633,18 @@ index 00000000..94ad5cd4
 +          jsgraph_->ZeroConstant(), jsgraph_->ZeroConstant(), loop));
 +    }
 +
-+    Node* cond = reversed
-+        ? graph->NewNode(simplified->NumberLessThanOrEqual(),
-+                         jsgraph_->ZeroConstant(), idx_phi)
-+        : graph->NewNode(simplified->NumberLessThan(), idx_phi, length);
-+    Node* branch = graph->NewNode(common->Branch(BranchHint::kTrue), cond, loop);
++    Node* cond = reversed ? graph->NewNode(simplified->NumberLessThanOrEqual(),
++                                           jsgraph_->ZeroConstant(), idx_phi)
++                          : graph->NewNode(simplified->NumberLessThan(),
++                                           idx_phi, length);
++    Node* branch =
++        graph->NewNode(common->Branch(BranchHint::kTrue), cond, loop);
 +    Node* if_true = graph->NewNode(common->IfTrue(), branch);
 +    Node* if_false = graph->NewNode(common->IfFalse(), branch);
 +
 +    Node* body_ctrl = if_true;
 +    Node* body_eff = ephi;
 +    Node* val = nullptr;
-+    if (is_double) {
-+      Node* dbranch = graph->NewNode(common->Branch(), is_double, body_ctrl);
-+      Node* dtrue = graph->NewNode(common->IfTrue(), dbranch);
-+      Node* dfalse = graph->NewNode(common->IfFalse(), dbranch);
-+      Node* dval = graph->NewNode(
-+          simplified->LoadElement(
-+              AccessBuilder::ForFixedArrayElement(PACKED_DOUBLE_ELEMENTS)),
-+          elements, idx_phi, body_eff, dtrue);
-+      ElementsKind tagged_kind =
-+          has_holey ? HOLEY_ELEMENTS
-+                    : (has_object ? PACKED_ELEMENTS : PACKED_SMI_ELEMENTS);
-+      Node* tval = graph->NewNode(
-+          simplified->LoadElement(
-+              AccessBuilder::ForFixedArrayElement(tagged_kind)),
-+          elements, idx_phi, body_eff, dfalse);
-+      body_ctrl = graph->NewNode(common->Merge(2), dtrue, dfalse);
-+      body_eff = graph->NewNode(common->EffectPhi(2), dval, tval, body_ctrl);
-+      val = graph->NewNode(
-+          common->Phi(MachineRepresentation::kTagged, 2), dval, tval, body_ctrl);
-+    } else {
-+      val = body_eff = graph->NewNode(
-+          simplified->LoadElement(AccessBuilder::ForFixedArrayElement(
-+              has_double ? PACKED_DOUBLE_ELEMENTS : single_kind)),
-+          elements, idx_phi, body_eff, body_ctrl);
-+    }
-+
 +    Node* cur_idx = idx_phi;
 +    Node* cur_acc = acc_phi;
 +    std::vector<Node*> cur_js = j_phis;
@@ -7569,33 +7654,61 @@ index 00000000..94ad5cd4
 +    std::vector<Node*> skip_effs;
 +    std::vector<Node*> skip_accs;
 +    std::vector<std::vector<Node*>> skip_js;
-+    std::vector<Node*> new_calls;
 +
-+    if (has_holey) {
-+      Node* is_hole = graph->NewNode(
-+          simplified->ReferenceEqual(), val, jsgraph_->TheHoleConstant());
-+      Node* hbranch = graph->NewNode(
-+          common->Branch(BranchHint::kFalse), is_hole, body_ctrl);
-+      Node* htrue = graph->NewNode(common->IfTrue(), hbranch);
-+      Node* hfalse = graph->NewNode(common->IfFalse(), hbranch);
-+      skip_ctrls.push_back(htrue);
-+      skip_effs.push_back(body_eff);
-+      skip_accs.push_back(cur_acc);
-+      skip_js.push_back(cur_js);
-+      body_ctrl = hfalse;
++    // Guard before merging representations so a packed double never has
++    // to be boxed merely to check a different path's tagged element.
++    auto load_double = [&](Node* ctrl) {
++      return graph->NewNode(
++          simplified->LoadElement(
++              AccessBuilder::ForFixedArrayElement(PACKED_DOUBLE_ELEMENTS)),
++          elements, idx_phi, ephi, ctrl);
++    };
++    auto load_tagged = [&](Node*& ctrl) {
++      ElementsKind kind = has_holey ? HOLEY_ELEMENTS : PACKED_ELEMENTS;
++      Node* item = graph->NewNode(
++          simplified->LoadElement(AccessBuilder::ForFixedArrayElement(kind)),
++          elements, idx_phi, ephi, ctrl);
++      // map and reverse preserve holes. filter removes them. toReversed
++      // densifies a hole to undefined, outside this numeric specialization.
++      bool densifies =
++          maybe_rev == Builtin::kArrayPrototypeToReversed && filter_count == 0;
++      if (has_holey && !densifies) {
++        Node* hole = graph->NewNode(simplified->ReferenceEqual(), item,
++                                    jsgraph_->TheHoleConstant());
++        Node* branch =
++            graph->NewNode(common->Branch(BranchHint::kFalse), hole, ctrl);
++        skip_ctrls.push_back(graph->NewNode(common->IfTrue(), branch));
++        skip_effs.push_back(item);
++        skip_accs.push_back(cur_acc);
++        skip_js.push_back(cur_js);
++        ctrl = graph->NewNode(common->IfFalse(), branch);
++      }
++      Node* checkpoint =
++          graph->NewNode(common->Checkpoint(), frame_state, item, ctrl);
++      if (has_holey && densifies) {
++        item = checkpoint = graph->NewNode(simplified->CheckNotTaggedHole(),
++                                           item, checkpoint, ctrl);
++      }
++      return graph->NewNode(simplified->CheckNumber(FeedbackSource()), item,
++                            checkpoint, ctrl);
++    };
++    if (is_double) {
++      Node* dbranch = graph->NewNode(common->Branch(), is_double, body_ctrl);
++      Node* dtrue = graph->NewNode(common->IfTrue(), dbranch);
++      Node* dfalse = graph->NewNode(common->IfFalse(), dbranch);
++      Node* dval = load_double(dtrue);
++      Node* tval = load_tagged(dfalse);
++      body_ctrl = graph->NewNode(common->Merge(2), dtrue, dfalse);
++      body_eff = graph->NewNode(common->EffectPhi(2), dval, tval, body_ctrl);
++      val = graph->NewNode(common->Phi(MachineRepresentation::kTagged, 2), dval,
++                           tval, body_ctrl);
++    } else {
++      val = body_eff =
++          has_double ? load_double(body_ctrl) : load_tagged(body_ctrl);
 +    }
 +
-+    const Operator* call2_op = javascript->Call(
-+        JSCallNode::ArityForArgc(2), CallFrequency(10.0f), FeedbackSource(),
-+        ConvertReceiverMode::kNullOrUndefined,
-+        SpeculationMode::kAllowSpeculation, CallFeedbackRelation::kUnrelated);
-+    Node* no_fv = jsgraph_->UndefinedConstant();
-+
 +    for (const auto& s : stages) {
-+      Node* res = body_eff = graph->NewNode(
-+          call2_op, s.callback, jsgraph_->UndefinedConstant(), val, cur_idx,
-+          no_fv, context, frame_state, body_eff, body_ctrl);
-+      new_calls.push_back(res);
++      Node* res = s.expression.Bind(graph, val, cur_idx);
 +      if (s.kind == Builtin::kArrayFilter) {
 +        Node* truthy = graph->NewNode(simplified->ToBoolean(), res);
 +        Node* fbranch = graph->NewNode(common->Branch(), truthy, body_ctrl);
@@ -7607,18 +7720,15 @@ index 00000000..94ad5cd4
 +        skip_js.push_back(cur_js);
 +        body_ctrl = ftrue;
 +        cur_idx = cur_js[f_idx];
-+        cur_js[f_idx] = graph->NewNode(
-+            simplified->NumberAdd(), cur_js[f_idx], jsgraph_->OneConstant());
++        cur_js[f_idx] = graph->NewNode(simplified->NumberAdd(), cur_js[f_idx],
++                                       jsgraph_->OneConstant());
 +        ++f_idx;
 +      } else {
 +        val = res;
 +      }
 +    }
 +
-+    cur_acc = body_eff = graph->NewNode(
-+        call2_op, reduce_cb, jsgraph_->UndefinedConstant(), cur_acc, val, no_fv,
-+        context, frame_state, body_eff, body_ctrl);
-+    new_calls.push_back(cur_acc);
++    cur_acc = reducer->Bind(graph, cur_acc, val);
 +
 +    Node* latch_ctrl = body_ctrl;
 +    Node* latch_eff = body_eff;
@@ -7639,8 +7749,8 @@ index 00000000..94ad5cd4
 +      std::vector<Node*> accs = skip_accs;
 +      accs.push_back(cur_acc);
 +      accs.push_back(latch_ctrl);
-+      latch_acc = graph->NewNode(
-+          common->Phi(MachineRepresentation::kTagged, n), n + 1, accs.data());
++      latch_acc = graph->NewNode(common->Phi(MachineRepresentation::kTagged, n),
++                                 n + 1, accs.data());
 +
 +      for (int f = 0; f < filter_count; ++f) {
 +        std::vector<Node*> js;
@@ -7652,9 +7762,10 @@ index 00000000..94ad5cd4
 +      }
 +    }
 +
-+    Node* next_idx = reversed
-+        ? graph->NewNode(simplified->NumberSubtract(), idx_phi, jsgraph_->OneConstant())
-+        : graph->NewNode(simplified->NumberAdd(), idx_phi, jsgraph_->OneConstant());
++    Node* next_idx = reversed ? graph->NewNode(simplified->NumberSubtract(),
++                                               idx_phi, jsgraph_->OneConstant())
++                              : graph->NewNode(simplified->NumberAdd(), idx_phi,
++                                               jsgraph_->OneConstant());
 +
 +    loop->ReplaceInput(1, latch_ctrl);
 +    ephi->ReplaceInput(1, latch_eff);
@@ -7667,32 +7778,18 @@ index 00000000..94ad5cd4
 +    // Replace reduce_node with the fused loop result.
 +    ReplaceWithValue(reduce_node, acc_phi, ephi, if_false);
 +
-+    // Bypass each intermediate stage call and any CheckMaps on it.
++    for (Node* check : checks) {
++      ReplaceWithValue(check, jsgraph_->Dead(),
++                       NodeProperties::GetEffectInput(check),
++                       NodeProperties::GetControlInput(check));
++      check->Kill();
++    }
 +    for (Node* c : intermediate_calls) {
-+      std::vector<Node*> checks;
-+      for (Edge edge : c->use_edges()) {
-+        if (NodeProperties::IsValueEdge(edge) &&
-+            edge.from()->opcode() == IrOpcode::kCheckMaps) {
-+          checks.push_back(edge.from());
-+        }
-+      }
-+      for (Node* cm : checks) {
-+        ReplaceWithValue(cm, jsgraph_->Dead(),
-+                         NodeProperties::GetEffectInput(cm),
-+                         NodeProperties::GetControlInput(cm));
-+        cm->Kill();
-+      }
 +      ReplaceWithValue(c, jsgraph_->UndefinedConstant(),
 +                       NodeProperties::GetEffectInput(c),
 +                       NodeProperties::GetControlInput(c));
 +      c->Kill();
 +    }
-+
-+    // Revisit newly created callback JSCalls so JSInlining inlines them.
-+    for (Node* cb_call : new_calls) {
-+      Revisit(cb_call);
-+    }
-+
 +    return Replace(acc_phi);
 +  }
 +};
@@ -8114,7 +8211,7 @@ index 00000000..37c4cf10
 +}  // namespace v8
 diff --git a/src/compiler/turbolight-hints.h b/src/compiler/turbolight-hints.h
 new file mode 100644
-index 00000000..ab1bfe09
+index 00000000..8dd4b6ca
 --- /dev/null
 +++ b/src/compiler/turbolight-hints.h
 @@ -0,0 +1,179 @@
@@ -8225,7 +8322,7 @@ index 00000000..ab1bfe09
 +  std::unordered_set<int> argument_literals;
 +  mutable std::unordered_map<Node*, Handle<Map>> result_maps;
 +  mutable std::unordered_set<Node*> array_iterators;
-+  mutable std::unordered_map<Node*, bool> pure_closures;
++  mutable std::unordered_set<Node*> numeric_callbacks;
 +  mutable std::unordered_map<Node*, std::unordered_map<std::string, Node*>> children;
 +  // Keyed by the validated CreateObjectLiteral bytecode offset in owner.
 +  std::unordered_map<int, ScalarCall> scalar_calls;

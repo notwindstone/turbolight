@@ -3,7 +3,6 @@ import path from "node:path";
 import ts from "typescript";
 import { createVirtualObjects } from "./virtual-objects.ts";
 import { analyzeEscapes } from "./escape.ts";
-import { analyzeClosurePurity } from "./purity.ts";
 import { builtinSummary } from "./builtins.ts";
 import { hasBody, type FunctionBody } from "./ast.ts";
 import { at, type ElementReceiverKind, type ModuleIR, type Site, type Span, type TypedArrayName, type Unit } from "./ir.ts";
@@ -374,9 +373,14 @@ export function compileUnit(input: string): Unit {
     function walk(node: ts.Node | undefined) {
       if (!node || ts.isTypeNode(node)) return;
       if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) {
-        const purity = analyzeClosurePurity(node);
-        if (purity) {
-          sites.push({ kind: "pure-closure", anchor: node.getStart(source), span: span(node), usesSecondParam: purity.usesSecondParam });
+        // Request bytecode for small callbacks. Only the backend can prove
+        // their operations are effect-free for the actual pipeline inputs.
+        if (!node.asteriskToken && !node.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) &&
+            node.parameters.length <= 2 && node.parameters.every(p =>
+              ts.isIdentifier(p.name) && !p.initializer && !p.dotDotDotToken) &&
+            (!ts.isBlock(node.body) || (node.body.statements.length === 1 &&
+              ts.isReturnStatement(at(node.body.statements, 0))))) {
+          sites.push({ kind: "numeric-callback", anchor: node.getStart(source), span: span(node) });
         }
         return;
       }

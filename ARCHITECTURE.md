@@ -564,6 +564,38 @@ and allocation-heavy workloads, pause time, throughput, locality, fragmentation
 and peak memory. Scalar replacement needs neither stable addresses nor a
 different collector.
 
+#### Numeric array pipelines
+
+In the frozen profile, TurboFan can combine a chain of `filter` and
+`map` calls, an optional reversal and a final `reduce` into one loop.
+Pass `--explain` to see `collection-fusion` with the number of stages and
+the traversal direction. A `frozen-call` message alone only identifies
+the method.
+
+The frontend's `numeric-callback` site requests bytecode for a candidate.
+The reducer reads the actual closure's bytecode and builds a straight-line
+numeric expression using TurboFan operators. Parameters and numeric
+constants are the only inputs. Comparisons can terminate a predicate.
+The initial accumulator must be a numeric constant. Reversing the traversal
+also requires that preceding callbacks ignore their index. Unsupported
+operations leave the original calls in place.
+
+The loop requires ordinary array maps, valid array species and indexed
+prototype protectors, and single-use intermediates with no surviving
+deoptimization state that needs their identity. A packed double is already
+a number. Tagged values must pass a number check before entering the
+expression. An object can invoke arbitrary code through coercion, even
+when TypeScript declares a number. On failure Ignition resumes from an
+eager checkpoint before the first eliminated call. Earlier loop iterations
+can safely repeat because they performed only numeric work.
+
+`map` and `reverse` preserve holes, `filter` compacts values, and
+`toReversed` and `toSorted` produce dense arrays. The loop skips holes
+only when the original pipeline would skip them. A hole that would reach
+`toReversed` as an explicit `undefined` causes fallback. Copying methods
+outside the fused region retain their original semantics. A mutating
+`reverse` can disappear only with its unobservable producer.
+
 ## Turboshaft optimization plan
 
 **Proposed work.** Implement LLVM-inspired optimizations in the V8 build
@@ -1228,7 +1260,14 @@ currently covers direct calls between named declarations in one module.
   application image embeds a copy.
 
 Run `"$node_bin" --test compiler/*.test.mjs` to test prediction
-collection, binding, image loading and deoptimization. Run `bash benchmarks/milestone1/compare_native.sh`
+collection, binding, image loading and deoptimization. For a separate
+differential check, run `"$node_bin" compiler/check-collections.mjs` with
+Bun installed in `tools/bun-linux-x64/`. It compares the same emitted
+JavaScript under Node and Bun with both Turbolight profiles. Each
+non-numeric input starts a fresh process so an earlier fallback cannot
+mask a later error.
+
+Run `bash benchmarks/milestone1/compare_native.sh`
 to compare the same emitted module in three fresh processes per engine.
 First-call timing covers one million loop iterations after loading. Each
 process then reports the median of seven ten-million-iteration calls. The

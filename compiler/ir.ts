@@ -23,7 +23,7 @@ export type Site = Located & { anchor: number } & (
   | { kind: "empty-array"; elementsKind: "Double" }
   | { kind: "for-of"; arrayKind: "ArrayNumber" | "ArrayAny" }
   | { kind: "call-target"; target: string }
-  | { kind: "pure-closure"; usesSecondParam: boolean }
+  | { kind: "numeric-callback" }
   | { kind: "allocation"; object: number;
       fields: (Located & { name: string; prediction: FieldRepresentation })[] }
 );
