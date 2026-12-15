@@ -1,0 +1,218 @@
+import fs from "node:fs";
+import { randomStream } from "./random.mjs";
+import { collections } from "./collections.mjs";
+
+// Singletons exercise every input on a fresh native entry. Longer batches
+// explicitly state how many initial calls must leave that entry installed.
+const independent = (inputs, nativeCount = 0) => inputs.map((input, i) => ({
+  calls: [input], nativePrefix: i < nativeCount ? 1 : 0,
+}));
+const pairs = independent([
+  "[0,-0]", "[-0,0]", "[-0,-0]", "[1,0]", "[-1,-0]", "[0.5,-2.25]",
+  "[5e-324,-5e-324]", "[1e308,1e308]", "[2147483647,1]", "[-2147483648,-1]",
+  "[4294967295,32]", "[9007199254740991,2]", '[1,"2"]', '["3",4]', "[null,1]",
+  "[false,true]", "[[],1]", "[{},1]",
+], 12);
+
+// Compose bounded numeric expressions. Parameter order and grouping matter
+// for floating-point arithmetic and for unexpected values with coercions.
+function arithmetic(seed, depth) {
+  const random = randomStream(seed, depth);
+  function pick(items) {
+    return items[Math.floor(random() * items.length)];
+  }
+  function expression(depth) {
+    if (!depth) return pick(["x", "y", "x", "y", "0.5", "-1", "0"]);
+    const op = pick(["+", "-", "*", "/", "%", ">>", ">>>", "^", "|", "&"]);
+    return `(${expression(depth - 1)} ${op} ${expression(depth - 1)})`;
+  }
+  return {
+    name: `arithmetic-${depth}`,
+    source: `export function run(x: number, y: number) {
+      return observe(${Array.from({ length: 6 }, () => expression(depth)).join(", ")});
+    }`,
+    batches: pairs,
+  };
+}
+
+// Keep the recursive group independent of observation and prevent the
+// wrapper from inlining it. Exercise both region sizes and heap fallback.
+const tree = fs.readFileSync(new URL("../../benchmarks/trees/fixture.ts", import.meta.url), "utf8");
+
+const fixtures = [
+  {
+    name: "trees",
+    source: tree.replace("export function run(", "export function total(") + `
+      export function run(depth: number, x: number) {
+        return observe(total(depth, x));
+      }`,
+    flags: ["--no-inline"],
+    marker: "closed-call=total",
+    batches: [
+      { calls: ["[0,-0]", "[8,0.01]", "[14,0.01]", "[15,0.01]", "[8,1]"], nativePrefix: 5 },
+      { calls: ['[1,"x"]'], nativePrefix: 0 },
+    ],
+  },
+  {
+    name: "transitions",
+    source: `const values = [1, 2, 3];
+    export function run(x: number) {
+      values[1] = x;
+      const result = values.map(v => v + 1).reduce((a,b) => a+b, 0);
+      return observe(result, values[0], values[1]);
+    }`,
+    marker: "collection-fusion stages=1",
+    batches: [{ calls: ["[4]", "[2.25]", '["x"]', "[6]"], nativePrefix: 2 }],
+  },
+  {
+    name: "containers",
+    source: `export function run(xs: number[], key: number) {
+      const counts = new Map<number, number>();
+      const seen = new Set<number>();
+      for (const x of xs) {
+        counts.set(x, (counts.get(x) ?? 0) + 1);
+        seen.add(x);
+      }
+      return observe(seen.size, counts.get(key), seen.has(key), counts.delete(key), counts.size);
+    }`,
+    batches: independent(["[[],0]", "[[0,-0,1],-0]", "[[2,2,4.5,2],2]", '[[1,"1"],"1"]', '[[null,null],null]'], 3),
+  },
+  {
+    name: "throws",
+    source: `export function probe(mode: number, x: number) {
+      if (mode === 0) return new Uint8Array(x).length;
+      if (mode === 1) return "key" in (x as unknown as object);
+      if (mode === 2) throw x;
+      return x;
+    }
+    export function run(mode: number, x: number) {
+      let value;
+      try {
+        value = probe(mode, x);
+      } catch (e) {
+        return e instanceof Error ? observe("error", e.name) : observe("throw", e);
+      }
+      return observe("return", value);
+    }`,
+    batches: independent(["[0,2]", "[0,-1]", "[1,null]", '[1,{"key":0}]', "[2,-0]", '[2,"x"]', '[3,"x"]'], 7),
+  },
+  {
+    name: "numbers",
+    source: `export function run(x: number, y: number) {
+      return observe(x + y, x - y, x * y, x / y, x % y, x < y, x === y,
+        Math.abs(x), Math.sqrt(y), Math.trunc(x), x >>> y, x | 0);
+    }`,
+    batches: pairs,
+  },
+  {
+    name: "aliases",
+    source: `export function point(x: number, y: number) {
+      return { position: { x, y } };
+    }
+    export function update(p: ReturnType<typeof point>) {
+      const q = p.position;
+      q.x *= q.y;
+      q.y += q.x;
+      return p;
+    }
+    export function run(x: number, y: number) {
+      const p = point(x, y);
+      const alias = p.position;
+      const result = update(p);
+      return observe(result === p, result.position === alias, alias.x, p.position.y);
+    }`,
+    batches: pairs,
+  },
+  {
+    name: "publication",
+    source: `let saved: { x: number, y: number } | undefined;
+    export function publish(p: { x: number, y: number }) {
+      saved = p;
+      p.x += 1;
+    }
+    export function run(x: number, mask: number) {
+      const p = { x, y: x * 2 };
+      if (mask & 1) publish(p);
+      p.x += p.y;
+      if (mask & 2) publish(p);
+      return observe(p.x, p === saved, saved?.x);
+    }`,
+    // Each batch is one module instance. Include both fresh and retained
+    // identities and an input that violates the numeric prediction.
+    batches: [0, 1, 2, 3].map(mask => ({
+      calls: [`[1.25,${mask}]`, "[2,0]", '["x",3]', "[4,0]"], nativePrefix: 2,
+    })),
+  },
+  {
+    name: "typed-arrays",
+    source: `export function run(i: number, x: number) {
+      const a = new Float64Array([1, 2, 3]);
+      const b = new Uint8ClampedArray(3);
+      a[i] = x;
+      b[i] = a[i] + 0.5;
+      return observe(a[i], b[i], a[0], a[1], a[2], b[0], b[1], b[2]);
+    }`,
+    batches: independent(["[0,-0]", "[1,254]", "[2,255.5]", "[-1,2]", "[3,10]",
+      "[0.5,2]", '["1",12]', '["-0",8]', '[1,"4"]', "[1,null]"], 3),
+  },
+  {
+    name: "sparse",
+    marker: "collection-fusion stages=2",
+    source: `export function run(xs: number[], mask: number) {
+      for (let i = 0; i < xs.length; ++i) {
+        if (mask & (1 << i)) delete xs[i];
+      }
+      const picked = xs.filter(x => x >= 0).map((x,i) => x*10+i).reduce((a,b) => a-b, 1);
+      const mapped = xs.map((x,i) => x+i);
+      const reversed = mapped.toReversed();
+      const sorted = mapped.toSorted((x,y) => x-y);
+      const count = xs.toReversed().reduce((a,b) => a+1, 0);
+      return observe(picked, reversed.join("/"), sorted.join("/"),
+        0 in reversed, 3 in sorted, 1 in mapped, count);
+    }`,
+    batches: independent([[1, 2, -3, 4], [0, -1, 2, 3], [1.5, 2, -3, 0], [1, "2", -3, 4]]
+      .flatMap(xs => Array.from({ length: 16 }, (_, mask) => JSON.stringify([xs, mask]))), 1),
+  },
+  {
+    name: "coercion",
+    source: `export function run(mode: number) {
+      let log = "";
+      const xs = [
+        { valueOf() {
+          log += "A";
+          if (mode === 1) xs.length = 1;
+          if (mode === 2) xs[1] = { valueOf() { log += "C"; return 100; } };
+          return 1;
+        }},
+        { valueOf() { log += "B"; return 2; } }
+      ];
+      const value = mode === 3
+        ? xs.filter(x => +x > 0).map(x => +x).reduce((a,b) => a+b, 0)
+        : xs.map(x => +x+1).reverse().reduce((a,b) => a*10+b, 0);
+      return observe(value, log, xs.length);
+    }`,
+    batches: independent(["[0]", "[1]", "[2]", "[3]"]),
+  },
+  {
+    name: "exceptions",
+    source: `export function run(stop: number) {
+      let log = "";
+      const xs = [1, 2, 3].map(n => ({ get value() {
+        log += n;
+        if (n === stop) throw new RangeError("stop");
+        return n;
+      }}));
+      try {
+        const value = xs.map(x => x.value).reduce((a,b) => a+b, 0);
+        return observe("return", value, log);
+      } catch (error) {
+        return observe("throw", (error as Error).name, log);
+      }
+    }`,
+    batches: independent(["[0]", "[1]", "[2]", "[3]"], 4),
+  },
+];
+
+export function programs(seed) {
+  return [...fixtures, ...[1, 2, 3].map(depth => arithmetic(seed, depth)), ...collections(seed)];
+}

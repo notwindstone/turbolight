@@ -2314,7 +2314,7 @@ index f59eb176..19ec6919 100644
  }
  
 diff --git a/src/compiler/js-generic-lowering.cc b/src/compiler/js-generic-lowering.cc
-index 9c7d7c3a..5829179d 100644
+index 9c7d7c3a..89150e69 100644
 --- a/src/compiler/js-generic-lowering.cc
 +++ b/src/compiler/js-generic-lowering.cc
 @@ -3,6 +3,7 @@
@@ -2373,7 +2373,18 @@ index 9c7d7c3a..5829179d 100644
    if (outer_state->opcode() != IrOpcode::kFrameState) {
      n->RemoveInput(JSLoadGlobalNode::FeedbackVectorIndex());
      node->InsertInput(zone(), 0, jsgraph()->ConstantNoHole(p.name(), broker()));
-@@ -395,6 +412,12 @@ void JSGenericLowering::LowerJSSetKeyedProperty(Node* node) {
+@@ -383,6 +400,10 @@ void JSGenericLowering::LowerJSGetIterator(Node* node) {
+   Node* call_slot =
+       jsgraph()->TaggedIndexConstant(p.callFeedback().slot.ToInt());
+   static_assert(JSGetIteratorNode::FeedbackVectorIndex() == 1);
++  if (TurbolightAot::IsEmitting()) {
++    node->ReplaceInput(JSGetIteratorNode::FeedbackVectorIndex(),
++                       jsgraph()->UndefinedConstant());
++  }
+   node->InsertInput(zone(), 1, load_slot);
+   node->InsertInput(zone(), 2, call_slot);
+ 
+@@ -395,6 +416,12 @@ void JSGenericLowering::LowerJSSetKeyedProperty(Node* node) {
    FrameState frame_state = n.frame_state();
    Node* outer_state = frame_state.outer_frame_state();
    static_assert(JSSetKeyedPropertyNode::FeedbackVectorIndex() == 3);
@@ -2386,7 +2397,7 @@ index 9c7d7c3a..5829179d 100644
    if (outer_state->opcode() != IrOpcode::kFrameState) {
      n->RemoveInput(JSSetKeyedPropertyNode::FeedbackVectorIndex());
      node->InsertInput(zone(), 3,
-@@ -445,7 +468,7 @@ void JSGenericLowering::LowerJSSetNamedProperty(Node* node) {
+@@ -445,7 +472,7 @@ void JSGenericLowering::LowerJSSetNamedProperty(Node* node) {
    FrameState frame_state = n.frame_state();
    Node* outer_state = frame_state.outer_frame_state();
    static_assert(JSSetNamedPropertyNode::FeedbackVectorIndex() == 2);
@@ -2395,7 +2406,7 @@ index 9c7d7c3a..5829179d 100644
      n->RemoveInput(JSSetNamedPropertyNode::FeedbackVectorIndex());
      node->InsertInput(zone(), 1, jsgraph()->ConstantNoHole(p.name(), broker()));
      ReplaceWithRuntimeCall(node, Runtime::kSetNamedProperty);
-@@ -483,6 +506,12 @@ void JSGenericLowering::LowerJSDefineNamedOwnProperty(Node* node) {
+@@ -483,6 +510,12 @@ void JSGenericLowering::LowerJSDefineNamedOwnProperty(Node* node) {
    FrameState frame_state = n.frame_state();
    Node* outer_state = frame_state.outer_frame_state();
    static_assert(JSDefineNamedOwnPropertyNode::FeedbackVectorIndex() == 2);
@@ -2408,7 +2419,7 @@ index 9c7d7c3a..5829179d 100644
    if (outer_state->opcode() != IrOpcode::kFrameState) {
      n->RemoveInput(JSDefineNamedOwnPropertyNode::FeedbackVectorIndex());
      node->InsertInput(zone(), 1, jsgraph()->ConstantNoHole(p.name(), broker()));
-@@ -538,6 +567,11 @@ void JSGenericLowering::LowerJSStoreInArrayLiteral(Node* node) {
+@@ -538,6 +571,11 @@ void JSGenericLowering::LowerJSStoreInArrayLiteral(Node* node) {
    JSStoreInArrayLiteralNode n(node);
    FeedbackParameter const& p = n.Parameters();
    static_assert(JSStoreInArrayLiteralNode::FeedbackVectorIndex() == 3);
@@ -2420,7 +2431,7 @@ index 9c7d7c3a..5829179d 100644
    node->InsertInput(zone(), 3,
                      jsgraph()->TaggedIndexConstant(p.feedback().index()));
    ReplaceWithBuiltinCall(node, Builtin::kStoreInArrayLiteralIC);
-@@ -751,6 +785,11 @@ void JSGenericLowering::LowerJSCreateLiteralArray(Node* node) {
+@@ -751,6 +789,11 @@ void JSGenericLowering::LowerJSCreateLiteralArray(Node* node) {
                      jsgraph()->ConstantNoHole(p.constant(), broker()));
    node->InsertInput(zone(), 3, jsgraph()->SmiConstant(p.flags()));
  
@@ -2432,7 +2443,7 @@ index 9c7d7c3a..5829179d 100644
    // Use the CreateShallowArrayLiteral builtin only for shallow boilerplates
    // without properties up to the number of elements that the stubs can handle.
    if ((p.flags() & AggregateLiteral::kIsShallow) != 0 &&
-@@ -823,6 +862,12 @@ void JSGenericLowering::LowerJSCreateLiteralObject(Node* node) {
+@@ -823,6 +866,12 @@ void JSGenericLowering::LowerJSCreateLiteralObject(Node* node) {
                      jsgraph()->ConstantNoHole(p.constant(), broker()));
    node->InsertInput(zone(), 3, jsgraph()->SmiConstant(p.flags()));
  
@@ -2445,7 +2456,7 @@ index 9c7d7c3a..5829179d 100644
    // Use the CreateShallowObjectLiteratal builtin only for shallow boilerplates
    // without elements up to the number of properties that the stubs can handle.
    if ((p.flags() & AggregateLiteral::kIsShallow) != 0 &&
-@@ -1152,7 +1197,10 @@ void JSGenericLowering::LowerJSForOfNext(Node* node) {
+@@ -1152,7 +1201,10 @@ void JSGenericLowering::LowerJSForOfNext(Node* node) {
  
    Node* call_slot = jsgraph()->SmiConstant(p.callFeedback().slot.ToInt());
    static_assert(JSForOfNextNode::FeedbackVectorIndex() == 2);
@@ -2458,7 +2469,7 @@ index 9c7d7c3a..5829179d 100644
    ReplaceWithBuiltinCall(node, Builtin::kForOfNext);
  }
 diff --git a/src/compiler/js-native-context-specialization.cc b/src/compiler/js-native-context-specialization.cc
-index 8e22134c..a726a4f7 100644
+index 8e22134c..66d79744 100644
 --- a/src/compiler/js-native-context-specialization.cc
 +++ b/src/compiler/js-native-context-specialization.cc
 @@ -4,7 +4,9 @@
@@ -2471,16 +2482,17 @@ index 8e22134c..a726a4f7 100644
  
  #include "src/api/api.h"
  #include "src/base/iterator.h"
-@@ -31,6 +33,8 @@
+@@ -31,6 +33,9 @@
  #include "src/compiler/node-properties.h"
  #include "src/compiler/property-access-builder.h"
  #include "src/compiler/simplified-operator.h"
++#include "src/compiler/turbolight-aot.h"
 +#include "src/compiler/turbolight-hints.h"
 +#include "src/compiler/turbolight-layout.h"
  #include "src/compiler/type-cache.h"
  #include "src/flags/flags.h"
  #include "src/handles/handles.h"
-@@ -84,6 +88,16 @@ JSNativeContextSpecialization::JSNativeContextSpecialization(
+@@ -84,6 +89,16 @@ JSNativeContextSpecialization::JSNativeContextSpecialization(
        type_cache_(TypeCache::Get()),
        created_strings_(zone) {}
  
@@ -2497,7 +2509,18 @@ index 8e22134c..a726a4f7 100644
  Reduction JSNativeContextSpecialization::Reduce(Node* node) {
    switch (node->opcode()) {
      case IrOpcode::kJSAdd:
-@@ -2582,10 +2596,417 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
+@@ -1919,6 +1934,10 @@ Reduction JSNativeContextSpecialization::ReduceJSLoadNamedFromSuper(
+ }
+ 
+ Reduction JSNativeContextSpecialization::ReduceJSGetIterator(Node* node) {
++  // Splitting the lookup from the call would embed the compilation feedback
++  // vector in the lazy continuation. Keep the operation intact for the
++  // feedback-free path of GetIteratorWithFeedback in deployed code.
++  if (TurbolightAot::IsEmitting()) return NoChange();
+   JSGetIteratorNode n(node);
+   GetIteratorParameters const& p = n.Parameters();
+ 
+@@ -2582,10 +2601,417 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
    }
  
    switch (feedback->kind()) {

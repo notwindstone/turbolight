@@ -1260,12 +1260,68 @@ currently covers direct calls between named declarations in one module.
   application image embeds a copy.
 
 Run `"$node_bin" --test compiler/*.test.mjs` to test prediction
-collection, binding, image loading and deoptimization. For a separate
-differential check, run `"$node_bin" compiler/check-collections.mjs` with
-Bun installed in `tools/bun-linux-x64/`. It compares the same emitted
-JavaScript under Node and Bun with both Turbolight profiles. Each
-non-numeric input starts a fresh process so an earlier fallback cannot
-mask a later error.
+collection, binding, image loading and deoptimization.
+
+### Differential testing
+
+Build the runtime and install Bun in `tools/bun-linux-x64/`. From the
+repository root, use the same Node executable as the compiler.
+
+```sh
+node_bin=tools/node-v26.15.0-linux-x64/bin/node
+"$node_bin" compiler/check-differential.mjs
+"$node_bin" compiler/check-differential.mjs --list
+"$node_bin" compiler/check-differential.mjs --case arithmetic-3 --seed 42
+```
+
+The [runner](compiler/differential/runner.mjs) builds each program with
+the frozen and compatible profiles, verifies that their emitted JavaScript
+matches and executes it in Node and Bun. A disagreement between the reference
+engines fails the check separately from a Turbolight mismatch. Seeds select
+arithmetic expressions and array inputs. The default seed is 73041.
+`compiler/check-collections.mjs` runs just the collection pipelines.
+
+Each batch starts a fresh module instance in every engine. Use singleton
+batches for independent inputs that might deoptimize. Use a sequence to
+test state retained across calls. For example, `transitions` changes the
+array element representation and reads it again after fallback. The runner
+checks that the entry starts native and records whether its native code
+remains installed after each call. This trace only describes the entry.
+Each batch specifies how many initial calls must stay native with
+`nativePrefix`. A program can require a compiler diagnostic with `marker`.
+
+Add synchronous fixtures to [programs.mjs](compiler/differential/programs.mjs).
+Each `run` returns `observe(...values)`. Select primitive results and
+observable effects explicitly, such as a getter log, alias comparison or
+array index presence. The observer distinguishes signed zero, nonfinite
+numbers and primitive types. Catch expected throws in the fixture and
+record the exception name or thrown primitive. An uncaught exception,
+compile failure, timeout or unexpected trace fails the program.
+
+On failure the runner prints a replay command and leaves the source,
+available builds and `failure.json` in a temporary directory. The report
+records the seed, versions, failing phase and available inputs, outputs
+and traces. The remaining programs still run and the command exits nonzero.
+
+#### Differential testing roadmap
+
+Extend the seeded generator from arithmetic expressions to structured
+TypeScript programs that combine branches, loops, calls and shared objects.
+Use [Fuzzilli](https://github.com/googleprojectzero/fuzzilli) as a reference
+for representing programs. Generate inputs that both satisfy and violate
+TypeScript predictions so the same program exercises native and fallback paths.
+
+For each optimization, document its semantic preconditions and test them
+individually and in combination. Use compiler diagnostics to confirm which
+optimizations ran. Add metamorphic tests that compare equivalent program
+variants with optimizations enabled and disabled, including observable
+effects such as exception order and alias identity.
+
+Run these checks continuously. When a comparison fails, automatically
+reduce the program and call sequence to a small standalone regression test
+that preserves the mismatch and the relevant optimization.
+
+### Native performance comparison
 
 Run `bash benchmarks/milestone1/compare_native.sh`
 to compare the same emitted module in three fresh processes per engine.

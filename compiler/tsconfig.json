@@ -14,6 +14,6 @@
     "verbatimModuleSyntax": true,
     "erasableSyntaxOnly": true
   },
-  "include": ["*.ts", "legacy/*.ts"],
+  "include": ["*.ts", "differential/*.ts", "legacy/*.ts"],
   "exclude": ["legacy/*_fixture.ts"]
 }

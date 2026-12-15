@@ -1728,6 +1728,42 @@ test("expanded frozen Math, String, Array, Number, and TypedArray.length builtin
   assert.equal(result.stdout, "170\n175\n");
 });
 
+test("generic for..of performs one iterator lookup and preserves throws and close", t => {
+  const source = `
+    export function run(mode: number) {
+      let log = "";
+      const iterable = {
+        get [Symbol.iterator]() {
+          log += "g";
+          if (mode === 1) throw new RangeError();
+          return function() {
+            log += "i";
+            let n = 0;
+            return {
+              next() { log += "n"; return { done: n >= 2, value: ++n }; },
+              return() { log += "r"; return { done: true, value: 0 }; }
+            };
+          };
+        }
+      };
+      try {
+        for (const x of iterable) {
+          log += x;
+          if (mode === 2) break;
+        }
+      } catch (e) { log += (e as Error).name; }
+      return log;
+    }
+  `;
+  for (const flags of [[], ["--compat"]]) {
+    const { run } = compileFixture(t, source, "--module", "run", flags);
+    const result = run("[0]", "[1]", "[2]");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "gin1n2n\ngRangeError\ngin1r\n");
+    assert.equal(result.stderr.match(/call_ns=\d+ native=1 feedback=0 unchanged=1/g)?.length, 3);
+  }
+});
+
 test("for..of on fast arrays and for..in on objects stay native and handle deopt cleanly", t => {
   const { run } = compileFixture(t, `
     export function sumOf(a: number[]): number {
