@@ -528,11 +528,12 @@ for (const abi of ["tagged", "unboxed", "pair-return", "wide", "wide-pruned", "n
         assert.doesNotMatch(leaf, /rsp|rbp/);
         assert.doesNotMatch(caller, /Map\[48\]/);
       } else if (abi === "pair-return") {
-        assert.match(leaf, /mulsd[\s\S]*xmm0,xmm8[\s\S]*xmm1,xmm9/);
-        assert.doesNotMatch(leaf, /addsd/);
+        assert.match(leaf, /mulsd xmm0,/);
+        assert.doesNotMatch(leaf, /addsd|rsp|rbp/);
         assert.match(caller, /addsd .*xmm[01],xmm[01]/);
       } else {
-        assert.match(leaf, /xmm8,xmm0[\s\S]*mulsd[\s\S]*xmm9,xmm1[\s\S]*addsd[\s\S]*xmm0,xmm8/);
+        assert.match(leaf, /mulsd[\s\S]*addsd xmm0,/);
+        assert.doesNotMatch(leaf, /rsp|rbp/);
       }
       assert.doesNotMatch(leaf, /call |push |Allocate/);
     }
@@ -613,6 +614,48 @@ test("a numeric target is captured before arguments change its export", t => {
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "5\n1\n");
   assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
+});
+
+test("compact result boundaries preserve independent subexpressions and shared inputs", async t => {
+  const { image, run, diagnostics } = compileFixture(t, `
+    export function split(left: number, right: number) {
+      return { first: (left - right) * 3 + left, second: right / (left - 2) - left };
+    }
+    export function run(left: number, right: number) {
+      const pair = split(left, right);
+      return [pair.first, pair.second, 1 / pair.second].join(",");
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /unboxed-call=split f64=2 result=f64,f64/);
+  const reference = await import(pathToFileURL(path.join(path.dirname(image), "module.mjs")).href);
+  const inputs = ["[7,3]", "[2,0]", "[2,-1]", "[0,0]", '["4",5]'];
+  const result = run(...inputs);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, inputs.map(input => reference.run(...JSON.parse(input)) + "\n").join(""));
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(match => match[1]),
+    ["1", "1", "1", "1", "0"]);
+});
+
+test("unused private results still clobber registers across live numeric calls", async t => {
+  const { image, run, diagnostics } = compileFixture(t, `
+    export function split(left: number, right: number) {
+      return { first: right - left, second: (left + 3) * (right - 7) };
+    }
+    export function run(left: number, right: number) {
+      const saved = left * right;
+      const first = split(left, right).first;
+      const second = split(right, left).second;
+      const third = split(first, second).first;
+      return (saved + first) * (second - third) + left / right;
+    }
+  `, "--module", "run", ["--explain", "--no-inline", "--no-field-pruning"]);
+  assert.equal(diagnostics.match(/unboxed-call=split f64=2 result=f64,f64/g)?.length, 3);
+  const reference = await import(pathToFileURL(path.join(path.dirname(image), "module.mjs")).href);
+  const inputs = ["[4,9]", "[-0.125,7.5]", "[2,-2]", "[3,0]"];
+  const result = run(...inputs);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, inputs.map(input => reference.run(...JSON.parse(input)) + "\n").join(""));
+  assert.equal(result.stderr.match(/call_ns=\d+ native=1 feedback=0 unchanged=1/g)?.length, inputs.length);
 });
 
 test("pair returns reconstruct both fields at a later deopt without replaying effects", t => {
@@ -1947,6 +1990,19 @@ test("fused numeric stages agree with emitted JavaScript across representations"
     ["1", "1", "1", "1", "1", "0"], result.stderr);
 });
 
+test("fusion rejects Boolean operands even when asserted to be numbers", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    export function run(xs: number[]) {
+      return xs.map(value => ((value > 0) as unknown as number) + 2)
+        .reduce((sum, value) => sum + value, 0);
+    }
+  `, "--module", "run", ["--explain"]);
+  assert.doesNotMatch(diagnostics, /collection-fusion/);
+  const result = run("[[-1,0,1,2]]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "10\n");
+});
+
 test("numeric reversal guards late failures and keeps packed doubles unboxed", t => {
   const { run, diagnostics } = compileFixture(t, `
     export function run(xs: number[]) {
@@ -2142,6 +2198,18 @@ test("closed recursive calls store doubles inline and recover on overflow", t =>
   const control = compileFixture(t, source, "--module", "run", ["--no-unboxed-calls", "--explain"]);
   assert.doesNotMatch(control.diagnostics, /closed-call=/);
   assert.match(control.run("[8,0.01]").stderr, /young_bytes=30648/);
+});
+
+test("closed comparisons normalize greater-than without reversing arithmetic", t => {
+  const { diagnostics, run } = compileFixture(t, `
+    export function run(count: number, value: number): number {
+      if (count > 0) return run(count - 1, (12 - value) / 2);
+      return value;
+    }`, "--module", "run", ["--explain"]);
+  assert.match(diagnostics, /closed-call=run functions=1 record-bytes=0/);
+  const result = run("[3,8]", "[0,5]", "[-1,7]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "3.5\n5\n7\n");
 });
 
 test("closed recursive numeric entry preserves double arithmetic", t => {

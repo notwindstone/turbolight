@@ -41,6 +41,22 @@ const tree = fs.readFileSync(new URL("../../benchmarks/trees/fixture.ts", import
 
 const fixtures = [
   {
+    name: "private-numeric-composition",
+    flags: ["--no-inline"],
+    marker: "unboxed-call=split f64=2 result=f64,f64",
+    source: `export function split(x: number, y: number) {
+      return { left: (x - y) * 2 + x, right: y / (x + 1) - y };
+    }
+    export function combine(x: number, y: number) { return x / y + y; }
+    export function run(x: number, y: number) {
+      const first = split(x, y);
+      const second = split(y, x);
+      return observe(first.left, first.right, second.left, second.right,
+        combine(first.left, second.right), combine(second.left, first.right));
+    }`,
+    batches: pairs,
+  },
+  {
     name: "computed-spread",
     source: `export function run(key: string) {
       let reads = 0;

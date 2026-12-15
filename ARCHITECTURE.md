@@ -651,6 +651,38 @@ For example, specializing a helper for a constant `debug = false` can remove
 a logging branch. Recompute the helper's escape summary after that change.
 An object that escaped only through the log call can then stay virtual.
 
+### Shared numeric specialization
+
+`turbolight-numeric.h` separates the meaning of an operation from its
+encoding and from the proof that a particular use is safe. The bytecode
+decoder preserves register/accumulator order and puts an immediate on the
+right. It expresses `>` and `>=` by swapping the inputs of `<` and `<=`,
+not by negating a comparison (which would change the result for NaN).
+The leaf reader maps the arithmetic subset of the postfix format to the
+same operations.
+
+The shared rule is deliberately narrow: two proven numbers give a pure
+numeric operation with a Number or Boolean result. A tagged value is not a
+proof of Number. Failure means **no specialization**, not that the original
+JavaScript operation necessarily has an effect. Each consumer supplies the
+proof in its own IR:
+
+* Fusion tracks the representation of each expression slot. Only predicates
+  may return a Boolean. Numeric operators cannot consume one. The loop's
+  element guards, index and accumulator establish the input facts.
+* Leaf validation propagates representations on the postfix stack. The
+  caller checks every numeric input, even when field demand removes it
+  from the private signature. Reconstruction and fusion use the same pure
+  TurboFan operators. Opaque tagged values can only be forwarded.
+* Closed groups impose Number constraints on both operands and solve them
+  together with call signatures and field layouts. Comparisons feed branches
+  directly. The x64 emitter supports neither remainder nor `<=` and declines
+  those groups before emission.
+
+This contract does not prove that a surrounding call, field read, allocation
+or store is replayable. The enclosing pass still owns those proofs, the
+guards and the bailout continuation.
+
 ### Recursive groups in Turboshaft
 
 **Plan.** Reuse the aggregate call descriptor machinery for private
@@ -977,18 +1009,38 @@ numeric inputs after argument evaluation. A failed guard resumes the original
 call in Ignition. The public function retains its normal JS calling convention
 and bytecode. A Float64 call descriptor carries the private signature through
 TurboFan and Turboshaft. The instruction selector recognizes the descriptor
-by identity within the synchronous compilation and declares the inputs,
-result and scratch registers to the register allocator.
+by identity within the synchronous compilation. It uses V8's normal call
+operand placement, with a local label as the target.
+
+Compact and aggregate site records share a typed postfix validator and one
+machine-graph compiler. Compact records encode arguments as 0–7 and omit
+result delimiters. The reader remaps arguments to the aggregate range and
+inserts explicit result boundaries. For a pair, the last point at which the
+stack contains one value ends the first expression: the second expression
+leaves that value untouched. The compact bounds and `unboxed-call`
+diagnostic describe the input format, not a separate machine-code backend.
 
 The x64 backend emits a direct relative call to an out-of-line arithmetic
 function inside the caller's instruction stream. Arguments occupy xmm0
 through xmm7 in order. A scalar returns in xmm0 and a pair returns in xmm0
-and xmm1. Registers xmm8 through xmm13 provide temporary storage as needed. V8's reserved scratch register can
-load constants. The helper uses only a return address on the stack. It
+and xmm1. V8 chooses temporaries and can leave forwarded arguments in place.
+The small arithmetic fixtures need no stack frame in the helper. A leaf
 cannot allocate, throw, call JS, reach a safepoint or deoptimize. All guards
 and deoptimization metadata belong to the caller. A value returned to JS can
 still need boxing. Extending this convention to allocating functions requires
 a frame layout, stack maps and deoptimization support.
+
+For a register-only Float64 signature, the compiler records the registers
+V8 allocated to the body **after register allocation and before assembly**.
+Assembly releases the instruction zone that owns the register sets. If no
+general registers or spill slots were allocated, the caller treats every
+allocated FP register as a fixed definition, including temporaries, unused
+results and even read-only inputs. This conservative set leaves unrelated
+loop state in registers. The x64 assembler's reserved scratch registers are
+not allocatable by the caller. Mixed signatures, stack arguments or results,
+spills, general-register use and handwritten recursive bodies retain full
+call clobbers. A new lowering with implicit writes to allocatable registers
+must account for them or use full call clobbers.
 
 Repeated calls to the same numeric declaration or a peeled copy of the
 same scalar call share a local label. Separate compiled callers can each
@@ -1005,10 +1057,9 @@ are supported. Returning an existing object, invoking a getter or reading
 captured state would require a different proof.
 
 For example, `step(x, delta)` can return
-`{ scaled: x * 0.99999, increment: delta }`. The private body evaluates both
-expressions before writing either return register, since both expressions
-may depend on the original arguments. The selector marks both registers as
-clobbered even when the caller uses only one field. The public JS entry
+`{ scaled: x * 0.99999, increment: delta }`. The machine graph computes both
+results from the original arguments. Register allocation must preserve any
+input still needed by the other result. The public JS entry
 continues to return a fresh object. Use `--explain` to check for
 `unboxed-call=step f64=2 result=f64,f64`.
 
@@ -1038,7 +1089,7 @@ The compiler host builds a machine graph for each typed helper. TurboFan
 and Turboshaft schedule it, allocate registers and emit its instructions.
 The helper has no calls, heap accesses, safepoints or exits to Ignition.
 Only relocation-free code can be embedded behind a relative call in the
-caller image. The compact ABI remains available for small numeric leaves.
+caller image. This includes small numeric leaves encoded in compact form.
 
 A single V8 call descriptor factory assigns arguments and results
 independently in field order. The first eight doubles use xmm0 through
