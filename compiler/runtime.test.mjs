@@ -10,7 +10,11 @@ const runtime = path.join(root, "v8/out/x64.release/runtime");
 
 test("runtime link excludes compiler implementations and the d8 shell", () => {
   const inputs = fs.readFileSync(path.join(runtime, "tlrun.rsp"), "utf8").split(" ");
+  assert.ok(inputs.includes("runtime/image.o"));
   assert.ok(inputs.includes("runtime/loader.o"));
+  const host = fs.readFileSync(path.join(runtime, "tlcompile.rsp"), "utf8").split(" ");
+  assert.ok(host.includes("obj/v8_compiler/turbolight-binding.o"));
+  assert.ok(host.includes("runtime/host-turbolight-emit.o"));
   for (const input of inputs) {
     assert.doesNotMatch(input, /^obj\/(?:d8|v8_compiler)\//);
     assert.doesNotMatch(input, /\/(?:optimizing-compile-dispatcher|tiering-manager|maglev|maglev-compiler|baseline-compiler|liftoff-compiler|regexp-macro-assembler-x64)\.o$/);
@@ -18,7 +22,7 @@ test("runtime link excludes compiler implementations and the d8 shell", () => {
   const linkMap = fs.readFileSync(path.join(runtime, "tlrun.map"), "utf8");
   assert.ok(linkMap.includes("TurbolightAot::Install"));
   const forbidden = [
-    "TurbolightAot::EmitAotArtifact", "TurbolightHints::", "PipelineImpl::",
+    "TurbolightAot::EmitAotArtifact", "BindTurbolightSites", "TurbolightHints::", "PipelineImpl::",
     "MaglevGraphBuilder::", "BaselineCompiler::GenerateCode",
     "TieringManager::MaybeOptimizeFrame", "LiftoffCompiler::",
     "RegExpMacroAssemblerX64::GetCode", "Shell::ExecuteSource",

@@ -1,6 +1,6 @@
 // Shared postfix ISA, object-recipe sentinels, and ABI limits for Turbolight
 // leaf functions. Must stay in sync with v8/src/compiler/turbolight-hints.h
-// and v8/src/compiler/turbolight-aot.cc (ReadSites, ReadAggregate, ReadResultTree).
+// and v8/src/compiler/turbolight-binding.cc (ReadSites, ReadLeafProgram, ReadResultTree).
 
 export const LeafOp = {
   Constant: 8,

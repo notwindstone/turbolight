@@ -896,6 +896,20 @@ multiple independent runs before drawing performance conclusions.
 
 ## Application images
 
+The V8 [site binder](v8/src/compiler/turbolight-binding.cc) reads the
+temporary site table and binds predictions to the entry and linked callees.
+The [emitter](v8/src/compiler/turbolight-emit.cc) uses those bindings for
+cold compilation, records dependencies and serializes the native section.
+Neither translation unit is linked into `tlrun`.
+
+The host and runner share the [native format](v8/src/compiler/turbolight-format.h),
+header validation and symbolic reference definitions. The
+[installer](v8/src/compiler/turbolight-install.cc) resolves references in
+the destination isolate and installs code and dependencies. Its layout
+cache spans all native sections of a module, or one standalone artifact.
+The [binary reader](v8/src/compiler/turbolight-reader.h) only tracks bytes
+and position; reading a site table or image envelope needs no isolate.
+
 The deployable file is `app.tli`. The [writer](compiler/image.ts)
 and [reader](v8/src/compiler/turbolight-aot.cc) use the eight ASCII bytes
 `TLIMG001`, `TLIMG002` or `TLIMG003` followed by six common sections.

@@ -103,7 +103,8 @@ edge(frozen_blob, ["runtime/mksnapshot-frozen", "runtime/icudtl.dat", freeze_scr
 embedded = "obj/v8_snapshot/embedded.o"
 overrides[embedded] = compile_object(embedded, "embedded", "runtime/embedded.S")
 
-loader = compile_object("obj/v8_compiler/turbolight-aot.o", "loader")
+image = compile_object("obj/v8_compiler/turbolight-aot.o", "image")
+loader = compile_object("obj/v8_compiler/turbolight-install.o", "loader")
 disabled = compile_object(base + "compiler.o", "disabled", "../../../runtime/disabled.cc")
 stub = compile_object(base + "compiler.o", "turbofan-disabled",
                       "../../src/compiler/turbofan-disabled.cc")
@@ -131,7 +132,7 @@ host_overrides = {
     for obj in [
         base + "deoptimizer.o",
         base + "runtime-compiler.o",
-        "obj/v8_compiler/turbolight-aot.o",
+        "obj/v8_compiler/turbolight-emit.o",
         "obj/v8_compiler/pipeline.o",
         "obj/v8_compiler/simplified-lowering.o",
         "obj/v8_compiler/instruction-selector.o",
@@ -156,7 +157,7 @@ def host_object(obj):
 
 
 link("d8", "runtime/tlcompile", host_object)
-link("d8", "runtime/tlrun", deployment, [loader, disabled, stub, main])
+link("d8", "runtime/tlrun", deployment, [image, loader, disabled, stub, main])
 # Only these files belong in the distribution directory.
 (dest / "dist").mkdir(exist_ok=True)
 for name in ("tlrun", "snapshot_blob.bin", "snapshot_frozen.bin", "icudtl.dat"):
