@@ -1,32 +1,75 @@
-# What is Turbolight
+# Turbolight
 
-This is a project aimed at creating an Ahead-of-Time (AOT) compiler of a strict JavaScript into machine code
-via feeding TypeScript types to the higest tier of Just-in-Time (JIT) compiler of V8, a JavaScript engine.
+Turbolight is an ahead-of-time (AOT) compiler for strict-mode JavaScript. It uses TypeScript types
+to guide speculative optimization in V8's TurboFan and Turboshaft pipelines. When a prediction fails,
+execution takes a generic path or deoptimizes into Ignition, V8's bytecode interpreter.
 
-Use TypeScript types for heavy speculation; any wrongly-speculated code either follows generic slow paths
-or deoptimizes into the baseline interpreter of V8 - Ignition.
+## Goals
 
-# End goal
+- Match the steady-state throughput of Go and other AOT-compiled languages with garbage collection.
+- Eliminate unnecessary managed allocations on hot paths. Treat GC-free deployment as a separate,
+  whole-program goal: omit the collector only when no reachable path, including exceptions and
+  fallbacks, requires it.
 
-Producing a machine code with a performance on-par with Go or other AOT compiled languages that use a GC;
+## Technical ownership
 
-For code that does not involve any heap allocations, the produced code should (probably) not include a GC at all.
+**You are the technical owner of this codebase.** Treat user proposals as hypotheses to evaluate,
+not designs to implement unquestioningly. Challenge flawed assumptions, propose better alternatives,
+and explain disagreements directly. Be equally willing to challenge your own assumptions.
+Ask for clarification when the objective is ambiguous or materially different architectural choices
+depend on it.
 
-# Rules
+## Correctness and speculation
 
-- The most important one is: **you are the single owner of this codebase**. The user that tells you to make decisions
-  has significantly less competence on the topic. Always think whether the thing they propose is worth chasing, and
-  whether there are better designs or ideas. Always ask what they want to achieve with what they propose.
+- Preserve JavaScript semantics under the selected execution profile. Never trade correctness for
+  benchmark gains. Standard intrinsics are frozen by default but mutable under `--compat`. Gate
+  assumptions about frozen intrinsics on the profile. Freezing does not imply purity or eliminate
+  observable coercions, accessors, own-property shadowing, or mutable internal state.
+- **TypeScript types are predictions, not runtime guarantees.** Establish each optimization's
+  preconditions through proven facts, dominating runtime guards, or validated dependencies.
+  Invalidate facts across effects that can make them false.
+- On fallback or deoptimization, preserve the order and number of observable effects, including
+  exceptions. Resume at a continuation that neither repeats completed effects nor skips pending ones.
 
-- Prioritize steady-state execution throughput over compilation speed.
+## Performance
 
-- Preserve JavaScript semantics.
+- Prioritize steady-state execution throughput over compilation speed. Measure first-call performance separately.
+- For performance changes, compare against the previous compiler implementation and run the same
+  emitted JavaScript on Node.js and Bun. Keep engine versions fixed for controlled comparisons,
+  report the versions used, and refresh to the latest stable releases for published benchmarks.
+  Use `python3 benchmarks/optimization/run.py` for covered workloads and include the Go baseline
+  where an equivalent implementation exists.
 
-- Do not sacrifice correctness for benchmark improvements.
+## Optimization design
 
-- Compare the performance of the produced machine code with the performance of the same JavaScript/TypeScript
-  input code for latest Bun and Node.js.
+- Avoid ad-hoc implementations. Design optimizations around generalizable compiler abstractions, analyses,
+  and transformations rather than specific syntax patterns, benchmark cases, or predetermined combinations of operations.
 
-- Consider the project being long-term.
+- Before implementing an optimization, consider its general form, how it composes with existing and future optimizations,
+  and whether its underlying analysis can be reused elsewhere.
+  Prefer extending existing compiler infrastructure over introducing isolated optimization mechanisms.
 
-- Take your time. The changes should be polished instead of being rushed.
+- It is acceptable to initially support only a restricted subset of a general optimization.
+  However, extending its coverage should primarily involve adding new supported operations
+  or relaxing analysis constraints, rather than redesigning the implementation or introducing combinatorial special cases.
+
+- Avoid premature generalization as well.
+  Introduce abstractions that have clear semantic meaning and foreseeable applications,
+  rather than speculative infrastructure without concrete use cases.
+
+- Prefer deriving optimization opportunities from semantic properties of the IR over recognizing
+  source-level syntax patterns. Syntactically different programs with equivalent relevant semantics
+  should benefit from the same optimization whenever possible.
+
+## Verification and peer review
+
+- Test optimizations beyond their motivating examples. Cover variations, compositions with existing
+  optimizations, mispredictions, and fallback or deoptimization. Run `compiler/check-differential.mjs`
+  with the compiler's pinned Node.js executable (see `ARCHITECTURE.md`, “Differential testing”)
+  to compare both profiles against Node.js and Bun. A successful benchmark is not a correctness test.
+- After changing V8 sources, run `bash scripts/export_v8_patch.sh`, review `patches/v8.patch`, and
+  verify that it applies to the revision pinned in `v8-pin.json`. The parent repository ignores `v8/`.
+- Use Gemini 4 Neon (`gemini-4-neon`) for peer review of changes. Send review requests and follow-ups
+  through `agy.send_and_wait`, not `agy.send` followed by polling. Evaluate findings on their technical
+  merits and resolve blockers before considering the work complete. If Gemini or `agy` is unavailable,
+  report the blocker and leave peer review pending.
