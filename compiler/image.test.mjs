@@ -1621,6 +1621,69 @@ function privateFixture(t, source, options = []) {
 }
 
 for (const profile of [[], ["--compat"]]) {
+  test(`private loop groups preserve order across two spans and the scalar tail ${profile}`, t => {
+    const { diagnostics, run } = privateFixture(t, `
+      export function run(n: number, x: number) {
+        const Left = Float64Array;
+        const Right = Float64Array;
+        const left = new Left(n);
+        const right = new Right(n);
+        for (let i = 0; i < n; ++i) {
+          left[i] = i * x;
+          right[i] = left[i] + x;
+          left[i] = right[i] - i;
+        }
+        let sum = 0;
+        for (let i = 0; i < n; ++i) sum += left[i] * right[i];
+        return sum;
+      }
+    `, profile);
+    assert.match(diagnostics, /typed-memory storage=private accesses=5 disjoint=5 same-iteration=7/);
+    assert.equal(diagnostics.match(/private-loop lanes=2/g)?.length, 1);
+    const result = run("[0,2]", "[1,2]", "[2,2]", "[3,2]", "[8,2]", "[9,2]", '[3,"2"]');
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "0\n4\n16\n40\n480\n660\n2146\n");
+    assert.equal(result.stderr.match(/buffers=2 restarts=0/g)?.length, 6);
+  });
+}
+
+test("private loop groups handle a partial fill and restart after the tail", t => {
+  const { diagnostics, run } = privateFixture(t, `
+    export function run(n: number, limit: number) {
+      const values = new Float64Array(n);
+      for (let i = 3; i < n; ++i) values[i] = i / 2;
+      let total = 0;
+      for (let j = 0; j < limit; ++j) total += values[j];
+      return total;
+    }
+  `);
+  assert.match(diagnostics, /private-loop lanes=2/);
+  assert.match(diagnostics, /private-buffer zero=required/);
+  const result = run("[0,0]", "[2,2]", "[3,3]", "[4,4]", "[7,7]", "[8,8]", "[7,8]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "0\n0\n0\n1.5\n9\n12.5\nNaN\n");
+  assert.match(result.stderr, /buffers=0 restarts=1 zeroed=56/);
+});
+
+test("private loop groups decline a loop-carried scalar value", t => {
+  const { diagnostics, run } = privateFixture(t, `
+    export function run(n: number, x: number) {
+      const values = new Float64Array(n);
+      let total = x;
+      for (let i = 0; i < n; ++i) {
+        values[i] = total;
+        total = values[i] * 0.5;
+      }
+      return total;
+    }
+  `);
+  assert.doesNotMatch(diagnostics, /private-loop lanes=/);
+  const result = run("[0,8]", "[3,8]", "[4,8]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "8\n1\n0.5\n");
+});
+
+for (const profile of [[], ["--compat"]]) {
   test(`private buffer capacity and disabled region ${profile}`, t => {
     const source = fs.readFileSync(path.join(root, "benchmarks/arrays/fixture.ts"), "utf8");
     const { run, image, diagnostics } = privateFixture(t, source, profile);

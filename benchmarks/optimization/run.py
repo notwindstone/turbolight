@@ -1,5 +1,6 @@
 """Compare Turbolight, Go, Node and Bun on equivalent workloads."""
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -42,6 +43,7 @@ CONFIGS = {
 KERNELS = ["array-alloc", "array-touch", "array-reuse", "array-fill", "array-sum", "array-copy",
            "array-reuse-zero", "array-mirror", "array-private-reverse", "array-private-partial",
            "array-private-f32", "array-private-i16", "array-private-pair", "array-private-publish",
+           "array-private-update",
            "array-scale", "array-add", "array-dot", "array-stride", "array-interleave",
            "array-backward", "array-rows", "array-f32", "array-mixed", "array-clamp", "matrix-kernel"]
 CHECKSUM = {"array-fill", "array-copy", "array-scale", "array-add", "array-interleave",
@@ -254,11 +256,18 @@ if __name__ == "__main__":
     parser.add_argument("fixtures", nargs="*", help=", ".join(choices))
     parser.add_argument("--diagnostics", action="store_true", help="Run kernels and the tree depth sweep")
     parser.add_argument("--d8", action="store_true", help="Include the checkout's V8 shell")
+    parser.add_argument("--previous-host", type=Path,
+                        help="Also compile with a saved tlcompile compatible with this frontend and runtime")
     parser.add_argument("--private-buffers", action="store_true", help="Compare default with private buffers disabled")
     parser.add_argument("--perf", type=Path, help="Save separate whole-process perf stat runs in a new directory")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--json", type=Path, help="Record each process and its individual calls")
     args = parser.parse_args()
+    if args.previous_host:
+        previous = args.previous_host.resolve()
+        if not previous.is_file() or not os.access(previous, os.X_OK):
+            parser.error("--previous-host must name an executable tlcompile")
+        CONFIGS["previous"] = ["--host", str(previous)]
     if args.private_buffers:
         CONFIGS["managed-buffers"] = ["--no-private-buffers"]
         CONFIGS["zeroed-buffers"] = ["--keep-buffer-zeroing"]
@@ -273,6 +282,13 @@ if __name__ == "__main__":
         args.perf.mkdir()
     versions = {"Node": execute(NODE, "-v").stdout.strip(), "Bun": execute(BUN, "-v").stdout.strip(),
                 "Go": execute("go", "version").stdout.strip()}
+    if args.previous_host:
+        for key, host in [("previous", previous), ("default", RUNNER.parent.parent / "tlcompile")]:
+            digest = hashlib.sha256()
+            with host.open("rb") as binary:
+                for chunk in iter(lambda: binary.read(1 << 20), b""):
+                    digest.update(chunk)
+            versions[f"{key}_host_sha256"] = digest.hexdigest()
     if args.d8:
         versions["d8"] = execute(D8, "--version").stdout.strip()
     cpu = next(line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()

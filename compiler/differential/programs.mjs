@@ -75,6 +75,23 @@ const fixtures = [
     ],
   })),
   {
+    name: "private-grouped-arithmetic",
+    marker: "private-loop lanes=2",
+    source: `export function run(n: number, x: number, limit: number) {
+      const values = new Float64Array(n);
+      for (let i = 0; i < n; ++i) values[i] = i / x;
+      for (let i = 0; i < n; ++i) values[i] = (values[i] - x) * x + 1;
+      let total = 0;
+      for (let i = 0; i < limit; ++i) total += values[i];
+      return total;
+    }`,
+    batches: [
+      { calls: ["[0,0,0]", "[1,2,1]", "[2,3,2]", "[3,-1,3]", "[6,0.1,6]",
+                "[7,-0,7]", "[9,1e308,8]", "[32,1e-300,31]"], nativePrefix: 8 },
+      ...independent(["[7,2,8]", "[8,2,2.5]", '[7,"2",7]', "[5,null,5]"]),
+    ],
+  },
+  {
     name: "private-managed-continuation",
     flags: ["--no-inline", "--no-scalar-calls"],
     marker: "continuations=1",

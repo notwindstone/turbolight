@@ -948,10 +948,10 @@ which bytes to copy at each exit. Retain restart for closed loops until
 measurements justify that separate mechanism.
 
 **Loop memory dependencies (6.4a.1).** `--explain` reports `typed-memory`
-for the private and managed versions separately. This analysis does not
-change execution. Collect the view, base, external pointer, element width,
-index and read/write mode of each access in the scalar loop plan. Compare
-each pair involving a write, including a store with itself across iterations.
+for the private and managed versions separately. Collect the view, base,
+external pointer, element width, index and read/write mode of each access
+in the scalar loop plan. Compare each pair involving a write, including a
+store with itself across iterations.
 Read-only pairs impose no ordering here.
 
 Distinct guarded private spans are disjoint. Different managed base or
@@ -975,6 +975,24 @@ These are address relationships, not permission to reorder operations.
 They do not establish non-shared storage, handle effects or prove reduction
 legality. Before SIMD, runtime range checks must establish disjointness for
 uncertain origins or retain scalar execution.
+
+**Grouping private iterations (6.4a.3).** The private reducer uses these
+relationships to schedule two scalar iterations together. It requires a
+bounded unit-step loop with direct Float64 accesses, at least one store
+and no loop phi except the counter. Each store must use supported numeric
+operations or loop invariants. A carried, unknown or potentially aliasing
+pair blocks grouping. A store's self-pair proves that distinct iterations
+write distinct elements. For a same-iteration pair of different accesses,
+emit both lanes of the earlier operation before either lane of the later
+one. This preserves store and load order within each iteration.
+
+After the existing constructor, input, capacity and length guards, start
+at the original loop's forward counter, which may already account for a
+peeled iteration. Enter a group only if its second index is below the
+guarded length. Poll once per group and restart in managed code on an
+interrupt. Pass the first unprocessed counter to the original scalar loop
+for zero or one remaining iteration. Reductions retain their scalar order.
+`--explain` reports `private-loop lanes=2` for each emitted group loop.
 
 | Technique | Purpose in Turboshaft |
 | --- | --- |

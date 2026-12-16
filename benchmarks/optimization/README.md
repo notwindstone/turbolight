@@ -48,11 +48,18 @@ It builds each program in a temporary directory.
 | ordinary | Turbolight with `--no-inline --no-scalar-calls` |
 | private | Turbolight with `--no-inline`. Helpers can receive separate field values. |
 | default | Turbolight with its usual optimizations, including inlining |
+| previous | `--previous-host PATH` adds a saved `tlcompile` with default options. |
 | managed-buffers | Added by `--private-buffers`: compile with `--no-private-buffers` to compare with the enabled default in the same run. |
 | zeroed-buffers | Also added by `--private-buffers`: use `--keep-buffer-zeroing` to isolate the benefit of omitting initialization. |
 | Go | Standard `go build` |
 | Go-noinline | `go build -gcflags=-l` disables inlining in the test package. |
 | Node, Bun | Both engines execute the JavaScript from the ordinary build. |
+
+For a host-only comparison, save the previous `tlcompile` alongside its
+`icudtl.dat`, `snapshot_blob.bin` and `snapshot_frozen.bin` before rebuilding.
+Pass the saved executable to `--previous-host`. Both versions use the current
+frontend, runtime and inline-count expectations, so use compatible builds.
+The JSON records SHA-256 digests for both executables.
 
 The publication test also measures [Go-explicit](../publication/explicit/fixture.go).
 This version creates a point only when a call can save it.
@@ -117,6 +124,7 @@ CPU, OS, and the interquartile range of process medians for multiple rounds.
 | `array-private-i16` | Narrow indices to signed 16-bit integers and widen for a scaled sum. |
 | `array-private-pair` | Resolve both constructors first, then fill and reduce distinct Float32 and Float64 buffers. |
 | `array-private-publish` | Publish the scalar reduction to a module binding after the temporary view dies. |
+| `array-private-update` | Fill a private Float64 buffer, evaluate a quadratic in place and sum in order. |
 | `array-fill`, `array-copy`, `array-scale`, `array-add` | Write one output stream from the index, one input, one scaled input, or two inputs. |
 | `array-f32`, `array-mixed`, `array-clamp` | Scale Float32 into Float32, Int16 into Uint32, or Uint16 into Uint8Clamped, respectively. |
 | `array-sum`, `array-dot` | Ordered reduction of one input or the products of two inputs. |
