@@ -4,6 +4,44 @@ For the seven-round baseline at `9538dd4`, including typed-array kernels
 and a recursive depth sweep, see [Performance diagnostics](BASELINE.md).
 The historical experiments below use earlier compiler revisions.
 
+## Private storage baseline (6.3f.1)
+
+16 December 2026, compiler `e61ff60` with new trace counters and fixtures,
+no code generation changes. Linux x64, Ryzen 9 5950X, V8 `085d36ab`,
+Node.js 26.15.0, Bun 1.4.5 and Go 1.26.8.
+
+```sh
+python3 benchmarks/optimization/run.py arrays array-reuse array-reuse-zero array-mirror array-alloc array-touch --rounds 7 --json /tmp/storage.json
+```
+
+Seven-process medians in ms. First is Turbolight at 32,768 elements;
+steady columns use 262,144 elements, 24 warm-ups and seven timed calls.
+Results matched across engines. Faults and peak RSS cover the whole
+Turbolight process. Code is the frozen `run` instruction size in bytes
+from a separate AOT trace (see [graph investigation](../../ARCHITECTURE.md#turboshaft-optimization-plan)).
+
+| Workload | First | Steady | Go | Node | Bun | Minor faults | RSS MiB | Code |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| arrays | 0.206 | 1.248 | 0.426 | 1.340 | 0.456 | 17,046 | 77.7 | 2,188 |
+| array-reuse | 0.175 | 0.278 | 0.330 | 0.305 | 0.389 | 1,617 | 17.5 | 2,224 |
+| array-reuse-zero | 0.171 | 0.311 | 0.454 | 0.362 | 0.417 | 1,616 | 17.4 | 2,284 |
+| array-mirror | 0.222 | 1.370 | 0.425 | 1.599 | 0.692 | 17,044 | 77.8 | 2,580 |
+| array-alloc | 0.068 | 0.398 | 0.079 | 0.006 | 0.271 | 7,105 | 39.0 | 628 |
+| array-touch | 0.197 | 1.095 | 0.105 | 1.121 | 0.114 | 17,052 | 77.7 | 1,592 |
+
+Across all full-size calls, Turbolight's net ArrayBuffer accounting grew
+by exactly 2 MiB per call for the four fresh workloads and zero for both
+reuse controls. The separate 1,000-element young-generation probe reported
+124 bytes for `arrays` versus 12 for `array-reuse`, excluding backing stores.
+The two publishing controls have the same accounting growth but very
+different page faults. Assigned bytes are not resident bytes.
+
+Explicitly clearing the active prefix before overwriting it added 0.033 ms
+to the reuse median, far less than the 0.970 ms fresh/reuse gap. This
+supports trying reuse with mandatory zeroing first. It does not isolate
+the cost of zeroing in a future private path: the control calls `fill`,
+uses a module binding and touches already reused pages.
+
 ## Numeric views
 
 Controlled comparison against `d05beff` on 16 December 2026, Linux x64,

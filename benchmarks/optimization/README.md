@@ -106,6 +106,8 @@ CPU, OS, and the interquartile range of process medians for multiple rounds.
 | `array-alloc` | Publish a fresh zeroed array and read its length and last element. No bulk writes. |
 | `array-touch` | Also write one double every 4 KiB to include first-write costs. |
 | `array-reuse` | Run both `arrays` loops on the same preallocated buffer. |
+| `array-reuse-zero` | Explicitly zero the active prefix of the reused buffer before overwriting it. |
+| `array-mirror` | Fill a fresh array, then multiply opposite ends in an ordered reduction. |
 | `array-fill`, `array-copy`, `array-scale`, `array-add` | Write one output stream from the index, one input, one scaled input, or two inputs. |
 | `array-f32`, `array-mixed`, `array-clamp` | Scale Float32 into Float32, Int16 into Uint32, or Uint16 into Uint8Clamped, respectively. |
 | `array-sum`, `array-dot` | Ordered reduction of one input or the products of two inputs. |
@@ -180,3 +182,9 @@ validation, tracing, GC and shutdown. They are **not** per-loop counts.
   value unknown. The counter excludes external storage such as array buffers.
   Do not compare it directly with the Go byte count. `young_samples` records
   the same counter for every timed-process call, with `null` for unknown.
+- **ArrayBuffer accounting** is separate from the young-generation probe.
+  `array_buffer_samples` contains one `[before, after]` pair in bytes per
+  timed-process call when the runner supports it. `tlrun --trace` samples
+  V8's ArrayBuffer sweeper outside the timer. The difference is a net change,
+  not cumulative allocations or physical residency: reclamation can offset
+  growth, and unreachable buffers can remain accounted until swept.

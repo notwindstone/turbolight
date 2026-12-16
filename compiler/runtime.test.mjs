@@ -67,6 +67,7 @@ test("relocated runtime handles dynamic JS, native entry and sustained fallback"
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, expected);
   assert.match(result.stderr, /load_us=\d+ native=1/);
+  assert.equal(result.stderr.match(/array_buffer_before=\d+ array_buffer_after=\d+/g)?.length, calls.length);
   const states = Array.from(result.stderr.matchAll(
     /call_ns=\d+ native=(\d) feedback=0 unchanged=1/g), m => m[1]);
   assert.deepEqual(states, ["1", "0", "0", "0"]);

@@ -804,11 +804,29 @@ then fit nonnegative Int32, even when the last index is `INT32_MAX`. This
 conservative check can decline a valid negative offset. More complex affine
 expressions keep the two-endpoint proof. See [measurements](benchmarks/optimization/RESULTS.md#nested-loop-guards).
 
-**Next steps.** After scalar versioning (6.3b), affine and descending
-indices (6.3c), nested guards (6.3d) and numeric views (6.3e), investigate
-private typed-array allocation and initialization (6.3f). Prove that no
-read can observe uninitialized bytes, including on fallback. Before SIMD,
-derive byte-range and cross-iteration dependencies (6.4a).
+**Private typed-array investigation (6.3f.1).** On the pinned AOT host,
+`arrays`, `array-mirror`, `array-alloc`, `array-touch` and `matrix` all
+use `LoadGlobalNoFeedback` followed by the generic `Construct` builtin
+in both profiles. Looking only for `CreateTypedArray` would miss them.
+To reproduce, use `compiler/compile.mjs --host` with a wrapper that runs
+`tlcompile --trace-turbo --trace-turbo-filter=run --trace-turbo-path=DIR`
+followed by the original arguments. Use a separate directory per build.
+Inspect `V8.TFTurboshaftBuildGraph` and its Properties before loop versioning.
+
+In `arrays` the global lookup result supplies both target and new target.
+The construct call's `DidntThrow` result feeds frame states, map checks,
+metadata loads and typed element operations. Both loops have a peeled first
+iteration with its own element access and interrupt check. Both residual
+loops qualify for scalar versioning. The empty and nonempty paths have
+separate returns, and the latter boxes the sum after the loop.
+
+**Next steps.** Classify the construction and its uses before changing
+execution. Preserve the global lookup and argument effects exactly once;
+check the actual target against the intrinsic before bypassing construction.
+A later result map check cannot establish constructor identity. Account for
+peeled operations, frame states and interrupt exits in the lifetime proof.
+Prove that no read can observe uninitialized bytes, including on fallback.
+Before SIMD, derive byte-range and cross-iteration dependencies (6.4a).
 
 | Technique | Purpose in Turboshaft |
 | --- | --- |

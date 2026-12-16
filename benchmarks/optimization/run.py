@@ -40,6 +40,7 @@ CONFIGS = {
     "no-unboxed": ["--no-unboxed-calls"],
 }
 KERNELS = ["array-alloc", "array-touch", "array-reuse", "array-fill", "array-sum", "array-copy",
+           "array-reuse-zero", "array-mirror",
            "array-scale", "array-add", "array-dot", "array-stride", "array-interleave",
            "array-backward", "array-rows", "array-f32", "array-mixed", "array-clamp", "matrix-kernel"]
 CHECKSUM = {"array-fill", "array-copy", "array-scale", "array-add", "array-interleave",
@@ -158,6 +159,11 @@ def invoke(name, directory, label, calls, probe=False):
         values = list(map(float, proc.stdout.splitlines()))
         record["young_samples"] = [int(value) if value.isdecimal() else None
                                    for value in re.findall(r"young_bytes=(\w+)", proc.stderr)]
+        buffers = re.findall(r"array_buffer_before=(\d+) array_buffer_after=(\d+)", proc.stderr)
+        if buffers:
+            if len(buffers) != len(calls):
+                raise RuntimeError(f"Incomplete ArrayBuffer samples for {name}/{label}")
+            record["array_buffer_samples"] = [[int(before), int(after)] for before, after in buffers]
         regions = [dict((key, int(value)) for key, value in re.findall(r"(\w+)=(-?\d+)", line))
                    for line in proc.stderr.splitlines() if line.startswith("region_reserved=")]
         if regions:

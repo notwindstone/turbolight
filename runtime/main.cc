@@ -1,5 +1,6 @@
 // Standalone image runner. No shell, flags from argv, or compiler entrypoints.
 #include <chrono>
+#include <cinttypes>
 #include <cstdlib>
 #include <cstdio>
 #include <filesystem>
@@ -11,6 +12,7 @@
 #include "include/v8.h"
 #include "src/compiler/turbolight-module.h"
 #include "src/compiler/turbolight-region.h"
+#include "src/heap/array-buffer-sweeper.h"
 #include "src/heap/heap.h"
 #include "src/objects/deoptimization-data-inl.h"
 #include "src/objects/bytecode-array-inl.h"
@@ -152,6 +154,8 @@ bool Run(Local<Context> context, int argc, char** argv, bool trace,
     auto epoch = engine->heap()->gc_count();
     auto top = trace ? area.top() : 0;
     auto limit = trace ? area.limit() : 0;
+    auto* buffers = engine->heap()->array_buffer_sweeper();
+    auto buffer_bytes = trace ? buffers->GetBytes() : 0;
     storage.Reset();
     auto before = Clock::now();
     if (!entry->Call(context, instance, static_cast<int>(values.size()),
@@ -174,6 +178,8 @@ bool Run(Local<Context> context, int argc, char** argv, bool trace,
     if (trace) {
       auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
           Clock::now() - before).count();
+      std::fprintf(stderr, "array_buffer_before=%" PRIu64 " array_buffer_after=%" PRIu64 "\n",
+                   buffer_bytes, buffers->GetBytes());
       storage.Report();
       if (top && limit == area.limit() && area.top() >= top &&
           engine->heap()->gc_count() == epoch) {
