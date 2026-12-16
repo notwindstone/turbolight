@@ -4,6 +4,27 @@ For the seven-round baseline at `9538dd4`, including typed-array kernels
 and a recursive depth sweep, see [Performance diagnostics](BASELINE.md).
 The historical experiments below use earlier compiler revisions.
 
+## Managed continuations (6.3f.6a)
+
+Seven rounds on 16 December 2026, Linux x64, Ryzen 9 5950X, V8 `085d36ab`,
+Node.js 26.15.0, Bun 1.4.5, Go 1.26.8. The runner included the saved
+`658f580` compiler. First (32,768 elements) and steady (262,144 elements)
+show prior → new process medians in ms. Other columns show steady ms.
+All outputs agreed. Zeroed forces clearing; managed disables private buffers.
+
+```sh
+python3 benchmarks/optimization/run.py array-private-publish arrays --private-buffers --rounds 7
+```
+
+| Workload | First | Steady | Zeroed | Managed | Go | Node | Bun |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| array-private-publish | 0.217 → 0.158 | 1.260 → 0.281 | 0.359 | 1.223 | 0.437 | 1.261 | 0.437 |
+| arrays | 0.165 → 0.159 | 0.275 → 0.282 | 0.354 | 1.226 | 0.500 | 1.237 | 0.444 |
+
+Publishing the scalar result no longer forces a managed allocation for the
+temporary view. The already-private control was slightly slower at steady
+state. These results do not measure reconstruction of a live view.
+
 ## Multiple private buffers (6.3f.5b)
 
 Seven rounds on 16 December 2026, Linux x64, Ryzen 9 5950X, V8 `085d36ab`,

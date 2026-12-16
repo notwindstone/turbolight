@@ -926,7 +926,28 @@ separately, ignoring reads of disjoint spans but not reads of the view being
 initialized. The trace counts completed buffers, not groups; each restart
 counts once. This does not support shared backing stores or nested owners.
 
-**Next steps.** Evaluate deoptimization materialization for live views.
+**Managed continuation after last use (6.3f.6a).** The private interval
+can end before a call or store. Choose at most one loop-free suffix whose
+entry dominates every block in it, with only forward jumps into the entry
+and no successor outside the suffix. Check every incoming data edge,
+including phi operands and frame-state inputs. Allow pre-construction
+values, constants and untagged Word32, Float32 or Float64 results. Reject
+frame states created inside private work, tagged views and raw pointers.
+The view and pointer use checks still apply to the entire graph.
+
+Leave this suffix out of the clone. Private completion and the original
+managed path both jump to the same continuation. Count the private buffers
+on that edge, before any effect, throw or deoptimization. V8 merges scalar
+results and handles the original continuation's calls, exception paths and
+frame states normally. No restart edge leaves the continuation.
+
+This does not reconstruct a live view. A call followed by another use of
+the view still needs managed storage. Mid-loop materialization would need
+a deoptimizer-visible owner, alias-preserving reconstruction and proof of
+which bytes to copy at each exit. Retain restart for closed loops until
+measurements justify that separate mechanism.
+
+**Next steps.**
 Before SIMD, derive byte-range and cross-iteration dependencies (6.4a).
 
 | Technique | Purpose in Turboshaft |

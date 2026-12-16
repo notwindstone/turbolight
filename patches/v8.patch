@@ -4513,10 +4513,10 @@ index 00000000..2cecbbcc
 +#endif
 diff --git a/src/compiler/turbolight-buffers.h b/src/compiler/turbolight-buffers.h
 new file mode 100644
-index 00000000..74cf1539
+index 00000000..664e0991
 --- /dev/null
 +++ b/src/compiler/turbolight-buffers.h
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,364 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_BUFFERS_H_
 +#define V8_COMPILER_TURBOLIGHT_BUFFERS_H_
 +
@@ -4645,6 +4645,42 @@ index 00000000..74cf1539
 +template <typename LoopPlan>
 +struct TurbolightPrivateRegion {
 +  std::vector<TurbolightBufferCandidate> buffers;
++  const Block* continuation = nullptr;
++
++  bool IsContinuation(const Block* block) const {
++    return continuation && block->IsDominatedBy(continuation);
++  }
++
++  static bool CanResume(const Graph& graph, const Block& entry, OpIndex first_call) {
++    if (entry.begin() <= first_call || entry.IsLoop()) return false;
++    for (auto* pred = entry.LastPredecessor(); pred; pred = pred->NeighboringPredecessor()) {
++      auto* jump = pred->LastOperation(graph).TryCast<GotoOp>();
++      if (!jump || jump->is_backedge || jump->destination != &entry) return false;
++    }
++    bool effect = false;
++    for (const Block& block : graph.blocks()) {
++      if (!block.IsDominatedBy(&entry)) continue;
++      if (block.IsLoop()) return false;
++      for (const Block* next : SuccessorBlocks(block.LastOperation(graph))) {
++        if (!next->IsDominatedBy(&entry)) return false;
++      }
++      for (OpIndex id : graph.OperationIndices(block)) {
++        const auto& op = graph.Get(id);
++        if (op.Is<CallOp>() || op.Is<StoreOp>()) effect = true;
++        for (OpIndex input : op.inputs()) {
++          if (input < first_call || graph.Get(graph.BlockOf(input)).IsDominatedBy(&entry)) continue;
++          const auto& producer = graph.Get(input);
++          if (producer.Is<ConstantOp>()) continue;
++          if (producer.Is<FrameStateOp>()) return false;
++          auto reps = producer.outputs_rep();
++          if (reps.size() != 1 || (reps[0] != RegisterRepresentation::Float64() &&
++                                   reps[0] != RegisterRepresentation::Float32() &&
++                                   reps[0] != RegisterRepresentation::Word32())) return false;
++        }
++      }
++    }
++    return effect;
++  }
 +
 +  bool Owns(OpIndex view) const {
 +    return std::any_of(buffers.begin(), buffers.end(),
@@ -4668,6 +4704,12 @@ index 00000000..74cf1539
 +    if (graph.block_count() > 64) return "size";
 +    buffers.push_back(buffer);
 +    for (const Block& block : graph.blocks()) {
++      if (IsContinuation(&block)) continue;
++      if (!continuation && !loops.empty() && CanResume(graph, block, result.throwing_operation())) {
++        continuation = &block;
++        ++exits;
++        continue;
++      }
 +      if (block.IsLoop()) {
 +        if (!loops.emplace_back().Analyze(graph, &block, block.LastPredecessor())) {
 +          return "loop";
@@ -4827,7 +4869,8 @@ index 00000000..74cf1539
 +        std::cerr << " region=reject reason=" << reason;
 +      } else {
 +        std::cerr << " region=restart-candidate loops=" << region.loops.size()
-+                  << " polls=" << region.polls << " exits=" << region.exits;
++                  << " polls=" << region.polls << " exits=" << region.exits
++                  << " continuations=" << (region.continuation ? 1 : 0);
 +      }
 +    }
 +    std::cerr << '\n';
@@ -10369,10 +10412,10 @@ index 00000000..6da80582
 +#endif
 diff --git a/src/compiler/turbolight-private.h b/src/compiler/turbolight-private.h
 new file mode 100644
-index 00000000..ae97e44e
+index 00000000..71c9b2f9
 --- /dev/null
 +++ b/src/compiler/turbolight-private.h
-@@ -0,0 +1,343 @@
+@@ -0,0 +1,348 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_PRIVATE_H_
 +#define V8_COMPILER_TURBOLIGHT_PRIVATE_H_
 +
@@ -10433,7 +10476,9 @@ index 00000000..ae97e44e
 +    if (candidate->rejection || plan_.Analyze(graph, *candidate, __ data()->broker(),
 +                                               uses, entry->destination)) return;
 +    for (const Block& block : graph.blocks()) {
-+      if (&block != &graph.StartBlock()) blocks_.push_back(&block);
++      if (&block != &graph.StartBlock() && !plan_.IsContinuation(&block)) {
++        blocks_.push_back(&block);
++      }
 +    }
 +    if (blocks_.empty() || blocks_.front() != entry->destination) return;
 +    size_ = candidate->length;
@@ -10485,6 +10530,9 @@ index 00000000..ae97e44e
 +
 +  V<None> REDUCE_INPUT_GRAPH(Goto)(OpIndex id, const GotoOp& op) {
 +    if (fast_ && !op.is_backedge) {
++      if (plan_.IsContinuation(op.destination)) {
++        Increment(offsetof(Region, buffers), static_cast<uint32_t>(spans_.size()));
++      }
 +      if (auto found = bounded_.find(op.destination); found != bounded_.end()) {
 +        for (auto [index, bound] : found->second->bounds) {
 +          DCHECK_EQ(index, found->second->counter);

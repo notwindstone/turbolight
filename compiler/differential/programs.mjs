@@ -65,7 +65,7 @@ const tree = fs.readFileSync(new URL("../../benchmarks/trees/fixture.ts", import
 
 const fixtures = [
   ...["arrays", "array-private-reverse", "array-private-partial", "array-mirror", "array-private-f32",
-      "array-private-pair"].map(name => ({
+      "array-private-pair", "array-private-publish"].map(name => ({
     name: `initialization-${name}`,
     marker: `private-buffer zero=${name === "array-private-partial" ? "required" : "elided"}`,
     source: fs.readFileSync(new URL(`../../benchmarks/${name}/fixture.ts`, import.meta.url), "utf8"),
@@ -74,6 +74,32 @@ const fixtures = [
       ...independent(["[3.5,2]", '["4",1]', '[4,"2"]', "[null,1]", "[-0,1]", "[4,null]"]),
     ],
   })),
+  {
+    name: "private-managed-continuation",
+    flags: ["--no-inline", "--no-scalar-calls"],
+    marker: "continuations=1",
+    source: `let calls = 0;
+    function finish(total: number, fail: boolean) {
+      ++calls;
+      if (fail) throw total;
+      return total + calls;
+    }
+    export function run(n: number, scale: number, fail: boolean) {
+      const values = new Float64Array(n);
+      for (let index = 0; index < n; ++index) values[index] = index;
+      let total = 0;
+      for (let index = 0; index < n; ++index) total += values[index];
+      try {
+        return finish(total, fail) * scale;
+      } catch (error) {
+        return observe(error, calls);
+      }
+    }`,
+    batches: [
+      { calls: ["[0,2,false]", "[7,-1,false]", "[9,1,true]", "[5,2,false]"], nativePrefix: 2 },
+      ...independent(['[4,"3",false]', "[3.5,2,true]", '["4",1,false]']),
+    ],
+  },
   {
     name: "private-independent-clearing",
     marker: "private-buffer zero=required",

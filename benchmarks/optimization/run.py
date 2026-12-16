@@ -41,7 +41,7 @@ CONFIGS = {
 }
 KERNELS = ["array-alloc", "array-touch", "array-reuse", "array-fill", "array-sum", "array-copy",
            "array-reuse-zero", "array-mirror", "array-private-reverse", "array-private-partial",
-           "array-private-f32", "array-private-i16", "array-private-pair",
+           "array-private-f32", "array-private-i16", "array-private-pair", "array-private-publish",
            "array-scale", "array-add", "array-dot", "array-stride", "array-interleave",
            "array-backward", "array-rows", "array-f32", "array-mixed", "array-clamp", "matrix-kernel"]
 CHECKSUM = {"array-fill", "array-copy", "array-scale", "array-add", "array-interleave",

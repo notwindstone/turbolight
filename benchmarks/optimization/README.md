@@ -115,6 +115,7 @@ CPU, OS, and the interquartile range of process medians for multiple rounds.
 | `array-private-f32` | Round products through a fresh Float32 view before summing in double precision. |
 | `array-private-i16` | Narrow indices to signed 16-bit integers and widen for a scaled sum. |
 | `array-private-pair` | Resolve both constructors first, then fill and reduce distinct Float32 and Float64 buffers. |
+| `array-private-publish` | Publish the scalar reduction to a module binding after the temporary view dies. |
 | `array-fill`, `array-copy`, `array-scale`, `array-add` | Write one output stream from the index, one input, one scaled input, or two inputs. |
 | `array-f32`, `array-mixed`, `array-clamp` | Scale Float32 into Float32, Int16 into Uint32, or Uint16 into Uint8Clamped, respectively. |
 | `array-sum`, `array-dot` | Ordered reduction of one input or the products of two inputs. |

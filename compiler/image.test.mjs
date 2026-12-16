@@ -1558,6 +1558,62 @@ for (const [effect, reason] of [["published = n;", "store"], ["record(n);", "cal
   });
 }
 
+for (const profile of [[], ["--compat"]]) {
+  test(`private continuation calls once across restart and deoptimization ${profile}`, t => {
+    const { diagnostics, run } = privateFixture(t, `
+      let calls = 0;
+      function finish(total: number) { return total + ++calls; }
+      export function run(n: number, limit: number, factor: number) {
+        const values = new Float64Array(n);
+        for (let index = 0; index < limit; ++index) values[index] = index;
+        let total = 0;
+        for (let index = 0; index < n; ++index) total += values[index];
+        return finish(total) * factor;
+      }
+    `, ["--no-inline", "--no-scalar-calls", ...profile]);
+    assert.match(diagnostics, /continuations=1/);
+    const restarted = run("[4,5,1]", "[4,4,1]");
+    assert.equal(restarted.status, 0, restarted.stderr);
+    assert.equal(restarted.stdout, "7\n8\n");
+    assert.match(restarted.stderr, /buffers=0 restarts=1/);
+    const result = run("[4,4,1]", "[0,0,1]", '[4,4,"2"]', "[4,4,1]");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "7\n2\n18\n10\n");
+    assert.equal(result.stderr.match(/buffers=1 restarts=0/g)?.length, 3);
+    assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(match => match[1]),
+      ["1", "1", "0", "0"]);
+  });
+}
+
+test("private continuation rejects a view needed after a call", t => {
+  const { diagnostics, run } = compileFixture(t, `
+    let calls = 0;
+    function finish(total: number) { return total + ++calls; }
+    export function run(n: number, factor: number) {
+      const values = new Float64Array(n);
+      for (let index = 0; index < n; ++index) values[index] = index;
+      let total = 0;
+      for (let index = 0; index < n; ++index) total += values[index];
+      return finish(total) * factor + values[1];
+    }
+  `, "--module", "run", ["--explain", "--no-inline", "--no-scalar-calls"]);
+  assert.doesNotMatch(diagnostics, /private-buffer zero=/);
+  const result = run("[4,1]", '[4,"2"]');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "8\n17\n");
+});
+
+test("private continuation publishes only the scalar result", t => {
+  const source = fs.readFileSync(path.join(root, "benchmarks/array-private-publish/fixture.ts"), "utf8");
+  const { diagnostics, run } = privateFixture(t, source);
+  assert.match(diagnostics, /continuations=1/);
+  const result = run("[7,2]", "[0,1]", "[524288,0]", "[3,1]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "42\n0\n0\n3\n");
+  assert.equal(result.stderr.match(/buffers=1 restarts=0 zeroed=0/g)?.length, 3);
+  assert.match(result.stderr, /array_buffer_before=0 array_buffer_after=4194304/);
+});
+
 function privateFixture(t, source, options = []) {
   const fixture = compileFixture(t, source, "--module", "run", ["--explain", "--private-buffers", ...options]);
   assert.match(fixture.diagnostics, /private-buffer zero=(required|elided)/);
