@@ -1842,6 +1842,8 @@ for (const profile of [[], ["--compat"]]) {
     const source = fs.readFileSync(path.join(root, "benchmarks/array-private-pair/fixture.ts"), "utf8");
     const { run, diagnostics } = privateFixture(t, source, profile);
     assert.equal(diagnostics.match(/private-buffer zero=elided/g)?.length, 2);
+    assert.match(diagnostics, /typed-memory storage=private accesses=2 disjoint=1 same-iteration=2 carried=0 may-alias=0 unknown=0/);
+    assert.match(diagnostics, /typed-memory storage=managed accesses=2 disjoint=0 same-iteration=2 carried=0 may-alias=1 unknown=0/);
     const result = run("[7,2]", "[349524,0]", "[349525,0]", "[3,1]");
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, "266\n0\n0\n8\n");
@@ -2061,6 +2063,42 @@ test("row-relative bounds stay local and fallback does not replay earlier rows",
   assert.equal(result.stdout, "119\nNaN\n222\n");
 });
 
+for (const [label, stride, target, relation, expected] of [
+  ["recurrence", 1, "index + 1", "disjoint=0 same-iteration=1 carried=1 may-alias=0 unknown=0", "6"],
+  ["separate residues", 2, "index + 1", "disjoint=1 same-iteration=1 carried=0 may-alias=0 unknown=0", "1"],
+  ["different slopes", 1, "2 * index", "disjoint=0 same-iteration=1 carried=0 may-alias=0 unknown=1", "1"],
+]) {
+  test(`typed memory distinguishes ${label}`, t => {
+    const { run, diagnostics } = compileFixture(t, `
+      const values = new Float64Array(64);
+      export function run(limit: number) {
+        for (let index = 0; index < limit; index += ${stride}) values[${target}] = values[index] + 1;
+        return values[${stride === 2 ? "limit - 1" : "limit"}];
+      }
+    `, "--module", "run", ["--explain"]);
+    assert.ok(diagnostics.includes(`typed-memory storage=managed accesses=2 ${relation}`), diagnostics);
+    const result = run("[6]");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, `${expected}\n`);
+  });
+}
+
+test("typed memory treats offset views of the same buffer as possible aliases", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    const buffer = new ArrayBuffer(520);
+    const left = new Float64Array(buffer, 0, 64);
+    const right = new Float64Array(buffer, 8, 64);
+    export function run(limit: number) {
+      for (let index = 0; index < limit; ++index) right[index] = left[index] + 1;
+      return right[limit - 1];
+    }
+  `, "--module", "run", ["--explain"]);
+  assert.match(diagnostics, /typed-memory storage=managed accesses=2 disjoint=0 same-iteration=1 carried=0 may-alias=1/);
+  const result = run("[12]", "[7]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "12\n7\n");
+});
+
 test("affine checks distinguish two indices into the same view after a store", t => {
   const { run, diagnostics } = compileFixture(t, `
     const values = new Float64Array(7);
@@ -2074,6 +2112,7 @@ test("affine checks distinguish two indices into the same view after a store", t
     }
   `, "--module", "run", ["--explain"]);
   assert.match(diagnostics, /typed-loop step=1 bounds=2 affine=2/);
+  assert.match(diagnostics, /typed-memory storage=managed accesses=3 disjoint=1 same-iteration=2 carried=0 may-alias=0 unknown=0/);
   const result = run("[3]", "[4]", "[0]");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "11\nNaN\n122\n");

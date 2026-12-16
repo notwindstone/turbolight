@@ -137,8 +137,22 @@ const fixtures = [
   })),
   ...["Int8", "Uint8", "Uint8Clamped", "Int16", "Uint16", "Int32", "Uint32", "Float32", "Float64"].map(numericView),
   {
+    name: "same-view-recurrence",
+    marker: "same-iteration=1 carried=1 may-alias=0 unknown=0",
+    source: `const values = new Float64Array(65);
+    export function run(limit: number, seed: number) {
+      values[0] = seed;
+      for (let index = 0; index < limit; ++index) values[index + 1] = values[index] + 1;
+      return observe(values[0], values[1], values[4], values[63], values[64]);
+    }`,
+    batches: [
+      { calls: ["[64,1]", "[4,-1]", "[2.5,2]", "[0,4]"], nativePrefix: 4 },
+      ...independent(["[65,1]", '["4",5]']),
+    ],
+  },
+  {
     name: "mixed-view-overlap",
-    marker: "typed-loop step=1 bounds=2",
+    marker: "same-iteration=1 carried=0 may-alias=1 unknown=0",
     source: `const buffer = new ArrayBuffer(32);
     const bytes = new Uint8Array(buffer, 1, 16);
     const words = new Uint16Array(buffer, 2, 8);

@@ -947,8 +947,30 @@ a deoptimizer-visible owner, alias-preserving reconstruction and proof of
 which bytes to copy at each exit. Retain restart for closed loops until
 measurements justify that separate mechanism.
 
-**Next steps.**
-Before SIMD, derive byte-range and cross-iteration dependencies (6.4a).
+**Loop memory dependencies (6.4a.1).** `--explain` reports `typed-memory`
+for the private and managed versions separately. This analysis does not
+change execution. Collect the view, base, external pointer, element width,
+index and read/write mode of each access in the scalar loop plan. Compare
+each pair involving a write, including a store with itself across iterations.
+Read-only pairs impose no ordering here.
+
+Distinct guarded private spans are disjoint. Different managed base or
+external pointer inputs mean `may-alias`, even for different view objects:
+their underlying bytes can overlap. For an identical address origin and
+equal widths, compare element indices on the guarded integer domain. Reduce
+checked constant affine terms to `scale * counter + offset`, declining
+coefficient overflow or unsupported inputs. With equal scales, a nonzero
+stride (`scale * step`) and identical offsets imply `same-iteration`;
+preserve the original order within an iteration. Different residues modulo
+the stride are `disjoint`. A possible collision between iterations is
+`carried`, even when the actual trip count might be too short. A repeated
+constant address also counts as carried. Different slopes, mixed widths
+at the same origin and unproven forms remain `unknown`.
+
+These are address relationships, not permission to reorder operations.
+They do not establish non-shared storage, handle effects or prove reduction
+legality. Before SIMD, runtime range checks must establish disjointness for
+uncertain origins or retain scalar execution.
 
 | Technique | Purpose in Turboshaft |
 | --- | --- |

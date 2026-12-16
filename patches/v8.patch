@@ -6027,6 +6027,132 @@ index 00000000..ae9876f4
 +}  // namespace v8::internal::compiler
 +
 +#endif  // V8_COMPILER_TURBOLIGHT_COLLECTION_FUSION_H_
+diff --git a/src/compiler/turbolight-dependencies.h b/src/compiler/turbolight-dependencies.h
+new file mode 100644
+index 00000000..3e48706f
+--- /dev/null
++++ b/src/compiler/turbolight-dependencies.h
+@@ -0,0 +1,120 @@
++#ifndef V8_COMPILER_TURBOLIGHT_DEPENDENCIES_H_
++#define V8_COMPILER_TURBOLIGHT_DEPENDENCIES_H_
++
++struct TurbolightDependencies {
++  enum class Relation { kDisjoint, kSameIteration, kCarried, kMayAlias, kUnknown };
++  struct Affine {
++    int32_t scale;
++    int32_t offset;
++  };
++  struct Access {
++    OpIndex operation;
++    OpIndex view;
++    OpIndex base;
++    OpIndex external;
++    int width;
++    bool write;
++    std::optional<Affine> index;
++  };
++  struct Pair {
++    OpIndex first;
++    OpIndex second;
++    Relation relation;
++  };
++  std::vector<Access> accesses;
++  std::vector<Pair> pairs;
++
++  static std::optional<Affine> Normalize(const Graph& graph, const TurbolightLoopPlan& loop,
++                                         OpIndex value) {
++    if (value == loop.counter) return Affine{1, 0};
++    if (auto* constant = graph.Get(value).TryCast<ConstantOp>()) {
++      if (constant->kind == ConstantOp::Kind::kWord32) {
++        return Affine{0, static_cast<int32_t>(constant->word32())};
++      }
++    }
++    if (!loop.IsTerm(value)) return std::nullopt;
++    const auto& term = graph.Get(value).Cast<TurbolightLoopPlan::Checked>();
++    auto left = Normalize(graph, loop, term.input(0));
++    auto right = Normalize(graph, loop, term.input(1));
++    if (!left || !right) return std::nullopt;
++    int64_t scale = left->scale;
++    int64_t offset = left->offset;
++    using Kind = TurbolightLoopPlan::Checked::Kind;
++    if (term.kind == Kind::kSignedMul) {
++      if (left->scale && right->scale) return std::nullopt;
++      scale = scale * right->offset + offset * right->scale;
++      offset *= right->offset;
++    } else if (term.kind == Kind::kSignedAdd || term.kind == Kind::kSignedSub) {
++      int64_t sign = term.kind == Kind::kSignedAdd ? 1 : -1;
++      scale += sign * right->scale;
++      offset += sign * right->offset;
++    } else {
++      return std::nullopt;
++    }
++    if (scale < INT32_MIN || scale > INT32_MAX || offset < INT32_MIN || offset > INT32_MAX) {
++      return std::nullopt;
++    }
++    return Affine{static_cast<int32_t>(scale), static_cast<int32_t>(offset)};
++  }
++
++  static Relation Compare(const Access& left, const Access& right, int32_t step,
++                          bool private_spans) {
++    if (private_spans && left.view != right.view) return Relation::kDisjoint;
++    if (!private_spans && (left.base != right.base || left.external != right.external)) {
++      return Relation::kMayAlias;
++    }
++    if (left.width != right.width || !left.index || !right.index ||
++        left.index->scale != right.index->scale) return Relation::kUnknown;
++    int64_t stride = static_cast<int64_t>(left.index->scale) * step;
++    int64_t delta = static_cast<int64_t>(left.index->offset) - right.index->offset;
++    if (!stride) return delta ? Relation::kDisjoint : Relation::kCarried;
++    if (!delta) return Relation::kSameIteration;
++    return delta % stride ? Relation::kDisjoint : Relation::kCarried;
++  }
++
++  TurbolightDependencies(const Graph& graph, const TurbolightLoopPlan& loop,
++                         const TurbolightPrivateRegion<TurbolightLoopPlan>* region) {
++    const Block* body = graph.Get(graph.BlockOf(loop.counter)).LastPredecessor();
++    for (OpIndex id : graph.OperationIndices(*body)) {
++      const auto& op = graph.Get(id);
++      auto* store = op.TryCast<StoreTypedElementOp>();
++      auto* load = op.TryCast<LoadTypedElementOp>();
++      if (!store && !load) continue;
++      auto type = store ? store->array_type : load->array_type;
++      auto rep = AccessBuilder::ForTypedArrayElement(type, true).machine_type.representation();
++      auto index = loop.Index(graph, op.input(3));
++      bool ranged = index == loop.counter ||
++          std::any_of(loop.bounds.begin(), loop.bounds.end(),
++                      [&](const auto& bound) { return bound.first == index; });
++      bool exact = region ? !loop.floating : ranged;
++      auto affine = exact ? Normalize(graph, loop, index) : std::nullopt;
++      accesses.push_back({id, op.input(0), op.input(1), op.input(2), ElementSizeInBytes(rep),
++                          store != nullptr, affine});
++      const auto& current = accesses.back();
++      for (const auto& previous : accesses) {
++        if (!previous.write && !current.write) continue;
++        bool owned = region && region->Owns(previous.view) && region->Owns(current.view);
++        pairs.push_back({previous.operation, id, Compare(previous, current, loop.step, owned)});
++      }
++    }
++  }
++
++  void Explain(const char* storage) const {
++    int disjoint = 0, same = 0, carried = 0, alias = 0, unknown = 0;
++    for (const auto& pair : pairs) {
++      switch (pair.relation) {
++        case Relation::kDisjoint: ++disjoint; break;
++        case Relation::kSameIteration: ++same; break;
++        case Relation::kCarried: ++carried; break;
++        case Relation::kMayAlias: ++alias; break;
++        case Relation::kUnknown: ++unknown; break;
++      }
++    }
++    std::cerr << "typed-memory storage=" << storage << " accesses=" << accesses.size()
++              << " disjoint=" << disjoint << " same-iteration=" << same
++              << " carried=" << carried << " may-alias=" << alias
++              << " unknown=" << unknown << '\n';
++  }
++};
++
++#endif
 diff --git a/src/compiler/turbolight-emit.cc b/src/compiler/turbolight-emit.cc
 new file mode 100644
 index 00000000..bd9f4b03
@@ -9570,10 +9696,10 @@ index 00000000..0dcf0e16
 +#endif  // V8_COMPILER_TURBOLIGHT_LAYOUT_H_
 diff --git a/src/compiler/turbolight-loops.h b/src/compiler/turbolight-loops.h
 new file mode 100644
-index 00000000..8cafb34e
+index 00000000..d0c0c822
 --- /dev/null
 +++ b/src/compiler/turbolight-loops.h
-@@ -0,0 +1,530 @@
+@@ -0,0 +1,534 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_LOOPS_H_
 +#define V8_COMPILER_TURBOLIGHT_LOOPS_H_
 +
@@ -9815,6 +9941,7 @@ index 00000000..8cafb34e
 +#include "src/compiler/turboshaft/define-assembler-macros.inc"
 +
 +#include "src/compiler/turbolight-initialization.h"
++#include "src/compiler/turbolight-dependencies.h"
 +#include "src/compiler/turbolight-private.h"
 +
 +template <class Next>
@@ -9845,6 +9972,9 @@ index 00000000..8cafb34e
 +      if (info.has_inner_loops || info.block_count != 2) continue;
 +      ScheduledLoop candidate;
 +      if (!candidate.Analyze(graph, &header, info.end)) continue;
++      if (std::getenv("TURBOLIGHT_EXPLAIN")) {
++        TurbolightDependencies(graph, candidate, nullptr).Explain("managed");
++      }
 +      auto& plan = plans_.emplace(&header, std::move(candidate)).first->second;
 +      const Block* trip = &header;
 +      const Block* range = &header;
@@ -10412,10 +10542,10 @@ index 00000000..6da80582
 +#endif
 diff --git a/src/compiler/turbolight-private.h b/src/compiler/turbolight-private.h
 new file mode 100644
-index 00000000..71c9b2f9
+index 00000000..ab6875d4
 --- /dev/null
 +++ b/src/compiler/turbolight-private.h
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,351 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_PRIVATE_H_
 +#define V8_COMPILER_TURBOLIGHT_PRIVATE_H_
 +
@@ -10494,6 +10624,9 @@ index 00000000..71c9b2f9
 +      stride_ += 1u << buffer.Shift();
 +    }
 +    for (const auto& loop : plan_.loops) {
++      if (std::getenv("TURBOLIGHT_EXPLAIN")) {
++        TurbolightDependencies(graph, loop, &plan_).Explain("private");
++      }
 +      if (!loop.IsBoundedByLength(graph, size_, MaxElements())) continue;
 +      const Block& header = graph.Get(graph.BlockOf(loop.counter));
 +      const Block* forward = header.LastPredecessor()->NeighboringPredecessor();
