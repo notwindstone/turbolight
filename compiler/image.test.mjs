@@ -1516,7 +1516,7 @@ for (const profile of [[], ["--compat"]]) {
         return total;
       }
     `, "--module", "run", ["--explain", ...profile]);
-    assert.match(diagnostics, /buffer-candidate view=\d+ uses=local-f64 loads=2 stores=2 states=[1-9]\d* guards=constructor,length/);
+    assert.match(diagnostics, /buffer-candidate view=\d+ uses=local-Float64 loads=2 stores=2 states=[1-9]\d* guards=constructor,length/);
     assert.match(diagnostics, /buffer-candidate view=\d+ uses=store/);
     const result = run("[0]", "[4]", "[3.5]");
     assert.equal(result.status, 0, result.stderr);
@@ -1550,7 +1550,7 @@ for (const [effect, reason] of [["published = n;", "store"], ["record(n);", "cal
         return total;
       }
     `, "--module", "run", ["--explain", "--no-inline", "--no-scalar-calls"]);
-    assert.match(diagnostics, /uses=local-f64 .*region=reject/);
+    assert.match(diagnostics, /uses=local-Float64 .*region=reject/);
     assert.doesNotMatch(diagnostics, /region=restart-candidate/);
     const result = run("[4]");
     assert.equal(result.status, 0, result.stderr);
@@ -1757,7 +1757,31 @@ test("private buffer preserves constructor lookup and argument effects on restar
   assert.match(result.stderr, /buffers=0 restarts=1/);
 });
 
-test("buffer candidates reject returned and unsupported views", t => {
+for (const View of [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array]) {
+  test(`private buffer ${View.name} clears odd spans and guards capacity`, t => {
+    const { run, diagnostics } = privateFixture(t, `
+      export function run(n: number, limit: number) {
+        const values = new ${View.name}(n);
+        for (let index = 0; index < limit; ++index) values[index] = index;
+        let total = 0;
+        for (let index = 0; index < n; ++index) total += values[index] * 0.5;
+        return total;
+      }
+    `);
+    assert.match(diagnostics, /zero=required/);
+    const width = View.BYTES_PER_ELEMENT;
+    const capacity = (4194304 - 8) / width;
+    const result = run("[259,259]", "[259,0]", `[${capacity},0]`, `[${capacity + 1},0]`);
+    const expected = View.from({ length: 259 }, (_, index) => index).reduce((sum, value) => sum + value * 0.5, 0);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, `${expected}\n0\n0\n0\n`);
+    assert.equal(result.stderr.match(new RegExp(`buffers=1 restarts=0 zeroed=${259 * width}\\b`, "g"))?.length, 2);
+    assert.match(result.stderr, /buffers=1 restarts=0 zeroed=4194296/);
+    assert.match(result.stderr, new RegExp(`array_buffer_before=0 array_buffer_after=${4194296 + width}\\b`));
+  });
+}
+
+test("buffer candidates reject returned views and interleaved calls", t => {
   const { diagnostics } = compileFixture(t, `
     export function run(n: number) {
       const other = new Float32Array(n);
@@ -1768,8 +1792,8 @@ test("buffer candidates reject returned and unsupported views", t => {
     }
   `, "--module", "run", ["--explain"]);
   assert.match(diagnostics, /buffer-candidate view=\d+ uses=return/);
-  assert.match(diagnostics, /buffer-candidate view=\d+ uses=(map|element)/);
-  assert.doesNotMatch(diagnostics, /uses=local-f64/);
+  assert.match(diagnostics, /buffer-candidate view=\d+ uses=local-Float32 .*region=reject/);
+  assert.doesNotMatch(diagnostics, /private-buffer zero=/);
 });
 
 test("buffer candidates do not establish constructor identity in compat", t => {
@@ -1786,7 +1810,7 @@ test("buffer candidates do not establish constructor identity in compat", t => {
       return values[0] + calls;
     }
   `, "--module", "run", ["--explain", "--compat"]);
-  assert.match(diagnostics, /uses=local-f64 .*guards=constructor,length/);
+  assert.match(diagnostics, /uses=local-Float64 .*guards=constructor,length/);
   const result = run("[2]", "[3]");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "3\n5\n");

@@ -4513,10 +4513,10 @@ index 00000000..2cecbbcc
 +#endif
 diff --git a/src/compiler/turbolight-buffers.h b/src/compiler/turbolight-buffers.h
 new file mode 100644
-index 00000000..175ededb
+index 00000000..e5f2a90f
 --- /dev/null
 +++ b/src/compiler/turbolight-buffers.h
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,293 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_BUFFERS_H_
 +#define V8_COMPILER_TURBOLIGHT_BUFFERS_H_
 +
@@ -4538,6 +4538,27 @@ index 00000000..175ededb
 +  int states = 0;
 +  int checks = 0;
 +  const char* rejection = nullptr;
++  ElementsKind kind = NO_ELEMENTS;
++  ExternalArrayType type = kExternalFloat64Array;
++  int slot = -1;
++  const char* name = nullptr;
++
++  int Shift() const { return ElementsKindToShiftSize(kind); }
++
++  void SetKind(ElementsKind elements) {
++    kind = elements;
++    switch (kind) {
++#define PRIVATE_VIEW(Type, lower, NAME, scalar)     \
++      case NAME##_ELEMENTS:                        \
++        name = #Type;                              \
++        type = kExternal##Type##Array;             \
++        slot = Context::NAME##_ARRAY_FUN_INDEX;    \
++        return;
++      TYPED_ARRAYS(PRIVATE_VIEW)
++#undef PRIVATE_VIEW
++      default: rejection = "map";
++    }
++  }
 +
 +  static bool Field(const Graph& graph, OpIndex value, OpIndex object,
 +                    int offset) {
@@ -4548,7 +4569,7 @@ index 00000000..175ededb
 +
 +  template <typename Access>
 +  bool Matches(const Graph& graph, const Access& access) const {
-+    return access.buffer() == view && access.array_type == kExternalFloat64Array &&
++    return access.buffer() == view && access.array_type == type &&
 +           Field(graph, access.base(), view,
 +                 AccessBuilder::ForJSTypedArrayBasePointer().offset) &&
 +           Field(graph, access.external(), view,
@@ -4576,16 +4597,23 @@ index 00000000..175ededb
 +
 +  void Analyze(const Graph& graph, const UseMap& uses) {
 +    for (OpIndex user : uses.uses(view)) {
++      auto* check = graph.Get(user).TryCast<CheckMapsOp>();
++      if (check && check->maps.size() == 1) {
++        SetKind(check->maps[0].elements_kind());
++        break;
++      }
++    }
++    for (OpIndex user : uses.uses(view)) {
 +      const Operation& op = graph.Get(user);
 +      if (op.Is<FrameStateOp>()) {
 +        ++states;
 +      } else if (auto* check = op.TryCast<CheckMapsOp>()) {
 +        if (check->maps.size() != 1 ||
-+            check->maps[0].elements_kind() != FLOAT64_ELEMENTS ||
++            check->maps[0].elements_kind() != kind || slot < 0 ||
 +            check->flags != CheckMapsFlags{}) rejection = "map";
 +        ++checks;
 +      } else if (auto* size = op.TryCast<TypedArrayLengthOp>()) {
-+        if (size->elements_kind != FLOAT64_ELEMENTS) rejection = "length";
++        if (size->elements_kind != kind) rejection = "length";
 +      } else if (op.Is<LoadOp>()) {
 +        if (Field(graph, user, view,
 +                  AccessBuilder::ForJSTypedArrayByteLength().offset)) continue;
@@ -4620,6 +4648,7 @@ index 00000000..175ededb
 +
 +  const char* Analyze(const Graph& graph, const TurbolightBufferCandidate& buffer,
 +                      const Block* split = nullptr) {
++    if (!LoopPlan::SupportsElement(buffer.type)) return "representation";
 +    const auto& result = graph.Get(buffer.view).Cast<DidntThrowOp>();
 +    if (result.has_catch_block || !(split ? split : &graph.StartBlock())->Contains(buffer.view) ||
 +        graph.NextIndex(result.throwing_operation()) != buffer.view) {
@@ -4641,6 +4670,7 @@ index 00000000..175ededb
 +          case Opcode::kFrameState:
 +          case Opcode::kPrepareForLoop:
 +          case Opcode::kComparison:
++          case Opcode::kSelect:
 +          case Opcode::kShift:
 +          case Opcode::kPhi:
 +          case Opcode::kBranch:
@@ -4676,7 +4706,8 @@ index 00000000..175ededb
 +          case Opcode::kChange: {
 +            using Kind = ChangeOp::Kind;
 +            auto kind = op.Cast<ChangeOp>().kind;
-+            if (kind != Kind::kSignedToFloat && kind != Kind::kZeroExtend &&
++            if (kind != Kind::kSignedToFloat && kind != Kind::kUnsignedToFloat &&
++                kind != Kind::kFloatConversion && kind != Kind::kZeroExtend &&
 +                kind != Kind::kSignExtend && kind != Kind::kTruncate) return "change";
 +            break;
 +          }
@@ -4760,7 +4791,8 @@ index 00000000..175ededb
 +    if (candidate.rejection) {
 +      std::cerr << candidate.rejection;
 +    } else {
-+      std::cerr << "local-f64 loads=" << candidate.loads << " stores="
++      std::cerr << "local-" << candidate.name
++                << " loads=" << candidate.loads << " stores="
 +                << candidate.stores << " states=" << candidate.states
 +                << " guards=constructor,length";
 +      if (reason) {
@@ -10307,10 +10339,10 @@ index 00000000..6da80582
 +#endif
 diff --git a/src/compiler/turbolight-private.h b/src/compiler/turbolight-private.h
 new file mode 100644
-index 00000000..67a6d196
+index 00000000..88af2e67
 --- /dev/null
 +++ b/src/compiler/turbolight-private.h
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,319 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_PRIVATE_H_
 +#define V8_COMPILER_TURBOLIGHT_PRIVATE_H_
 +
@@ -10341,8 +10373,9 @@ index 00000000..67a6d196
 +class TurbolightPrivateReducer : public Next {
 +  using Region = TurbolightRegion;
 +  using Mem = MemoryRepresentation;
-+  static constexpr uint32_t kMaxElements =
-+      (Region::kCapacity - Region::kStart) / sizeof(double);
++  uint32_t MaxElements() const {
++    return (Region::kCapacity - Region::kStart) >> buffer_->Shift();
++  }
 +  static_assert(kSystemPointerSize == 8 && Region::kStart % sizeof(double) == 0);
 +
 + public:
@@ -10373,7 +10406,7 @@ index 00000000..67a6d196
 +      if (!std::getenv("TURBOLIGHT_KEEP_ZEROING") && initialization.CoversAllReads(loop)) {
 +        overwrite_ = true;
 +      }
-+      if (!loop.IsBoundedByLength(graph, buffer_->length, kMaxElements)) continue;
++      if (!loop.IsBoundedByLength(graph, buffer_->length, MaxElements())) continue;
 +      const Block& header = graph.Get(graph.BlockOf(loop.counter));
 +      const Block* forward = header.LastPredecessor()->NeighboringPredecessor();
 +      auto* jump = forward->LastOperation(graph).TryCast<GotoOp>();
@@ -10423,13 +10456,13 @@ index 00000000..67a6d196
 +    Block* managed = __ NewBlock();
 +    auto context = __ HeapConstant(__ data()->broker()->target_native_context().object());
 +    auto intrinsic = __ template LoadField<Object>(context,
-+        AccessBuilder::ForContextSlot(Context::FLOAT64_ARRAY_FUN_INDEX));
++        AccessBuilder::ForContextSlot(buffer_->slot));
 +    __ GotoIfNot(LIKELY(__ TaggedEqual(__ MapToNewGraph(buffer_->constructor),
 +                                       intrinsic)), managed);
 +    V<Object> length = __ MapToNewGraph(buffer_->length);
 +    __ GotoIfNot(LIKELY(__ ObjectIsSmi(length)), managed);
 +    V<Word32> count = __ UntagSmi(V<Smi>::Cast(length));
-+    __ GotoIfNot(LIKELY(__ Uint32LessThanOrEqual(count, kMaxElements)), managed);
++    __ GotoIfNot(LIKELY(__ Uint32LessThanOrEqual(count, MaxElements())), managed);
 +    for (auto number : plan_.numbers) {
 +      if (number != buffer_->length) {
 +        __ GotoIfNot(LIKELY(__ ObjectIsNumber(__ MapToNewGraph(number))), managed);
@@ -10440,7 +10473,7 @@ index 00000000..67a6d196
 +                                         Region::kSlot * kSystemPointerSize);
 +    __ GotoIf(UNLIKELY(__ WordPtrEqual(owner_, 0)), managed);
 +    V<Word32> capacity = __ LoadOffHeap(owner_, offsetof(Region, capacity), Mem::Uint32());
-+    V<Word32> bytes = __ Word32ShiftLeft(count, 3);
++    V<Word32> bytes = __ Word32ShiftLeft(count, buffer_->Shift());
 +    V<Word32> end = __ Word32Add(bytes, Region::kStart);
 +    __ GotoIfNot(LIKELY(__ Uint32LessThanOrEqual(end, capacity)), managed);
 +    V<WordPtr> base = __ LoadOffHeap(owner_, offsetof(Region, base), Mem::UintPtr());
@@ -10459,7 +10492,13 @@ index 00000000..67a6d196
 +      BIND_LOOP(zero, index) {
 +        GOTO_IF(__ WordPtrEqual(index, length_), cleared);
 +        Poll();
-+        __ StoreOffHeap(base_, index, __ Word64Constant(uint64_t{0}), Mem::Uint64(), 0);
++        if (buffer_->Shift() == 3) {
++          __ StoreOffHeap(base_, index, __ Word64Constant(uint64_t{0}), Mem::Uint64(), 0);
++        } else {
++          auto width = buffer_->Shift() == 2 ? Mem::Uint32() :
++                       buffer_->Shift() == 1 ? Mem::Uint16() : Mem::Uint8();
++          __ StoreOffHeap(base_, index, __ Word32Constant(0), width, 0);
++        }
 +        GOTO(zero, __ WordPtrAdd(index, 1));
 +      }
 +      BIND(cleared);
@@ -10521,7 +10560,7 @@ index 00000000..67a6d196
 +    }
 +    if (op.offset == AccessBuilder::ForJSTypedArrayExternalPointer().offset) return base_;
 +    DCHECK_EQ(op.offset, AccessBuilder::ForJSTypedArrayByteLength().offset);
-+    return __ WordPtrShiftLeft(length_, 3 + kBoundedSizeShift);
++    return __ WordPtrShiftLeft(length_, buffer_->Shift() + kBoundedSizeShift);
 +  }
 +
 +  OpIndex REDUCE_INPUT_GRAPH(TypedArrayLength)(OpIndex id, const TypedArrayLengthOp& op) {
@@ -10564,13 +10603,15 @@ index 00000000..67a6d196
 +
 +  OpIndex REDUCE_INPUT_GRAPH(LoadTypedElement)(OpIndex id, const LoadTypedElementOp& op) {
 +    if (!fast_) return Next::ReduceInputGraphLoadTypedElement(id, op);
-+    return __ LoadOffHeap(base_, CheckedIndex(id, op.index()), 0, Mem::Float64());
++    return __ LoadArrayBufferElement(base_, AccessBuilder::ForTypedArrayElement(op.array_type, true),
++                                     CheckedIndex(id, op.index()));
 +  }
 +
 +  V<None> REDUCE_INPUT_GRAPH(StoreTypedElement)(OpIndex id, const StoreTypedElementOp& op) {
 +    if (!fast_) return Next::ReduceInputGraphStoreTypedElement(id, op);
 +    auto index = CheckedIndex(id, op.index());
-+    __ StoreOffHeap(base_, index, __ MapToNewGraph(op.value()), Mem::Float64(), 0);
++    __ StoreArrayBufferElement(base_, AccessBuilder::ForTypedArrayElement(op.array_type, true),
++                               index, __ MapToNewGraph(op.value()));
 +    return {};
 +  }
 +

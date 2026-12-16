@@ -64,13 +64,29 @@ function numericView(type) {
 const tree = fs.readFileSync(new URL("../../benchmarks/trees/fixture.ts", import.meta.url), "utf8");
 
 const fixtures = [
-  ...["arrays", "array-private-reverse", "array-private-partial", "array-mirror"].map(name => ({
+  ...["arrays", "array-private-reverse", "array-private-partial", "array-mirror", "array-private-f32"].map(name => ({
     name: `initialization-${name}`,
     marker: `private-buffer zero=${name === "array-private-partial" ? "required" : "elided"}`,
     source: fs.readFileSync(new URL(`../../benchmarks/${name}/fixture.ts`, import.meta.url), "utf8"),
     batches: [
       { calls: ["[0,2]", "[1,-1]", "[31,1.25]", "[32,-3]", "[7,0]", "[8,1e308]"], nativePrefix: 6 },
       ...independent(["[3.5,2]", '["4",1]', '[4,"2"]', "[null,1]", "[-0,1]", "[4,null]"]),
+    ],
+  })),
+  ...["Int8", "Uint8", "Uint8Clamped", "Int16", "Uint16", "Int32", "Uint32"].map(type => ({
+    name: `private-${type}`,
+    marker: "private-buffer zero=elided",
+    source: `export function run(n: number, scale: number) {
+      const values = new ${type}Array(n);
+      const alias = values;
+      for (let index = 0; index < n; ++index) alias[index] = index;
+      let total = 0;
+      for (let index = 0; index < n; ++index) total += values[index] * scale;
+      return total;
+    }`,
+    batches: [
+      { calls: ["[0,1]", "[1,-1]", "[257,0.5]", "[65539,-1.25]", "[7,1]"], nativePrefix: 5 },
+      ...independent(["[3.5,1]", '["4",2]', '[3,"2"]']),
     ],
   })),
   ...["Int8", "Uint8", "Uint8Clamped", "Int16", "Uint16", "Int32", "Uint32", "Float32", "Float64"].map(numericView),

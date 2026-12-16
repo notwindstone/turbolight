@@ -4,6 +4,27 @@ For the seven-round baseline at `9538dd4`, including typed-array kernels
 and a recursive depth sweep, see [Performance diagnostics](BASELINE.md).
 The historical experiments below use earlier compiler revisions.
 
+## Numeric private views (6.3f.5a)
+
+Seven rounds on 16 December 2026, Linux x64, Ryzen 9 5950X, V8 `085d36ab`,
+Node.js 26.15.0, Bun 1.4.5, Go 1.26.8. The runner included the saved
+`449e325` compiler. First (32,768 elements) and steady (262,144 elements)
+show prior → new process medians in ms. Other columns show steady ms.
+All outputs agreed. Zeroed forces clearing; managed disables private buffers.
+
+```sh
+python3 benchmarks/optimization/run.py array-private-f32 array-private-i16 arrays --private-buffers --rounds 7
+```
+
+| Workload | First | Steady | Zeroed | Managed | Go | Node | Bun |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| array-private-f32 | 0.161 → 0.122 | 0.791 → 0.315 | 0.394 | 0.813 | 0.358 | 0.844 | 0.457 |
+| array-private-i16 | 0.142 → 0.072 | 0.498 → 0.266 | 0.342 | 0.498 | 0.295 | 0.625 | 0.615 |
+| arrays | 0.168 → 0.187 | 0.277 → 0.285 | 0.354 | 1.255 | 0.468 | 1.290 | 0.437 |
+
+The two narrower views gained private execution and skipped clearing.
+The already-private Float64 control was slightly slower in this sample.
+
 ## Private initialization (6.3f.4)
 
 Seven rounds on 16 December 2026, Linux x64, Ryzen 9 5950X, V8 `085d36ab`,

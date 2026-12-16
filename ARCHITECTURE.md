@@ -823,7 +823,7 @@ separate returns, and the latter boxes the sum after the loop.
 **Buffer use diagnostics (6.3f.2a).** With `--explain`, inspect generic
 single-argument constructs whose target and new target are the same SSA
 value. `buffer-candidate view=...` identifies the normal call result in
-the input graph, not an allocation known to be fresh. `uses=local-f64`
+the input graph, not an allocation known to be fresh. `uses=local-Float64`
 means the view has Float64 map checks and matching element operations,
 including base and external pointer loads from that same view. Local SSA
 aliases need no special treatment. Counts include peeled accesses and
@@ -900,7 +900,18 @@ An interrupted or failed fill discards the workspace, never exposes it to
 the managed path. `--keep-buffer-zeroing` disables this optimization without
 disabling private storage. See [measurements](benchmarks/optimization/RESULTS.md#private-initialization-63f4).
 
-**Next steps.** Extend the storage proof to multiple buffers and representations.
+**Numeric private views (6.3f.5a).** Derive the native-context constructor
+slot, external array type and element width from the same fixed typed-array
+map kind. Require all checks, lengths and accesses to agree. Use the scalar
+loop representation set (signed and unsigned 8/16/32-bit, Uint8Clamped,
+Float32 and Float64). Check capacity in elements before scaling to bytes;
+clear exactly the requested span, including odd lengths. Use V8's ordinary
+typed element operations on the private address, preserving signed loads,
+narrowing and Float32 rounding. Keep the restartable operation whitelist:
+integer stores from Word32 are supported, but general JS double-to-integer
+truncation can call a stub and stays managed.
+
+**Next steps.** Extend the storage proof to multiple buffers.
 Before SIMD, derive byte-range and cross-iteration dependencies (6.4a).
 
 | Technique | Purpose in Turboshaft |
