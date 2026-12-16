@@ -1639,7 +1639,7 @@ for (const profile of [[], ["--compat"]]) {
       }
     `, profile);
     assert.match(diagnostics, /typed-memory storage=private accesses=5 disjoint=5 same-iteration=7/);
-    assert.equal(diagnostics.match(/private-loop lanes=2/g)?.length, 1);
+    assert.equal(diagnostics.match(/private-loop lanes=2 simd=f64x2/g)?.length, 1);
     const result = run("[0,2]", "[1,2]", "[2,2]", "[3,2]", "[8,2]", "[9,2]", '[3,"2"]');
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, "0\n4\n16\n40\n480\n660\n2146\n");
@@ -1657,12 +1657,34 @@ test("private loop groups handle a partial fill and restart after the tail", t =
       return total;
     }
   `);
-  assert.match(diagnostics, /private-loop lanes=2/);
+  assert.match(diagnostics, /private-loop lanes=2 simd=f64x2/);
   assert.match(diagnostics, /private-buffer zero=required/);
   const result = run("[0,0]", "[2,2]", "[3,3]", "[4,4]", "[7,7]", "[8,8]", "[7,8]");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "0\n0\n0\n1.5\n9\n12.5\nNaN\n");
   assert.match(result.stderr, /buffers=0 restarts=1 zeroed=56/);
+});
+
+test("packed private updates preserve signed zero and separate rounding", t => {
+  const { diagnostics, run } = privateFixture(t, `
+    export function run(n: number, x: number, y: number, z: number) {
+      const values = new Float64Array(n);
+      for (let i = 0; i < n; ++i) values[i] = x;
+      for (let i = 0; i < n; ++i) values[i] = values[i] * y + z;
+      let total = 0;
+      for (let i = 1; i < n; ++i) total += 1 / values[i];
+      return total;
+    }
+  `);
+  assert.equal(diagnostics.match(/simd=f64x2/g)?.length, 2);
+  // Skip the peeled element and use odd lengths to observe only packed results.
+  // Rounding (1 + 2^-27) * (1 - 2^-27) before subtracting 1 gives +0.
+  // A fused multiply-add would leave a negative nonzero result.
+  const result = run("[7,1.0000000074505806,0.9999999925494194,-1]",
+                     "[7,-0,1,-0]", "[9,0,1,0]", "[9,1e308,2,0]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "Infinity\n-Infinity\nInfinity\n0\n");
+  assert.equal(result.stderr.match(/buffers=1 restarts=0/g)?.length, 4);
 });
 
 test("private loop groups decline a loop-carried scalar value", t => {
@@ -2157,6 +2179,7 @@ test("typed memory treats offset views of the same buffer as possible aliases", 
     }
   `, "--module", "run", ["--explain"]);
   assert.match(diagnostics, /typed-memory storage=managed accesses=2 disjoint=0 same-iteration=1 carried=0 may-alias=1/);
+  assert.doesNotMatch(diagnostics, /simd=f64x2/);
   const result = run("[12]", "[7]");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "12\n7\n");

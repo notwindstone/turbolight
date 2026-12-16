@@ -76,7 +76,7 @@ const fixtures = [
   })),
   {
     name: "private-grouped-arithmetic",
-    marker: "private-loop lanes=2",
+    marker: "private-loop lanes=2 simd=f64x2",
     source: `export function run(n: number, x: number, limit: number) {
       const values = new Float64Array(n);
       for (let i = 0; i < n; ++i) values[i] = i / x;

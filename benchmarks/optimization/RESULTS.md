@@ -4,6 +4,48 @@ For the seven-round baseline at `9538dd4`, including typed-array kernels
 and a recursive depth sweep, see [Performance diagnostics](BASELINE.md).
 The historical experiments below use earlier compiler revisions.
 
+## Private Float64 loops (6.4a.3 and 6.4b.1)
+
+Seven rounds per comparison on 16 December 2026, Linux x64, Ryzen 9 5950X,
+V8 `085d36ab`, Node.js 26.15.0, Bun 1.4.5 and Go 1.26.8. Each run rotated
+the saved host and the new host with the other engines. All outputs agreed.
+First (32,768 elements) and steady (262,144 elements) show previous → new
+process medians in ms. The Go, Node and Bun columns show steady ms.
+
+```sh
+python3 benchmarks/optimization/run.py arrays array-private-publish array-private-update \
+  --rounds 7 --previous-host "$PREVIOUS_HOST"
+```
+
+### Scalar grouping
+
+The saved host came from `21a6c49`. Grouping two scalar iterations in
+`2741db5` gave mixed results. The steady interquartile range for the new
+in-place update was 0.044 ms, larger than its 0.005 ms median change.
+
+| Workload | First | Steady | Go | Node | Bun |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| arrays | 0.163 → 0.164 | 0.276 → 0.280 | 0.491 | 1.342 | 0.454 |
+| array-private-publish | 0.159 → 0.166 | 0.287 → 0.279 | 0.435 | 1.309 | 0.474 |
+| array-private-update | 0.178 → 0.178 | 0.373 → 0.378 | 0.641 | 1.440 | 0.642 |
+
+### Packed Float64 operations
+
+The second run used `2741db5` as its own baseline. The packed loops reduced
+steady time by 7–8% on the fill workloads and 14% on the in-place update.
+The latter packs both the fill and the update. All three still sum in
+scalar order. First-call medians moved by at most 0.010 ms.
+
+| Workload | First | Steady | Go | Node | Bun |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| arrays | 0.172 → 0.171 | 0.282 → 0.260 | 0.550 | 1.248 | 0.492 |
+| array-private-publish | 0.165 → 0.165 | 0.274 → 0.255 | 0.513 | 1.279 | 0.464 |
+| array-private-update | 0.186 → 0.176 | 0.358 → 0.307 | 0.611 | 1.511 | 0.610 |
+
+The x64 disassembly of `array-private-update` included `vaddpd`, `vmulpd`,
+`vsubpd` and `vmovdqu`. These measurements cover temporary private Float64
+buffers. They do not measure SIMD over managed views or parallel reductions.
+
 ## Managed continuations (6.3f.6a)
 
 Seven rounds on 16 December 2026, Linux x64, Ryzen 9 5950X, V8 `085d36ab`,

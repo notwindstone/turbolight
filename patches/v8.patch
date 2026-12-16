@@ -7259,16 +7259,17 @@ index 00000000..c2a3f1e7
 +#endif
 diff --git a/src/compiler/turbolight-groups.h b/src/compiler/turbolight-groups.h
 new file mode 100644
-index 00000000..ffca38f4
+index 00000000..1173455f
 --- /dev/null
 +++ b/src/compiler/turbolight-groups.h
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,67 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_GROUPS_H_
 +#define V8_COMPILER_TURBOLIGHT_GROUPS_H_
 +
 +// A schedule in original operation order. Each operation runs for every
 +// lane before the next operation starts. The original loop handles the tail.
 +struct TurbolightGroupPlan {
++  std::vector<OpIndex> broadcasts;
 +  std::vector<OpIndex> operations;
 +
 +  bool Analyze(const Graph& graph, const TurbolightLoopPlan& loop,
@@ -7284,8 +7285,18 @@ index 00000000..ffca38f4
 +    const Block& header = graph.Get(graph.BlockOf(loop.counter));
 +    const Block* body = header.LastPredecessor();
 +    auto available = [&](OpIndex input) {
-+      if (!header.Contains(input) && !body->Contains(input)) return true;
-+      return std::find(operations.begin(), operations.end(), input) != operations.end();
++      if (std::find(operations.begin(), operations.end(), input) != operations.end()) {
++        return true;
++      }
++      if (auto* constant = graph.Get(input).TryCast<ConstantOp>()) {
++        if (constant->kind != ConstantOp::Kind::kFloat64) return false;
++      } else if (header.Contains(input) || body->Contains(input)) {
++        return false;
++      }
++      if (std::find(broadcasts.begin(), broadcasts.end(), input) == broadcasts.end()) {
++        broadcasts.push_back(input);
++      }
++      return true;
 +    };
 +    bool writes = false;
 +    for (const Block* block : {&header, body}) {
@@ -7299,8 +7310,6 @@ index 00000000..ffca38f4
 +          writes = true;
 +        } else if (auto* load = op.TryCast<LoadTypedElementOp>()) {
 +          if (load->array_type != kExternalFloat64Array) return false;
-+        } else if (auto* constant = op.TryCast<ConstantOp>()) {
-+          if (constant->kind != ConstantOp::Kind::kFloat64) continue;
 +        } else if (auto* change = op.TryCast<ChangeOp>()) {
 +          if (change->input() != loop.counter ||
 +              change->kind != ChangeOp::Kind::kSignedToFloat ||
@@ -9770,15 +9779,14 @@ index 00000000..0dcf0e16
 +#endif  // V8_COMPILER_TURBOLIGHT_LAYOUT_H_
 diff --git a/src/compiler/turbolight-loops.h b/src/compiler/turbolight-loops.h
 new file mode 100644
-index 00000000..7a6ac553
+index 00000000..bae447de
 --- /dev/null
 +++ b/src/compiler/turbolight-loops.h
-@@ -0,0 +1,536 @@
+@@ -0,0 +1,535 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_LOOPS_H_
 +#define V8_COMPILER_TURBOLIGHT_LOOPS_H_
 +
 +#include <algorithm>
-+#include <array>
 +#include <cstdlib>
 +#include <iostream>
 +#include <map>
@@ -10618,10 +10626,10 @@ index 00000000..6da80582
 +#endif
 diff --git a/src/compiler/turbolight-private.h b/src/compiler/turbolight-private.h
 new file mode 100644
-index 00000000..8b6e4aa5
+index 00000000..aa8cbadd
 --- /dev/null
 +++ b/src/compiler/turbolight-private.h
-@@ -0,0 +1,420 @@
+@@ -0,0 +1,449 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_PRIVATE_H_
 +#define V8_COMPILER_TURBOLIGHT_PRIVATE_H_
 +
@@ -10708,10 +10716,12 @@ index 00000000..8b6e4aa5
 +      auto* jump = forward->LastOperation(graph).TryCast<GotoOp>();
 +      if (!jump || jump->is_backedge || jump->destination != &header) continue;
 +      bounded_.emplace(&header, &loop);
++#ifdef V8_ENABLE_SIMD128
 +      TurbolightGroupPlan group;
 +      if (group.Analyze(graph, loop, memory)) {
 +        groups_.emplace(&header, std::move(group));
 +      }
++#endif
 +      for (OpIndex id : graph.OperationIndices(*header.LastPredecessor())) {
 +        const Operation& op = graph.Get(id);
 +        if (op.Is<LoadTypedElementOp>() || op.Is<StoreTypedElementOp>()) {
@@ -10740,8 +10750,37 @@ index 00000000..8b6e4aa5
 +    __ GotoIf(UNLIKELY(pending), restart_);
 +  }
 +
++#ifdef V8_ENABLE_SIMD128
++  static Simd128BinopOp::Kind PackedKind(FloatBinopOp::Kind kind) {
++    using Scalar = FloatBinopOp::Kind;
++    using Packed = Simd128BinopOp::Kind;
++    switch (kind) {
++      case Scalar::kAdd: return Packed::kF64x2Add;
++      case Scalar::kSub: return Packed::kF64x2Sub;
++      case Scalar::kMul: return Packed::kF64x2Mul;
++      case Scalar::kDiv: return Packed::kF64x2Div;
++      default: UNREACHABLE();  // Checked by TurbolightPrivateRegion.
++    }
++  }
++
 +  void EmitGroups(const TurbolightLoopPlan& loop, const TurbolightGroupPlan& group) {
 +    const Graph& graph = __ input_graph();
++    using Packed = Simd128BinopOp::Kind;
++    auto splat = [&](V<Float64> scalar) {
++      return __ Simd128Splat(scalar, Simd128SplatOp::Kind::kF64x2);
++    };
++    // Only numeric inputs cross into the packed loop. Hoist broadcasts
++    // of invariant operands, including constants defined in the body.
++    std::map<OpIndex, V<Simd128>> values;
++    for (OpIndex input : group.broadcasts) {
++      if (auto* constant = graph.Get(input).TryCast<ConstantOp>()) {
++        values[input] = splat(__ Float64Constant(constant->float64()));
++      } else {
++        values[input] = splat(V<Float64>::Cast(__ MapToNewGraph(input)));
++      }
++    }
++    const double offsets[] = {0.0, 1.0};
++    auto lanes = __ Simd128Constant(reinterpret_cast<const uint8_t*>(offsets));
 +    Label<Word32> tail(this);
 +    LoopLabel<Word32> pairs(this);
 +    GOTO(pairs, __ MapToNewGraph(loop.start));
@@ -10752,32 +10791,27 @@ index 00000000..8b6e4aa5
 +      GOTO_IF_NOT(__ Uint32LessThan(second, __ TruncateWord64ToWord32(length_)),
 +                  tail, first);
 +      Poll();
-+      std::map<OpIndex, std::array<V<Float64>, 2>> values;
++      // A span or a peeled prefix can start eight bytes off a vector
++      // boundary. Scale by the scalar element size even for packed I/O.
++      auto index = __ ChangeUint32ToUint64(first);
++      auto rep = Mem::Simd128();
++      auto kind = LoadOp::Kind::MaybeUnaligned(rep);
++      constexpr int shift = kDoubleSizeLog2;
 +      for (OpIndex id : group.operations) {
 +        const Operation& op = graph.Get(id);
-+        for (int lane = 0; lane < 2; ++lane) {
-+          auto value = [&](OpIndex input) -> V<Float64> {
-+            auto it = values.find(input);
-+            if (it != values.end()) return it->second[lane];
-+            return V<Float64>::Cast(__ MapToNewGraph(input));
-+          };
-+          auto index = lane == 0 ? first : second;
-+          if (auto* store = op.TryCast<StoreTypedElementOp>()) {
-+            __ StoreOffHeap(spans_.at(store->buffer()).base,
-+                            __ ChangeUint32ToUint64(index), value(store->value()),
-+                            Mem::Float64(), 0);
-+          } else if (auto* load = op.TryCast<LoadTypedElementOp>()) {
-+            values[id][lane] = __ LoadOffHeap(spans_.at(load->buffer()).base,
-+                                               __ ChangeUint32ToUint64(index), 0, Mem::Float64());
-+          } else if (auto* constant = op.TryCast<ConstantOp>()) {
-+            values[id][lane] = __ Float64Constant(constant->float64());
-+          } else if (auto* binary = op.TryCast<FloatBinopOp>()) {
-+            values[id][lane] = __ Float64Binary(value(binary->left()),
-+                                                value(binary->right()), binary->kind);
-+          } else {
-+            DCHECK(op.Is<ChangeOp>());
-+            values[id][lane] = __ ChangeInt32ToFloat64(index);
-+          }
++        if (auto* store = op.TryCast<StoreTypedElementOp>()) {
++          __ Store(spans_.at(store->buffer()).base, index, values.at(store->value()),
++                   kind, rep, WriteBarrierKind::kNoWriteBarrier, 0, shift);
++        } else if (auto* load = op.TryCast<LoadTypedElementOp>()) {
++          values[id] = __ Load(spans_.at(load->buffer()).base, index, kind, rep, 0, shift);
++        } else if (auto* binary = op.TryCast<FloatBinopOp>()) {
++          values[id] = __ Simd128Binop(values.at(binary->left()), values.at(binary->right()),
++                                       PackedKind(binary->kind));
++        } else {
++          DCHECK(op.Is<ChangeOp>());
++          // Both nonnegative Int32 counters are exactly representable.
++          values[id] = __ Simd128Binop(splat(__ ChangeInt32ToFloat64(first)),
++                                       lanes, Packed::kF64x2Add);
 +        }
 +      }
 +      GOTO(pairs, __ Word32Add(first, 2));
@@ -10785,9 +10819,10 @@ index 00000000..8b6e4aa5
 +    BIND(tail, next);
 +    tails_.emplace(loop.counter, next);
 +    if (std::getenv("TURBOLIGHT_EXPLAIN")) {
-+      std::cerr << "private-loop lanes=2 operations=" << group.operations.size() << '\n';
++      std::cerr << "private-loop lanes=2 simd=f64x2 operations=" << group.operations.size() << '\n';
 +    }
 +  }
++#endif
 +
 +  OpIndex REDUCE_INPUT_GRAPH(Phi)(OpIndex id, const PhiOp& op) {
 +    if (fast_) {
@@ -10812,9 +10847,11 @@ index 00000000..8b6e4aa5
 +          V<WordPtr> limit = __ MapToNewGraph(bound);
 +          __ GotoIfNot(LIKELY(__ UintPtrLessThanOrEqual(length_, limit)), restart_);
 +        }
++#ifdef V8_ENABLE_SIMD128
 +        if (auto group = groups_.find(op.destination); group != groups_.end()) {
 +          EmitGroups(*found->second, group->second);
 +        }
++#endif
 +      }
 +    }
 +    if (!size_.valid() || fast_ || op.destination != blocks_.front()) {

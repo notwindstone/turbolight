@@ -977,7 +977,7 @@ legality. Before SIMD, runtime range checks must establish disjointness for
 uncertain origins or retain scalar execution.
 
 **Grouping private iterations (6.4a.3).** The private reducer uses these
-relationships to schedule two scalar iterations together. It requires a
+relationships to schedule two iterations together. It requires a
 bounded unit-step loop with direct Float64 accesses, at least one store
 and no loop phi except the counter. Each store must use supported numeric
 operations or loop invariants. A carried, unknown or potentially aliasing
@@ -993,6 +993,25 @@ guarded length. Poll once per group and restart in managed code on an
 interrupt. Pass the first unprocessed counter to the original scalar loop
 for zero or one remaining iteration. Reductions retain their scalar order.
 `--explain` reports `private-loop lanes=2` for each emitted group loop.
+
+**Packed Float64 groups (6.4b.1).** On a host with V8 SIMD128 support,
+the group schedule lowers to two-lane Float64 operations. Broadcast constants
+and loop-invariant numbers before the loop. For counter values, add the lane
+offsets `[0, 1]` to the broadcast first index. Both indices are nonnegative
+Int32 values and the addition is exact. Each add, subtract, multiply and
+divide keeps its own rounding step. Keep reductions and managed loops scalar.
+
+A packed access transfers 16 bytes at `base + 8 * first`. Neither the peeled
+prefix nor the preceding span needs to be a multiple of 16 bytes. Use the
+target's unaligned access support. The second-index guard covers the whole
+transfer. No SIMD value crosses into the scalar tail or a managed frame.
+Hosts without SIMD128 retain the original scalar loop.
+
+Look for `private-loop lanes=2 simd=f64x2` under `--explain`. To inspect
+machine code, run the compiler host with `--print-opt-code` and
+`--print-opt-code-filter=run` on `array-private-update`. Use a separate
+ordinary build for execution because tracing flags can change the snapshot
+compatibility check.
 
 | Technique | Purpose in Turboshaft |
 | --- | --- |
