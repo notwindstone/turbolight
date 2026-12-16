@@ -253,6 +253,68 @@ const fixtures = [
     ],
   },
   {
+    name: "versioned-affine",
+    marker: "affine=2",
+    source: `const values = new Float64Array(16);
+    export function run(limit: number, stride: number, base: number) {
+      let total = 0;
+      for (let index = 0; index < limit; ++index) {
+        values[index] = values[index] + index + 1;
+        total += values[base + index * stride];
+      }
+      return observe(total, values[0], values[1], values[2], values[7]);
+    }`,
+    batches: [
+      { calls: ["[8,2,1]", "[8,-2,15]", "[8,0,3]", "[0,1,1]", "[3.5,1,0]"], nativePrefix: 5 },
+      ...independent(["[8,2,2]", "[8,-2,13]", "[3,2147483647,0]", "[3,0.5,0]", '[3,"1",0]']),
+    ],
+  },
+  {
+    name: "versioned-descending-affine",
+    marker: "typed-loop step=-2 bounds=1 affine=2",
+    source: `const values = new Float64Array(16);
+    export function run(limit: number, base: number, stride: number) {
+      values[3] = 4;
+      let total = 0;
+      for (let index = 7; index >= limit; index -= 2) total += values[base - index * stride];
+      return observe(total);
+    }`,
+    batches: [
+      { calls: ["[0,15,2]", "[1,0,-1]", "[0,16,2]"], nativePrefix: 3 },
+      ...independent(["[0,17,2]", "[0,-2147483648,1]", "[0,1,-2147483648]", "[-1,15,2]"]),
+    ],
+  },
+  {
+    name: "versioned-sequential",
+    marker: "typed-loop step=1",
+    source: `const values = new Float64Array(16);
+    export function run(start: number, end: number) {
+      let index = start - 0;
+      for (; index < end; ++index) values[index] = index * end;
+      let total = 0;
+      for (let other = end - 1; other >= 0; --other) total += values[other];
+      return observe(index, total, values[0], values[7]);
+    }`,
+    batches: [
+      { calls: ["[2,16]", "[-0,0]", "[-0,8]", "[10,4]"], nativePrefix: 4 },
+      ...independent(["[2.5,8]", "[2,7.5]", "[0,17]", "[-1,8]"]),
+    ],
+  },
+  {
+    name: "versioned-backward",
+    marker: "typed-loop step=-1",
+    source: `const values = new Float64Array(16);
+    export function run(start: number, limit: number) {
+      let index = start - 0;
+      for (; index >= limit; --index) values[index] = index * start;
+      return observe(index, values[0], values[1], values[7], values[15]);
+    }`,
+    batches: [
+      { calls: ["[15,0]", "[7,1.5]", "[3,8]", "[-0,0]"], nativePrefix: 4 },
+      ...independent(["[7.5,1]", "[3,-1]", "[16,0]", "[4294967297,4294967295]", '["4",0]']),
+    ],
+  },
+  {
     name: "versioned-stride",
     marker: "typed-loop step=3",
     source: `const values = new Float64Array(11);

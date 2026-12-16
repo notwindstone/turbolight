@@ -1524,6 +1524,75 @@ test("versioned loops keep fractional limits native and resume after earlier sto
     ["1", "1", "1", "1", "1", "0", "0"]);
 });
 
+test("affine checks distinguish two indices into the same view after a store", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    const values = new Float64Array(7);
+    export function run(limit: number) {
+      let total = 0;
+      for (let index = 0; index < limit; ++index) {
+        values[2 * index] = values[2 * index] + 1;
+        total += values[2 * index + 1];
+      }
+      return total + values[0] + 10 * values[4] + 100 * values[6];
+    }
+  `, "--module", "run", ["--explain"]);
+  assert.match(diagnostics, /typed-loop step=1 bounds=2 affine=2/);
+  const result = run("[3]", "[4]", "[0]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "11\nNaN\n122\n");
+});
+
+test("descending nonunit counters preserve the final overshoot", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    const values = new Float64Array(64);
+    export function run(limit: number) {
+      let total = 0;
+      let index = 63;
+      for (; index >= limit; index -= 2) total += values[index];
+      return total + index;
+    }
+  `, "--module", "run", ["--explain"]);
+  assert.match(diagnostics, /typed-loop step=-2 bounds=1/);
+  const result = run("[0]", "[1.5]", "[64]", "[-1]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "-1\n1\n63\nNaN\n");
+});
+
+test("affine versioning declines multiplication with observable negative zero", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    const values = new Float64Array(8);
+    export function run(limit: number, stride: number, pivot: number) {
+      for (let index = 0; index < limit; ++index) {
+        const offset = (index - pivot) * stride;
+        values[4 + offset] = offset;
+      }
+      return 1 / values[4];
+    }
+  `, "--module", "run", ["--explain"]);
+  assert.match(diagnostics, /typed-index counters=1 arithmetic=3/);
+  assert.doesNotMatch(diagnostics, /typed-loop/);
+  const result = run("[5,1,2]", "[5,-1,2]", "[5,1,2]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "Infinity\n-Infinity\nInfinity\n");
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(match => match[1]),
+    ["1", "0", "0"]);
+});
+
+test("nonlinear indices cannot use affine endpoint guards", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    const values = new Float64Array(8);
+    export function run(limit: number) {
+      let total = 0;
+      for (let index = 0; index < limit; ++index) total += values[index * (limit - index)];
+      return total;
+    }
+  `, "--module", "run", ["--explain"]);
+  assert.doesNotMatch(diagnostics, /typed-loop/);
+  const result = run("[5]", "[6]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "0\nNaN\n");
+});
+
 test("versioned loop limits cannot wrap into a shorter integer trip count", t => {
   const { run, diagnostics } = compileFixture(t, `
     const values = new Float64Array(4);

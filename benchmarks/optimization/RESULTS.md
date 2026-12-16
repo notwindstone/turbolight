@@ -4,6 +4,37 @@ For the seven-round baseline at `9538dd4`, including typed-array kernels
 and a recursive depth sweep, see [Performance diagnostics](BASELINE.md).
 The historical experiments below use earlier compiler revisions.
 
+## Affine indices and descending loops
+
+Controlled comparison on 16 December 2026 against `973acb2`, Linux x64,
+AMD Ryzen 9 5950X, same pinned V8, Node.js 26.15.0, Bun 1.4.5 and Go 1.26.8.
+Use the same fixtures and runner with each compiler:
+
+```sh
+python3 benchmarks/optimization/run.py array-interleave array-backward array-add array-stride array-reuse matrix --rounds 7
+```
+
+Seven-process medians in milliseconds. First is the smaller Turbolight
+first call. Other columns show steady state; Go, Node and Bun come from
+the candidate run. The runner verifies results and output checksums.
+
+| Workload | First, before → after | Before | After | Go | Node | Bun |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| array-interleave | 0.177 → 0.154 | 0.275 | 0.102 | 0.219 | 0.193 | 0.202 |
+| array-backward | 0.160 → 0.136 | 0.279 | 0.081 | 0.132 | 0.287 | 0.269 |
+| array-add | 0.152 → 0.151 | 0.108 | 0.109 | 0.290 | 0.129 | 0.145 |
+| array-stride | 0.014 → 0.010 | 0.032 | 0.028 | 0.029 | 0.031 | 0.030 |
+| array-reuse | 0.161 → 0.150 | 0.279 | 0.274 | 0.317 | 0.304 | 0.392 |
+| matrix | 0.094 → 0.103 | 0.344 | 0.234 | 0.199 | 0.418 | 0.722 |
+
+The interleaved fast loop proves both offsets into one input separately.
+The backward fast loop uses integer addressing instead of checking a
+Float64-to-integer conversion per store. The cost of keeping the original
+loop is visible in the x64 `run` instruction size: 2,404 → 2,868 bytes
+for interleave and 2,152 → 2,456 for backward. The matrix inner loop
+now versions two row-relative indices; its first call was slightly slower
+despite better steady state. These are scalar results, not SIMD.
+
 ## Native scalar loop versioning
 
 Controlled comparison on 16 December 2026 against `b11420a`, Linux x64,

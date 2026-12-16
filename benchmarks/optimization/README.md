@@ -109,6 +109,8 @@ CPU, OS, and the interquartile range of process medians for multiple rounds.
 | `array-fill`, `array-copy`, `array-scale`, `array-add` | Write one output stream from the index, one input, one scaled input, or two inputs. |
 | `array-sum`, `array-dot` | Ordered reduction of one input or the products of two inputs. |
 | `array-stride` | Sum every eighth element over the same span, **one eighth** as many loads. |
+| `array-interleave` | Sum adjacent pairs from a double-length input into one output stream. |
+| `array-backward` | Fill the output from `n - 1` to zero using a runtime start. |
 | `matrix-kernel` | Accumulate into an existing matrix using flat indexing in both languages. |
 | `trees-depth` | Separate processes at depths 8, 10, 11, 14, 15, 16, 17 and 18. |
 

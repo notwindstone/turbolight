@@ -9090,16 +9090,17 @@ index 00000000..0dcf0e16
 +#endif  // V8_COMPILER_TURBOLIGHT_LAYOUT_H_
 diff --git a/src/compiler/turbolight-loops.h b/src/compiler/turbolight-loops.h
 new file mode 100644
-index 00000000..ef8773fc
+index 00000000..a8cd1599
 --- /dev/null
 +++ b/src/compiler/turbolight-loops.h
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,374 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_LOOPS_H_
 +#define V8_COMPILER_TURBOLIGHT_LOOPS_H_
 +
 +#include <algorithm>
 +#include <cstdlib>
 +#include <iostream>
++#include <optional>
 +#include <vector>
 +
 +#include "src/compiler/turboshaft/copying-phase.h"
@@ -9114,9 +9115,32 @@ index 00000000..ef8773fc
 +  OpIndex update;
 +  OpIndex comparison;
 +  OpIndex limit;
-+  uint32_t step = 0;
-+  std::vector<OpIndex> bounds;
++  OpIndex start;
++  int32_t step = 0;
++  bool floating = false;
++  using Checked = WordBinopDeoptOnOverflowOp;
++  std::vector<OpIndex> terms;
++  std::vector<std::pair<OpIndex, OpIndex>> bounds;
 +  std::vector<OpIndex> proven_checks;
++
++  bool IsTerm(OpIndex value) const {
++    return value == counter ||
++           std::find(terms.begin(), terms.end(), value) != terms.end();
++  }
++
++  OpIndex Index(const Graph& graph, OpIndex value) const {
++    if (floating) {
++      auto* cast = graph.Get(value).TryCast<ChangeOrDeoptOp>();
++      if (cast && cast->kind == ChangeOrDeoptOp::Kind::kFloat64ToInt64 &&
++          cast->minus_zero_mode == CheckForMinusZeroMode::kDontCheckForMinusZero &&
++          cast->input() == counter) return counter;
++    } else if (auto* cast = graph.Get(value).TryCast<ChangeOp>()) {
++      if ((cast->kind == ChangeOp::Kind::kZeroExtend ||
++           cast->kind == ChangeOp::Kind::kSignExtend) &&
++          IsTerm(cast->input())) return cast->input();
++    }
++    return OpIndex::Invalid();
++  }
 +
 +  bool Analyze(const Graph& graph, const Block* header, const Block* body) {
 +    if (header->PredecessorCount() != 2 ||
@@ -9133,39 +9157,68 @@ index 00000000..ef8773fc
 +    comparison = branch->condition();
 +    auto* test = graph.Get(comparison).TryCast<ComparisonOp>();
 +    if (!test || !header->Contains(comparison) ||
-+        test->kind != ComparisonOp::Kind::kSignedLessThan ||
 +        test->rep != RegisterRepresentation::Float64()) return false;
-+    limit = test->right();
++    bool descending = test->kind == ComparisonOp::Kind::kSignedLessThanOrEqual;
++    if (!descending && test->kind != ComparisonOp::Kind::kSignedLessThan) return false;
++    limit = descending ? test->left() : test->right();
 +    if (!invariant(limit)) return false;
-+    auto* cast = graph.Get(test->left()).TryCast<ChangeOp>();
-+    if (!cast || cast->kind != ChangeOp::Kind::kSignedToFloat ||
-+        cast->from != RegisterRepresentation::Word32()) return false;
-+    counter = cast->input();
++    counter = descending ? test->right() : test->left();
++    if (auto* cast = graph.Get(counter).TryCast<ChangeOp>()) {
++      if (cast->kind != ChangeOp::Kind::kSignedToFloat ||
++          cast->from != RegisterRepresentation::Word32()) return false;
++      counter = cast->input();
++    } else {
++      floating = true;
++    }
 +    auto* phi = graph.Get(counter).TryCast<PhiOp>();
 +    if (!phi || !header->Contains(counter) || phi->input_count != 2 ||
-+        phi->rep != RegisterRepresentation::Word32()) return false;
-+    auto* start = graph.Get(phi->input(0)).TryCast<ConstantOp>();
-+    if (!start || start->kind != ConstantOp::Kind::kWord32 ||
-+        start->word32() > INT32_MAX) return false;
++        phi->rep != (floating ? RegisterRepresentation::Float64()
++                             : RegisterRepresentation::Word32())) return false;
++    start = phi->input(0);
 +    update = phi->back_edge();
-+    auto* add = graph.Get(update).TryCast<WordBinopDeoptOnOverflowOp>();
-+    if (!add || !body->Contains(update) ||
-+        add->kind != WordBinopDeoptOnOverflowOp::Kind::kSignedAdd ||
-+        add->rep != WordRepresentation::Word32()) return false;
-+    auto is_index = [&](OpIndex value) {
-+      auto* extend = graph.Get(value).TryCast<ChangeOp>();
-+      return extend && extend->kind == ChangeOp::Kind::kZeroExtend &&
-+             extend->input() == counter;
-+    };
-+    if (add->input(0) != counter) {
-+      auto* narrow = graph.Get(add->input(0)).TryCast<ChangeOp>();
-+      if (!narrow || narrow->kind != ChangeOp::Kind::kTruncate ||
-+          !is_index(narrow->input())) return false;
++    if (!invariant(start) || !body->Contains(update)) return false;
++    const Operation& recurrence = graph.Get(update);
++    if (recurrence.input_count < 2) return false;
++    auto* stride = graph.Get(recurrence.input(1)).TryCast<ConstantOp>();
++    if (!stride) return false;
++    if (floating) {
++      auto* change = recurrence.TryCast<FloatBinopOp>();
++      if (!change || change->rep != FloatRepresentation::Float64() ||
++          change->input(0) != counter ||
++          stride->kind != ConstantOp::Kind::kFloat64 ||
++          (change->kind != FloatBinopOp::Kind::kAdd &&
++           change->kind != FloatBinopOp::Kind::kSub)) return false;
++      double delta = stride->float64().get_scalar();
++      if (change->kind == FloatBinopOp::Kind::kSub) delta = -delta;
++      if (!(delta >= -INT32_MAX && delta <= INT32_MAX) ||
++          delta != static_cast<int32_t>(delta)) return false;
++      step = static_cast<int32_t>(delta);
++    } else {
++      auto* checked = recurrence.TryCast<Checked>();
++      auto* plain = recurrence.TryCast<WordBinopOp>();
++      bool subtract;
++      if (checked && checked->rep == WordRepresentation::Word32()) {
++        subtract = checked->kind == Checked::Kind::kSignedSub;
++        if (!subtract && checked->kind != Checked::Kind::kSignedAdd) return false;
++      } else if (plain && plain->rep == WordRepresentation::Word32()) {
++        subtract = plain->kind == WordBinopOp::Kind::kSub;
++        if (!subtract && plain->kind != WordBinopOp::Kind::kAdd) return false;
++      } else {
++        return false;
++      }
++      if (recurrence.input(0) != counter) {
++        auto* narrow = graph.Get(recurrence.input(0)).TryCast<ChangeOp>();
++        if (!narrow || narrow->kind != ChangeOp::Kind::kTruncate ||
++            Index(graph, narrow->input()) != counter) return false;
++      }
++      if (stride->kind != ConstantOp::Kind::kWord32) return false;
++      step = static_cast<int32_t>(stride->word32());
++      if (subtract) {
++        if (step == INT32_MIN) return false;
++        step = -step;
++      }
 +    }
-+    auto* stride = graph.Get(add->input(1)).TryCast<ConstantOp>();
-+    if (!stride || stride->kind != ConstantOp::Kind::kWord32) return false;
-+    step = stride->word32();
-+    if (!step || step > INT32_MAX) return false;
++    if (!step || (step < 0) != descending) return false;
 +
 +    int accesses = 0;
 +    for (const Block* block : {header, body}) {
@@ -9183,18 +9236,44 @@ index 00000000..ef8773fc
 +          case Opcode::kBranch:
 +          case Opcode::kGoto:
 +            break;
-+          case Opcode::kWordBinopDeoptOnOverflow:
-+            if (id != update) return false;
++          case Opcode::kChangeOrDeopt:
++            if (block != body || !Index(graph, id).valid()) return false;
 +            break;
++          case Opcode::kWordBinopDeoptOnOverflow: {
++            if (id == update) break;
++            const auto& term = op.Cast<Checked>();
++            if (floating || block != body || terms.size() >= 8 ||
++                term.rep != WordRepresentation::Word32() ||
++                term.mode != CheckForMinusZeroMode::kDontCheckForMinusZero ||
++                (term.kind != Checked::Kind::kSignedAdd &&
++                 term.kind != Checked::Kind::kSignedSub &&
++                 term.kind != Checked::Kind::kSignedMul)) return false;
++            int varying = 0;
++            for (OpIndex input : {op.input(0), op.input(1)}) {
++              if (IsTerm(input)) {
++                ++varying;
++              } else if (auto* constant = graph.Get(input).TryCast<ConstantOp>()) {
++                if (constant->kind != ConstantOp::Kind::kWord32) return false;
++              } else if (!invariant(input)) {
++                return false;
++              }
++            }
++            if (!varying || (varying == 2 && term.kind == Checked::Kind::kSignedMul)) return false;
++            terms.push_back(id);
++            break;
++          }
 +          case Opcode::kDeoptimizeIf: {
 +            const auto& check = op.Cast<DeoptimizeIfOp>();
 +            auto* bound = graph.Get(check.condition()).TryCast<ComparisonOp>();
 +            if (block != body || !check.negated || !bound ||
 +                bound->kind != ComparisonOp::Kind::kUnsignedLessThan ||
 +                bound->rep != RegisterRepresentation::Word64() ||
-+                !is_index(bound->left()) || !invariant(bound->right())) return false;
-+            if (std::find(bounds.begin(), bounds.end(), bound->right()) == bounds.end()) {
-+              bounds.push_back(bound->right());
++                !invariant(bound->right())) return false;
++            auto index = Index(graph, bound->left());
++            if (!index.valid()) return false;
++            auto key = std::make_pair(index, bound->right());
++            if (std::find(bounds.begin(), bounds.end(), key) == bounds.end()) {
++              bounds.push_back(key);
 +            }
 +            proven_checks.push_back(id);
 +            break;
@@ -9205,7 +9284,7 @@ index 00000000..ef8773fc
 +                            ? op.Cast<LoadTypedElementOp>().array_type
 +                            : op.Cast<StoreTypedElementOp>().array_type;
 +            if (type != kExternalFloat64Array || block != body ||
-+                !is_index(op.input(3)) || !invariant(op.input(0)) ||
++                !Index(graph, op.input(3)).valid() || !invariant(op.input(0)) ||
 +                !invariant(op.input(1)) || !invariant(op.input(2))) return false;
 +            ++accesses;
 +            break;
@@ -9233,47 +9312,121 @@ index 00000000..ef8773fc
 +    auto info = finder_.GetLoopInfo(header);
 +    TurbolightLoopPlan plan;
 +    if (info.has_inner_loops || info.block_count != 2 ||
-+        !__ CanCreateNVariables(2 * info.op_count) ||
++        !__ CanCreateNVariables(2 * info.op_count + 1) ||
 +        !plan.Analyze(__ input_graph(), header, info.end)) {
 +      return Next::ReduceInputGraphGoto(id, jump);
 +    }
-+    V<Float64> limit = __ MapToNewGraph(plan.limit);
-+    limit32_ = __ TruncateWord64ToWord32(
-+        __ TruncateFloat64ToInt64OverflowToMin(limit));
-+    V<Word32> eligible = __ Float64Equal(__ ChangeInt32ToFloat64(limit32_), limit);
-+    eligible = __ Word32BitwiseAnd(eligible, __ Uint32LessThanOrEqual(
-+        limit32_, INT32_MAX - (plan.step - 1)));
-+    auto wide = __ ChangeUint32ToUint64(limit32_);
-+    for (OpIndex bound : plan.bounds) {
-+      eligible = __ Word32BitwiseAnd(eligible, __ Uint64LessThanOrEqual(
-+          wide, __ MapToNewGraph(bound)));
++    V<Word32> eligible = __ Word32Constant(1);
++    auto require = [&](V<Word32> condition) {
++      eligible = __ Word32BitwiseAnd(eligible, condition);
++    };
++    auto exact = [&](V<Float64> value) {
++      auto result = __ TruncateWord64ToWord32(
++          __ TruncateFloat64ToInt64OverflowToMin(value));
++      require(__ Float64Equal(__ ChangeInt32ToFloat64(result), value));
++      return result;
++    };
++    limit32_ = exact(__ MapToNewGraph(plan.limit));
++    V<Word32> start = plan.floating ? exact(__ MapToNewGraph(plan.start))
++                                    : V<Word32>::Cast(__ MapToNewGraph(plan.start));
++    require(__ Uint32LessThanOrEqual(start, INT32_MAX));
++    require(__ Uint32LessThanOrEqual(limit32_,
++        plan.step > 0 ? INT32_MAX - (plan.step - 1) : INT32_MAX));
++    for (auto [index, bound] : plan.bounds) {
++      if (index != plan.counter) continue;
++      auto length = __ MapToNewGraph(bound);
++      require(plan.step > 0
++                  ? __ Uint64LessThanOrEqual(__ ChangeUint32ToUint64(limit32_), length)
++                  : __ Uint64LessThan(__ ChangeUint32ToUint64(start), length));
++    }
++    if (!plan.terms.empty()) {
++      auto end = plan.step > 0 ? __ Word32Sub(limit32_, 1) : limit32_;
++      for (auto endpoint : {start, end}) {
++        std::vector<std::pair<OpIndex, V<Word64>>> values;
++        values.emplace_back(plan.counter, __ ChangeInt32ToInt64(endpoint));
++        auto evaluate = [&](OpIndex input) -> V<Word64> {
++          for (auto [term, result] : values) {
++            if (term == input) return result;
++          }
++          if (auto* constant = __ input_graph().Get(input).template TryCast<ConstantOp>()) {
++            int64_t value = static_cast<int32_t>(constant->word32());
++            return __ Word64Constant(value);
++          }
++          return __ ChangeInt32ToInt64(__ MapToNewGraph(input));
++        };
++        for (auto term : plan.terms) {
++          const auto& op = __ input_graph().Get(term).template Cast<WordBinopDeoptOnOverflowOp>();
++          auto left = evaluate(op.input(0));
++          auto right = evaluate(op.input(1));
++          using Kind = WordBinopDeoptOnOverflowOp::Kind;
++          auto result = op.kind == Kind::kSignedAdd ? __ Word64Add(left, right)
++                      : op.kind == Kind::kSignedSub ? __ Word64Sub(left, right)
++                                                    : __ Word64Mul(left, right);
++          require(__ Word64Equal(result, __ ChangeInt32ToInt64(
++              __ TruncateWord64ToWord32(result))));
++          values.emplace_back(term, result);
++        }
++        for (auto [index, bound] : plan.bounds) {
++          if (index == plan.counter) continue;
++          auto value = evaluate(index);
++          require(__ Int64LessThanOrEqual(0, value));
++          require(__ Uint64LessThan(value, __ MapToNewGraph(bound)));
++        }
++      }
 +    }
 +    auto blocks = finder_.GetLoopBody(header);
 +    IF (LIKELY(eligible)) {
 +      fast_ = &plan;
++      if (plan.floating) {
++        induction_ = __ NewVariable(RegisterRepresentation::Word32());
++        __ SetVariable(*induction_, start);
++      }
 +      __ CloneSubGraph(blocks, true);
++      induction_.reset();
 +      fast_ = nullptr;
 +    } ELSE {
 +      __ CloneSubGraph(blocks, true);
 +    }
 +    if (std::getenv("TURBOLIGHT_EXPLAIN")) {
 +      std::cerr << "typed-loop step=" << plan.step << " bounds="
-+                << plan.bounds.size() << std::endl;
++                << plan.bounds.size() << " affine=" << plan.terms.size() << std::endl;
 +    }
 +    return {};
 +  }
 +
 +  OpIndex REDUCE_INPUT_GRAPH(Comparison)(OpIndex id, const ComparisonOp& op) {
 +    if (fast_ && id == fast_->comparison) {
-+      return __ Int32LessThan(__ MapToNewGraph(fast_->counter), limit32_);
++      current_ = induction_ ? __ GetVariable(*induction_) : __ MapToNewGraph(fast_->counter);
++      return fast_->step > 0 ? __ Int32LessThan(current_, limit32_)
++                             : __ Int32LessThanOrEqual(limit32_, current_);
 +    }
 +    return Next::ReduceInputGraphComparison(id, op);
 +  }
 +
++  OpIndex REDUCE_INPUT_GRAPH(FloatBinop)(OpIndex id, const FloatBinopOp& op) {
++    if (fast_ && id == fast_->update) {
++      auto next = __ Word32Add(current_, fast_->step);
++      __ SetVariable(*induction_, next);
++      return __ ChangeInt32ToFloat64(next);
++    }
++    return Next::ReduceInputGraphFloatBinop(id, op);
++  }
++
++  OpIndex REDUCE_INPUT_GRAPH(ChangeOrDeopt)(OpIndex id, const ChangeOrDeoptOp& op) {
++    if (fast_ && induction_) return __ ChangeUint32ToUint64(current_);
++    return Next::ReduceInputGraphChangeOrDeopt(id, op);
++  }
++
 +  OpIndex REDUCE_INPUT_GRAPH(WordBinopDeoptOnOverflow)(
 +      OpIndex id, const WordBinopDeoptOnOverflowOp& op) {
-+    if (fast_ && id == fast_->update) {
-+      return __ Word32Add(__ MapToNewGraph(fast_->counter), fast_->step);
++    if (fast_) {
++      if (id == fast_->update) return __ Word32Add(current_, fast_->step);
++      OpIndex left = __ MapToNewGraph(op.input(0));
++      OpIndex right = __ MapToNewGraph(op.input(1));
++      using Kind = WordBinopDeoptOnOverflowOp::Kind;
++      if (op.kind == Kind::kSignedAdd) return __ Word32Add(left, right);
++      if (op.kind == Kind::kSignedSub) return __ Word32Sub(left, right);
++      return __ Word32Mul(left, right);
 +    }
 +    return Next::ReduceInputGraphWordBinopDeoptOnOverflow(id, op);
 +  }
@@ -9290,6 +9443,8 @@ index 00000000..ef8773fc
 +  LoopFinder finder_{__ phase_zone(), &__ input_graph(), LoopFinder::Config{}};
 +  const TurbolightLoopPlan* fast_ = nullptr;
 +  V<Word32> limit32_;
++  V<Word32> current_;
++  std::optional<Variable> induction_;
 +};
 +
 +#include "src/compiler/turboshaft/undef-assembler-macros.inc"

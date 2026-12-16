@@ -724,10 +724,11 @@ typed-array guards. See the [measurements](benchmarks/optimization/RESULTS.md#ch
 
 **Implemented: native scalar loop versioning.** After graph construction,
 before Turboshaft machine lowering and unrolling, the AOT host looks for
-small two-block loops with a single backedge. The header compares a
-nonnegative Word32 induction variable converted to Float64 against an
-invariant Float64 limit. Its start and positive step are integer constants.
-The body uses the counter directly for Float64 typed element accesses.
+small two-block loops with a single backedge. The header tests `i < limit`
+with a positive constant integer step or `limit <= i` with a negative one.
+The comparison uses Float64, with a Word32 or Float64 induction variable.
+Float64 counters support direct indexing; Word32 counters also support
+affine indices. The start and limit must be loop invariant.
 The buffer, base, external pointer and checked bounds must already be
 loop-invariant SSA values. The pass neither reads new array metadata nor
 assumes a TypeScript prediction is true. It declines calls, other exits,
@@ -735,12 +736,26 @@ unrecognized checks and operations outside a restricted set. Existing
 map and buffer validity guards remain in place.
 
 At the loop entry, possibly **after** TurboFan has peeled an iteration,
-convert the limit without deoptimizing and check that it round-trips
-through signed Int32. Require `0 <= limit <= INT32_MAX - (step - 1)` and
-`limit <= bound` for each distinct unsigned upper bound. On every body
-iteration, `0 <= i < limit` therefore implies both `i < bound` and
-`i + step <= INT32_MAX`, including the last update. A limit of negative
-zero compares like zero. No floating-point accumulator is narrowed.
+require exact nonnegative Int32 start and limit with non-deoptimizing
+round-trip checks for Float64 inputs. For ascending direct accesses require
+`limit <= INT32_MAX - (step - 1)` and `limit <= bound`. For descending
+accesses require `start < bound`. Each descending update starts at `i >= 0`,
+so even the final overshoot fits Int32. A parallel integer phi drives the
+fast Float64 loop's comparison and addressing. Keep the original phi for
+data and frame states, including an initial negative zero. Convert the
+integer update back to Float64; a nonzero integer step cannot produce
+negative zero within this domain. No floating-point accumulator is narrowed.
+
+**Affine indices.** Admit up to eight checked signed Word32 additions,
+subtractions and multiplications without minus-zero checks. At most one
+operand of a product may vary. Evaluate this expression graph in Word64
+at the start and at `limit - 1` (ascending) or `limit` (descending). These
+endpoints cover a superset of the visited indices for nonunit steps. Check
+that each intermediate fits signed Int32 at both endpoints. By induction,
+each operation then has Int32 inputs, fits Word64 and is affine throughout
+the interval, so its extrema occur at endpoints. Check each derived index
+against zero and its own exclusive bound at both ends, even when two
+indices use the same view. No memory access moves ahead of a guard.
 
 Turboshaft's `CloneSubGraph` builds two native paths with a common exit.
 The fast copy uses an integer comparison and plain Word32 addition and
@@ -750,10 +765,12 @@ including overlapping views. A failed guard enters the original loop at
 its current counter and accumulator, not the beginning of the function.
 That loop can still deoptimize on an actual out-of-bounds access.
 `--explain` reports `typed-loop step=1 bounds=3` for `array-add`; it counts
-distinct guarded limits, not dynamic executions. See [results and code size](benchmarks/optimization/RESULTS.md#native-scalar-loop-versioning).
+distinct index/bound pairs, not dynamic executions. `affine` counts proven
+arithmetic operations. See [results and code size](benchmarks/optimization/RESULTS.md#affine-indices-and-descending-loops).
 
-**Next:** extend the proof to affine indices, descending loops and nested
-loops. Keep unsupported cases on the original path.
+**Next:** extend the proof across nested loops. An inner loop can already
+use an outer-loop value as an invariant, but guards run at each inner entry.
+Runtime induction steps and nonlinear expressions remain unsupported.
 
 | Technique | Purpose in Turboshaft |
 | --- | --- |
