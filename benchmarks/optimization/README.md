@@ -47,7 +47,7 @@ It builds each program in a temporary directory.
 | ordinary | Turbolight with `--no-inline --no-scalar-calls` |
 | private | Turbolight with `--no-inline`. Helpers can receive separate field values. |
 | default | Turbolight with its usual optimizations, including inlining |
-| private-buffers | Added by `--private-buffers`: compare the experimental private storage path against `default` in the same run. |
+| managed-buffers | Added by `--private-buffers`: compile with `--no-private-buffers` to compare with the enabled default in the same run. |
 | Go | Standard `go build` |
 | Go-noinline | `go build -gcflags=-l` disables inlining in the test package. |
 | Node, Bun | Both engines execute the JavaScript from the ordinary build. |

@@ -9,6 +9,10 @@ test("parseCli handles module mode, factory mode, flags and host overrides", () 
   assert.deepEqual(mod.names, ["run", "helper"]);
   assert.equal(mod.frozen, true);
   assert.equal(mod.explain, true);
+  assert.equal(mod.privateBuffers, true);
+  const args = ["app.ts", "--module", "run", "[]", "out"];
+  assert.equal(parseCli(["--no-private-buffers", ...args]).privateBuffers, false);
+  assert.throws(() => parseCli(["--no-private-buffers", "--private-buffers", ...args]), /Conflicting/);
   assert.equal(mod.inline, false);
   assert.equal(mod.unboxed, true);
   assert.match(mod.host, /v8\/out\/x64\.release\/runtime\/tlcompile$/);

@@ -1529,6 +1529,7 @@ for (const profile of [[], ["--compat"]]) {
     const source = fs.readFileSync(path.join(root, "benchmarks/arrays/fixture.ts"), "utf8");
     const { diagnostics, run } = compileFixture(t, source, "--module", "run", ["--explain", ...profile]);
     assert.match(diagnostics, /region=restart-candidate loops=2 polls=4 exits=2/);
+    assert.match(diagnostics, /private-buffer zero=required bounded-loops=2/);
     const result = run("[0,2]", "[4,2]", "[3.5,2]");
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, "0\n6\nNaN\n");
@@ -1566,7 +1567,8 @@ function privateFixture(t, source, options = []) {
 for (const profile of [[], ["--compat"]]) {
   test(`private buffer capacity and disabled region ${profile}`, t => {
     const source = fs.readFileSync(path.join(root, "benchmarks/arrays/fixture.ts"), "utf8");
-    const { run, image } = privateFixture(t, source, profile);
+    const { run, image, diagnostics } = privateFixture(t, source, profile);
+    assert.match(diagnostics, /bounded-loops=2 direct-accesses=2/);
     const result = run("[0,2]", "[524287,2]", "[524288,2]", "[32,2]", "[4,\"2\"]");
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, "0\n137438167041\n137438691328\n496\n6\n");
@@ -1581,8 +1583,28 @@ for (const profile of [[], ["--compat"]]) {
   });
 }
 
+test("private buffer opt-out preserves managed allocation and rejects the old region ABI", t => {
+  const source = fs.readFileSync(path.join(root, "benchmarks/arrays/fixture.ts"), "utf8");
+  const { run, image, diagnostics } = compileFixture(t, source, "--module", "run",
+    ["--explain", "--no-private-buffers"]);
+  assert.doesNotMatch(diagnostics, /private-buffer zero=/);
+  const result = run("[4096,2]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /array_buffer_before=0 array_buffer_after=32768/);
+  const data = fs.readFileSync(image).subarray(0, -32);
+  const header = data.indexOf("TLAOT001");
+  assert.ok(header > 0);
+  const features = header + 20 + data.readUInt32LE(header + 16);
+  assert.ok(data[features] & 32);
+  data[features] &= ~32;
+  fs.writeFileSync(image, Buffer.concat([data, createHash("sha256").update(data).digest()]));
+  const mismatch = run("[4,2]");
+  assert.equal(mismatch.status, 1);
+  assert.match(mismatch.stderr, /build\/ABI/);
+});
+
 test("private buffer clears bytes left by a previous invocation", t => {
-  const { run } = privateFixture(t, `
+  const { run, diagnostics } = privateFixture(t, `
     export function run(n: number, limit: number) {
       const values = new Float64Array(n);
       for (let index = 0; index < limit; ++index) values[index] = index;
@@ -1591,11 +1613,29 @@ test("private buffer clears bytes left by a previous invocation", t => {
       return total;
     }
   `);
+  assert.match(diagnostics, /bounded-loops=1 direct-accesses=1/);
   const result = run("[16,16]", "[16,3]", "[16,0]", "[16,17]");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "120\n3\n0\n120\n");
   assert.equal(result.stderr.match(/buffers=1 restarts=0 zeroed=128/g)?.length, 3);
   assert.match(result.stderr, /buffers=0 restarts=1 zeroed=128/);
+});
+
+test("private buffer range proof accepts strided writes without assuming full coverage", t => {
+  const { run, diagnostics } = privateFixture(t, `
+    export function run(n: number, delta: number) {
+      const values = new Float64Array(n);
+      for (let index = 0; index < n; index += 2) values[index] = index * delta;
+      let total = 0;
+      for (let index = 0; index < n; ++index) total += values[index];
+      return total;
+    }
+  `);
+  assert.match(diagnostics, /bounded-loops=2 direct-accesses=2/);
+  const result = run("[7,2]", "[6,-1]", "[1,3]", "[0,0]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "24\n-6\n0\n0\n");
+  assert.equal(result.stderr.match(/buffers=1 restarts=0/g)?.length, 4);
 });
 
 test("private buffer falls back to a replaced constructor with the expected result map", t => {

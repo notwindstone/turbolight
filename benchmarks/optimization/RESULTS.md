@@ -4,6 +4,27 @@ For the seven-round baseline at `9538dd4`, including typed-array kernels
 and a recursive depth sweep, see [Performance diagnostics](BASELINE.md).
 The historical experiments below use earlier compiler revisions.
 
+## Private scalar ranges (6.3f.3b)
+
+Seven rounds on 16 December 2026, Linux x64, Ryzen 9 5950X, V8 `085d36ab`,
+Node.js 26.15.0, Bun 1.4.5, Go 1.26.8. The benchmark runner compared a
+saved `ae1e8ec` host with private buffers enabled against the new range
+lowering before changing the default and bumping the descriptor ABI. Times
+are process medians in ms; first and steady show old → new. Other columns
+are steady. All engines agreed on outputs.
+
+| Workload | First | Steady | Managed | Go | Node | Bun |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| arrays | 0.205 → 0.190 | 0.523 → 0.420 | 1.332 | 0.622 | 1.360 | 0.559 |
+| array-reuse | 0.204 → 0.190 | 0.300 → 0.322 | 0.303 | 0.401 | 0.325 | 0.447 |
+| array-touch | 0.212 → 0.205 | 1.086 → 1.089 | 1.039 | 0.151 | 1.052 | 0.116 |
+| array-alloc | 0.083 → 0.067 | 0.483 → 0.407 | 0.477 | 0.109 | 0.008 | 0.336 |
+
+Only `arrays` qualified. Its private copy removed two residual loops'
+direct-index checks and still cleared 2 MiB per full-size call. The control
+medians varied in both directions. To compare the current default with
+managed storage, run `python3 benchmarks/optimization/run.py arrays array-reuse array-touch array-alloc --private-buffers --rounds 7`.
+
 ## Guarded private execution (6.3f.3a)
 
 16 December 2026, `849ae92` plus the opt-in implementation. Linux x64,

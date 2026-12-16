@@ -28,7 +28,7 @@ export interface CliOptions {
 }
 
 const USAGE =
-  "Usage: compile.mjs [--host <path>] [--no-field-pruning] [--compat|--frozen-intrinsics] [--explain] [--private-buffers] [--no-inline] [--no-scalar-calls] [--unboxed-calls|--no-unboxed-calls] <input.ts> <exported factory|--module> <entry[,helper...]> <JSON argument array> <new directory>";
+  "Usage: compile.mjs [--host <path>] [--no-field-pruning] [--compat|--frozen-intrinsics] [--explain] [--private-buffers|--no-private-buffers] [--no-inline] [--no-scalar-calls] [--unboxed-calls|--no-unboxed-calls] <input.ts> <exported factory|--module> <entry[,helper...]> <JSON argument array> <new directory>";
 
 const DEFAULT_HOST = fileURLToPath(new URL("../v8/out/x64.release/runtime/tlcompile", import.meta.url));
 
@@ -44,6 +44,7 @@ export function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv = proce
       "frozen-intrinsics": { type: "boolean", default: false },
       explain: { type: "boolean", default: false },
       "private-buffers": { type: "boolean", default: false },
+      "no-private-buffers": { type: "boolean", default: false },
       "no-field-pruning": { type: "boolean", default: false },
       "no-inline": { type: "boolean", default: false },
       "no-scalar-calls": { type: "boolean", default: false },
@@ -52,6 +53,9 @@ export function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv = proce
     },
   });
   const frozen = !values.compat;
+  if (values["private-buffers"] && values["no-private-buffers"]) {
+    throw new Error("Conflicting private buffer options");
+  }
   if (!frozen && values["frozen-intrinsics"]) throw new Error("Conflicting intrinsics profiles");
   if (values["unboxed-calls"] && (values["no-unboxed-calls"] || values["no-scalar-calls"])) {
     throw new Error("Conflicting scalar call options");
@@ -91,7 +95,7 @@ export function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv = proce
     direct,
     frozen,
     explain: values.explain,
-    privateBuffers: values["private-buffers"],
+    privateBuffers: !values["no-private-buffers"],
     inline: !values["no-inline"],
     scalarCalls: !values["no-scalar-calls"],
     unboxed,

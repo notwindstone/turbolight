@@ -3382,10 +3382,10 @@ index ce2d91e3..b7cfc53f 100644
        case IrOpcode::kArgumentsLengthState:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..d7ebfd3b
+index 00000000..bcce1696
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,274 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -3435,6 +3435,7 @@ index 00000000..d7ebfd3b
 +  uint32_t flags = frozen ? (1u << 3) : 0;
 +  // Older artifacts can attach dependencies to unrelated map prefixes.
 +  flags |= 1u << 4;  // Private layout identity in map relocations.
++  flags |= 1u << 5;
 +#ifdef V8_COMPRESS_POINTERS
 +  flags |= 1u << 0;
 +#endif
@@ -9347,10 +9348,10 @@ index 00000000..0dcf0e16
 +#endif  // V8_COMPILER_TURBOLIGHT_LAYOUT_H_
 diff --git a/src/compiler/turbolight-loops.h b/src/compiler/turbolight-loops.h
 new file mode 100644
-index 00000000..625a3317
+index 00000000..9bd68eb6
 --- /dev/null
 +++ b/src/compiler/turbolight-loops.h
-@@ -0,0 +1,518 @@
+@@ -0,0 +1,529 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_LOOPS_H_
 +#define V8_COMPILER_TURBOLIGHT_LOOPS_H_
 +
@@ -9382,6 +9383,17 @@ index 00000000..625a3317
 +  std::vector<OpIndex> terms;
 +  std::vector<std::pair<OpIndex, OpIndex>> bounds;
 +  std::vector<OpIndex> proven_checks;
++
++  bool IsBoundedByLength(const Graph& graph, OpIndex length,
++                         uint32_t maximum) const {
++    if (floating || step <= 0 || !terms.empty() ||
++        maximum > static_cast<uint32_t>(INT32_MAX - (step - 1))) return false;
++    auto* first = graph.Get(start).TryCast<ConstantOp>();
++    auto* end = graph.Get(limit).TryCast<ConvertJSPrimitiveToUntaggedOrDeoptOp>();
++    return first && first->kind == ConstantOp::Kind::kWord32 &&
++           first->word32() <= INT32_MAX && end && end->input() == length &&
++           end->to_kind == ConvertJSPrimitiveToUntaggedOrDeoptOp::UntaggedKind::kFloat64;
++  }
 +
 +  static bool SupportsElement(ExternalArrayType type) {
 +    switch (type) {
@@ -10177,10 +10189,10 @@ index 00000000..6da80582
 +#endif
 diff --git a/src/compiler/turbolight-private.h b/src/compiler/turbolight-private.h
 new file mode 100644
-index 00000000..23549d1d
+index 00000000..0241cac7
 --- /dev/null
 +++ b/src/compiler/turbolight-private.h
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,289 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_PRIVATE_H_
 +#define V8_COMPILER_TURBOLIGHT_PRIVATE_H_
 +
@@ -10211,6 +10223,8 @@ index 00000000..23549d1d
 +class TurbolightPrivateReducer : public Next {
 +  using Region = TurbolightRegion;
 +  using Mem = MemoryRepresentation;
++  static constexpr uint32_t kMaxElements =
++      (Region::kCapacity - Region::kStart) / sizeof(double);
 +  static_assert(kSystemPointerSize == 8 && Region::kStart % sizeof(double) == 0);
 +
 + public:
@@ -10236,6 +10250,20 @@ index 00000000..23549d1d
 +    }
 +    if (blocks_.empty() || blocks_.front() != entry->destination) return;
 +    buffer_ = *candidate;
++    for (const auto& loop : plan_.loops) {
++      if (!loop.IsBoundedByLength(graph, buffer_->length, kMaxElements)) continue;
++      const Block& header = graph.Get(graph.BlockOf(loop.counter));
++      const Block* forward = header.LastPredecessor()->NeighboringPredecessor();
++      auto* jump = forward->LastOperation(graph).TryCast<GotoOp>();
++      if (!jump || jump->is_backedge || jump->destination != &header) continue;
++      bounded_.emplace(&header, &loop);
++      for (OpIndex id : graph.OperationIndices(*header.LastPredecessor())) {
++        const Operation& op = graph.Get(id);
++        if (op.Is<LoadTypedElementOp>() || op.Is<StoreTypedElementOp>()) {
++          if (loop.Index(graph, op.input(3)) == loop.counter) direct_.push_back(id);
++        }
++      }
++    }
 +  }
 +
 +  V<Float64> Number(OpIndex input) {
@@ -10258,6 +10286,15 @@ index 00000000..23549d1d
 +  }
 +
 +  V<None> REDUCE_INPUT_GRAPH(Goto)(OpIndex id, const GotoOp& op) {
++    if (fast_ && !op.is_backedge) {
++      if (auto found = bounded_.find(op.destination); found != bounded_.end()) {
++        for (auto [index, bound] : found->second->bounds) {
++          DCHECK_EQ(index, found->second->counter);
++          V<WordPtr> limit = __ MapToNewGraph(bound);
++          __ GotoIfNot(LIKELY(__ UintPtrLessThanOrEqual(length_, limit)), restart_);
++        }
++      }
++    }
 +    if (!buffer_ || fast_ || op.destination != blocks_.front()) {
 +      return Next::ReduceInputGraphGoto(id, op);
 +    }
@@ -10270,8 +10307,7 @@ index 00000000..23549d1d
 +    V<Object> length = __ MapToNewGraph(buffer_->length);
 +    __ GotoIfNot(LIKELY(__ ObjectIsSmi(length)), managed);
 +    V<Word32> count = __ UntagSmi(V<Smi>::Cast(length));
-+    __ GotoIfNot(LIKELY(__ Uint32LessThanOrEqual(count,
-+        (Region::kCapacity - Region::kStart) / sizeof(double))), managed);
++    __ GotoIfNot(LIKELY(__ Uint32LessThanOrEqual(count, kMaxElements)), managed);
 +    for (auto number : plan_.numbers) {
 +      if (number != buffer_->length) {
 +        __ GotoIfNot(LIKELY(__ ObjectIsNumber(__ MapToNewGraph(number))), managed);
@@ -10314,7 +10350,10 @@ index 00000000..23549d1d
 +    Increment(offsetof(Region, restarts));
 +    __ Goto(managed);
 +    __ BindReachable(managed);
-+    if (std::getenv("TURBOLIGHT_EXPLAIN")) std::cerr << "private-buffer zero=required\n";
++    if (std::getenv("TURBOLIGHT_EXPLAIN")) {
++      std::cerr << "private-buffer zero=required bounded-loops=" << bounded_.size()
++                << " direct-accesses=" << direct_.size() << '\n';
++    }
 +    return Next::ReduceInputGraphGoto(id, op);
 +  }
 +
@@ -10365,26 +10404,44 @@ index 00000000..23549d1d
 +    return Next::ReduceInputGraphTypedArrayLength(id, op);
 +  }
 +
-+  OpIndex CheckedIndex(OpIndex index) {
++  OpIndex REDUCE_INPUT_GRAPH(Comparison)(OpIndex id, const ComparisonOp& op) {
++    if (fast_) {
++      for (const auto& entry : bounded_) {
++        const auto& loop = *entry.second;
++        if (id == loop.comparison) {
++          return __ Uint32LessThan(__ MapToNewGraph(loop.counter),
++                                   __ TruncateWord64ToWord32(length_));
++        }
++      }
++    }
++    return Next::ReduceInputGraphComparison(id, op);
++  }
++
++  OpIndex CheckedIndex(OpIndex id, OpIndex index) {
 +    V<WordPtr> mapped = __ MapToNewGraph(index);
++    if (std::find(direct_.begin(), direct_.end(), id) != direct_.end()) return mapped;
 +    __ GotoIfNot(LIKELY(__ UintPtrLessThan(mapped, length_)), restart_);
 +    return mapped;
 +  }
 +
 +  OpIndex REDUCE_INPUT_GRAPH(LoadTypedElement)(OpIndex id, const LoadTypedElementOp& op) {
 +    if (!fast_) return Next::ReduceInputGraphLoadTypedElement(id, op);
-+    return __ LoadOffHeap(base_, CheckedIndex(op.index()), 0, Mem::Float64());
++    return __ LoadOffHeap(base_, CheckedIndex(id, op.index()), 0, Mem::Float64());
 +  }
 +
 +  V<None> REDUCE_INPUT_GRAPH(StoreTypedElement)(OpIndex id, const StoreTypedElementOp& op) {
 +    if (!fast_) return Next::ReduceInputGraphStoreTypedElement(id, op);
-+    auto index = CheckedIndex(op.index());
++    auto index = CheckedIndex(id, op.index());
 +    __ StoreOffHeap(base_, index, __ MapToNewGraph(op.value()), Mem::Float64(), 0);
 +    return {};
 +  }
 +
 +  V<None> REDUCE_INPUT_GRAPH(DeoptimizeIf)(OpIndex id, const DeoptimizeIfOp& op) {
 +    if (!fast_) return Next::ReduceInputGraphDeoptimizeIf(id, op);
++    for (const auto& entry : bounded_) {
++      const auto& checks = entry.second->proven_checks;
++      if (std::find(checks.begin(), checks.end(), id) != checks.end()) return {};
++    }
 +    auto test = __ MapToNewGraph(op.condition());
 +    if (op.negated) __ GotoIfNot(LIKELY(test), restart_);
 +    else __ GotoIf(UNLIKELY(test), restart_);
@@ -10396,6 +10453,9 @@ index 00000000..23549d1d
 +    if (!fast_) return Next::ReduceInputGraphWordBinopDeoptOnOverflow(id, op);
 +    V<Word32> left = V<Word32>::Cast(__ MapToNewGraph(op.input(0)));
 +    V<Word32> right = V<Word32>::Cast(__ MapToNewGraph(op.input(1)));
++    for (const auto& entry : bounded_) {
++      if (entry.second->update == id) return __ Word32Add(left, entry.second->step);
++    }
 +    auto checked = op.kind == WordBinopDeoptOnOverflowOp::Kind::kSignedAdd
 +                       ? __ Int32AddCheckOverflow(left, right)
 +                       : __ Int32SubCheckOverflow(left, right);
@@ -10412,6 +10472,8 @@ index 00000000..23549d1d
 +  std::optional<TurbolightBufferCandidate> buffer_;
 +  TurbolightPrivateRegion<TurbolightLoopPlan> plan_;
 +  std::vector<const Block*> blocks_;
++  std::map<const Block*, const TurbolightLoopPlan*> bounded_;
++  std::vector<OpIndex> direct_;
 +  bool fast_ = false;
 +  Block* restart_ = nullptr;
 +  V<WordPtr> owner_;

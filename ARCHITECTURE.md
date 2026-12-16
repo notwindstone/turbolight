@@ -846,7 +846,7 @@ the original graph is not itself safe to replay. `array-mirror` currently
 declines a checked Float64-to-Int32 conversion, and `matrix` needs other
 buffers. These diagnostics do not enable private execution.
 
-**Experimental private execution (6.3f.3a).** `--private-buffers` splits the
+**Guarded private execution (6.3f.3a).** Private buffer lowering splits the
 entry just before construction and clones the analyzed suffix in Turboshaft.
 The original constructor and loops remain available. A native-context load
 checks the evaluated target against the intrinsic, not a result map. Require
@@ -867,8 +867,23 @@ JS object. Boxing the final number occurs after the last private access.
 The trace counts successful buffers, restarts after acquisition, and bytes
 in completed zeroing passes. A partially interrupted clear is not counted.
 
-**Next steps.** Recover scalar range specialization in the private copy.
-Prove that no read can observe uninitialized bytes before omitting zeroing.
+**Private scalar ranges (6.3f.3b).** Enabled by default in both profiles;
+`--no-private-buffers` retains the managed path alone. Rebuild images and
+the runner together: native feature bit 5 identifies the enlarged region
+descriptor, including the private buffer counters. Older layouts are not
+compatible. The slot is reserved by the standalone runner for its entire
+image lifetime, and the shell uses a null slot.
+
+For ascending Word32 loops starting at a nonnegative constant, require
+that the limit converts the actual length operand and that even the largest
+permitted length plus `step - 1` fits signed Int32. A visited counter is
+then in `[0, length)` and the final update cannot overflow. Compare integers,
+check each original bound against the guarded length at the forward edge
+and remove direct-index checks only in the proven body. Peeled accesses,
+independent limits and unsupported ranges retain checks. Strided writes
+are safe under this proof but need not initialize the whole buffer.
+
+**Next steps.** Prove that no read can observe uninitialized bytes before omitting zeroing.
 Before SIMD, derive byte-range and cross-iteration dependencies (6.4a).
 
 | Technique | Purpose in Turboshaft |
