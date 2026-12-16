@@ -4512,14 +4512,15 @@ index 00000000..2cecbbcc
 +#endif
 diff --git a/src/compiler/turbolight-buffers.h b/src/compiler/turbolight-buffers.h
 new file mode 100644
-index 00000000..dc7f4b91
+index 00000000..6677b657
 --- /dev/null
 +++ b/src/compiler/turbolight-buffers.h
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,236 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_BUFFERS_H_
 +#define V8_COMPILER_TURBOLIGHT_BUFFERS_H_
 +
 +#include <iostream>
++#include <vector>
 +
 +#include "src/compiler/access-builder.h"
 +#include "src/compiler/turboshaft/use-map.h"
@@ -4608,6 +4609,114 @@ index 00000000..dc7f4b91
 +  }
 +};
 +
++template <typename LoopPlan>
++struct TurbolightPrivateRegion {
++  std::vector<LoopPlan> loops;
++  std::vector<OpIndex> numbers;
++  int polls = 0;
++  int exits = 0;
++
++  const char* Analyze(const Graph& graph, const TurbolightBufferCandidate& buffer) {
++    const auto& result = graph.Get(buffer.view).Cast<DidntThrowOp>();
++    if (result.has_catch_block || !graph.StartBlock().Contains(buffer.view) ||
++        graph.NextIndex(result.throwing_operation()) != buffer.view) {
++      return "entry";
++    }
++    if (graph.block_count() > 64) return "size";
++    for (const Block& block : graph.blocks()) {
++      if (block.IsLoop()) {
++        if (!loops.emplace_back().Analyze(graph, &block, block.LastPredecessor())) {
++          return "loop";
++        }
++      }
++      bool polled = false;
++      for (OpIndex id : graph.OperationIndices(block)) {
++        if (id <= buffer.view) continue;
++        const Operation& op = graph.Get(id);
++        switch (op.opcode) {
++          case Opcode::kConstant:
++          case Opcode::kFrameState:
++          case Opcode::kPrepareForLoop:
++          case Opcode::kComparison:
++          case Opcode::kShift:
++          case Opcode::kPhi:
++          case Opcode::kBranch:
++          case Opcode::kDeoptimizeIf:
++            break;
++          case Opcode::kGoto:
++            if (op.Cast<GotoOp>().is_backedge && !polled) return "missing-poll";
++            break;
++          case Opcode::kJSStackCheck:
++            if (op.Cast<JSStackCheckOp>().kind != JSStackCheckOp::Kind::kLoop) {
++              return "stack-check";
++            }
++            polled = true;
++            ++polls;
++            break;
++          case Opcode::kConvertJSPrimitiveToUntaggedOrDeopt: {
++            using Convert = ConvertJSPrimitiveToUntaggedOrDeoptOp;
++            const auto& conversion = op.Cast<Convert>();
++            if (conversion.to_kind != Convert::UntaggedKind::kFloat64 ||
++                (conversion.from_kind != Convert::JSPrimitiveKind::kNumber &&
++                 conversion.from_kind != Convert::JSPrimitiveKind::kNumberOrOddball) ||
++                !(conversion.input() < result.throwing_operation())) return "input";
++            numbers.push_back(conversion.input());
++            break;
++          }
++          case Opcode::kCheckMaps:
++          case Opcode::kTypedArrayLength:
++          case Opcode::kLoad:
++          case Opcode::kLoadTypedElement:
++          case Opcode::kStoreTypedElement:
++            if (op.input(0) != buffer.view) return "foreign-memory";
++            break;
++          case Opcode::kChange: {
++            using Kind = ChangeOp::Kind;
++            auto kind = op.Cast<ChangeOp>().kind;
++            if (kind != Kind::kSignedToFloat && kind != Kind::kZeroExtend &&
++                kind != Kind::kSignExtend && kind != Kind::kTruncate) return "change";
++            break;
++          }
++          case Opcode::kFloatBinop: {
++            using Kind = FloatBinopOp::Kind;
++            auto kind = op.Cast<FloatBinopOp>().kind;
++            if (kind != Kind::kAdd && kind != Kind::kSub && kind != Kind::kMul &&
++                kind != Kind::kDiv) return "arithmetic";
++            break;
++          }
++          case Opcode::kWordBinopDeoptOnOverflow: {
++            using Checked = WordBinopDeoptOnOverflowOp;
++            const auto& checked = op.Cast<Checked>();
++            if (checked.rep != WordRepresentation::Word32() ||
++                (checked.kind != Checked::Kind::kSignedAdd &&
++                 checked.kind != Checked::Kind::kSignedSub)) return "overflow";
++            break;
++          }
++          case Opcode::kConvertUntaggedToJSPrimitive: {
++            using Box = ConvertUntaggedToJSPrimitiveOp;
++            const auto& box = op.Cast<Box>();
++            const auto* exit = block.LastOperation(graph).TryCast<ReturnOp>();
++            if (!exit || exit->return_values().size() != 1 ||
++                exit->return_values()[0] != id ||
++                graph.NextIndex(id) != graph.PreviousIndex(block.end()) ||
++                box.kind != Box::JSPrimitiveKind::kNumber) return "boxing";
++            break;
++          }
++          case Opcode::kReturn:
++            ++exits;
++            break;
++          case Opcode::kCall: return "call";
++          case Opcode::kStore: return "store";
++          default: return "unsupported-op";
++        }
++      }
++    }
++    if (loops.empty() || !exits) return "shape";
++    return nullptr;
++  }
++};
++
++template <typename LoopPlan>
 +inline void ExplainTurbolightBuffers(const Graph& graph, JSHeapBroker* broker,
 +                                     Zone* zone) {
 +  UseMap uses(graph, zone);
@@ -4628,6 +4737,13 @@ index 00000000..dc7f4b91
 +      std::cerr << "local-f64 loads=" << candidate.loads << " stores="
 +                << candidate.stores << " states=" << candidate.states
 +                << " guards=constructor,length";
++      TurbolightPrivateRegion<LoopPlan> region;
++      if (const char* reason = region.Analyze(graph, candidate)) {
++        std::cerr << " region=reject reason=" << reason;
++      } else {
++        std::cerr << " region=restart-candidate loops=" << region.loops.size()
++                  << " polls=" << region.polls << " exits=" << region.exits;
++      }
 +    }
 +    std::cerr << '\n';
 +  }
@@ -9216,7 +9332,7 @@ index 00000000..0dcf0e16
 +#endif  // V8_COMPILER_TURBOLIGHT_LAYOUT_H_
 diff --git a/src/compiler/turbolight-loops.h b/src/compiler/turbolight-loops.h
 new file mode 100644
-index 00000000..541d8c35
+index 00000000..0a6e3e8a
 --- /dev/null
 +++ b/src/compiler/turbolight-loops.h
 @@ -0,0 +1,508 @@
@@ -9712,7 +9828,7 @@ index 00000000..541d8c35
 +  void Run(PipelineData* data, Zone* zone) {
 +    const Graph& graph = data->graph();
 +    if (std::getenv("TURBOLIGHT_EXPLAIN")) {
-+      ExplainTurbolightBuffers(graph, data->broker(), zone);
++      ExplainTurbolightBuffers<TurbolightLoopPlan>(graph, data->broker(), zone);
 +    }
 +    for (const Block& header : graph.blocks()) {
 +      if (!header.IsLoop()) continue;

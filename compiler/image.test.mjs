@@ -1524,6 +1524,39 @@ for (const profile of [[], ["--compat"]]) {
   });
 }
 
+for (const profile of [[], ["--compat"]]) {
+  test(`buffer region includes peeled polls and empty return ${profile}`, t => {
+    const source = fs.readFileSync(path.join(root, "benchmarks/arrays/fixture.ts"), "utf8");
+    const { diagnostics, run } = compileFixture(t, source, "--module", "run", ["--explain", ...profile]);
+    assert.match(diagnostics, /region=restart-candidate loops=2 polls=4 exits=2/);
+    const result = run("[0,2]", "[4,2]", "[3.5,2]");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "0\n6\nNaN\n");
+  });
+}
+
+for (const [effect, reason] of [["published = n;", "store"], ["record(n);", "call"]]) {
+  test(`buffer region rejects unrelated ${reason} even for a local view`, t => {
+    const { diagnostics, run } = compileFixture(t, `
+      export let published = 0;
+      function record(value: number) { published = value; }
+      export function run(n: number) {
+        const values = new Float64Array(n);
+        for (let index = 0; index < n; ++index) values[index] = index;
+        ${effect}
+        let total = 0;
+        for (let index = 0; index < n; ++index) total += values[index];
+        return total;
+      }
+    `, "--module", "run", ["--explain", "--no-inline", "--no-scalar-calls"]);
+    assert.match(diagnostics, /uses=local-f64 .*region=reject/);
+    assert.doesNotMatch(diagnostics, /region=restart-candidate/);
+    const result = run("[4]");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "6\n");
+  });
+}
+
 test("buffer candidates reject returned and unsupported views", t => {
   const { diagnostics } = compileFixture(t, `
     export function run(n: number) {

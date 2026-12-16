@@ -833,6 +833,19 @@ produce a candidate: the diagnostic does not establish its identity,
 numeric length, absence of effects, or safety of discarding frame states.
 It does not change the graph.
 
+**Restart diagnostics (6.3f.2b).** For local views, analyze the suffix from
+an uncaught construct in the entry block through all returns, including
+peeled iterations. This conservative boundary can reject work after the
+last use. Require supported two-block loops, a poll in each backedge block,
+numeric inputs available before construction, and no unrelated calls,
+stores or memory accesses. Allow number boxing immediately before return
+as an exit operation. `arrays` reports `region=restart-candidate loops=2
+polls=4 exits=2`. A candidate still requires runtime guards, checked
+accesses, interrupt handling and replacement of deoptimizing operations;
+the original graph is not itself safe to replay. `array-mirror` currently
+declines a checked Float64-to-Int32 conversion, and `matrix` needs other
+buffers. These diagnostics do not enable private execution.
+
 **Next steps.** Preserve the global lookup and argument effects exactly once;
 check the actual target against the intrinsic before bypassing construction.
 A later result map check cannot establish constructor identity. Account for
