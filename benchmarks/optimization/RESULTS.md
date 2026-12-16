@@ -4,6 +4,32 @@ For the seven-round baseline at `9538dd4`, including typed-array kernels
 and a recursive depth sweep, see [Performance diagnostics](BASELINE.md).
 The historical experiments below use earlier compiler revisions.
 
+## Guarded private execution (6.3f.3a)
+
+16 December 2026, `849ae92` plus the opt-in implementation. Linux x64,
+Ryzen 9 5950X, V8 `085d36ab`, Node.js 26.15.0, Bun 1.4.5, Go 1.26.8.
+Five-process medians in ms; first and steady compare the unchanged
+default lowering with `--private-buffers` in the same build. The other
+engines show steady state. Compare within this run, not across tables.
+
+```sh
+python3 benchmarks/optimization/run.py arrays array-reuse array-alloc array-touch trees --private-buffers --rounds 5
+```
+
+| Workload | First | Steady | Go | Node | Bun |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| arrays | 0.280 → 0.230 | 1.380 → 0.572 | 0.980 | 1.372 | 0.687 |
+| array-reuse | 0.160 → 0.164 | 0.291 → 0.291 | 0.342 | 0.366 | 0.402 |
+| array-alloc | 0.073 → 0.082 | 0.439 → 0.399 | 0.139 | 0.006 | 0.302 |
+| array-touch | 0.206 → 0.187 | 1.052 → 1.078 | 0.199 | 1.042 | 0.113 |
+| trees | 0.048 → 0.047 | 0.403 → 0.377 | 1.313 | 1.036 | 0.523 |
+
+Only `arrays` used private typed storage. Minor faults fell from 17,048
+to 1,604 and peak RSS from 78.2 to 17.8 MiB. Each full-size call cleared
+2 MiB of private storage. The private path still checks individual indices
+and arithmetic and takes nearly twice the time of `array-reuse`. The
+other rows are controls, not evidence of speedups from private buffers.
+
 ## Private storage baseline (6.3f.1)
 
 16 December 2026, compiler `e61ff60` with new trace counters and fixtures,

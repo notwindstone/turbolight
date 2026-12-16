@@ -150,7 +150,7 @@ def invoke(name, directory, label, calls, probe=False):
     stats = re.search(r"wall_ns=(\d+) peak_kib=(\d+) minor_faults=(\d+)", proc.stderr)
     record = dict(wall_ms=int(stats[1]) / 1e6, peak_kib=int(stats[2]), minor_faults=int(stats[3]))
     if label in CONFIGS:
-        expected = INLINE_COUNTS.get(name, 1) if label in ("default", "no-unboxed") else 0
+        expected = INLINE_COUNTS.get(name, 1) if label in ("default", "no-unboxed", "private-buffers") else 0
         times = [int(x) / 1e6 for x in re.findall(
             r"call_ns=(\d+) native=1 feedback=0 unchanged=1", proc.stderr)]
         if (len(times) != len(calls) or "initializer_native=1\n" not in proc.stderr
@@ -253,10 +253,13 @@ if __name__ == "__main__":
     parser.add_argument("fixtures", nargs="*", help=", ".join(choices))
     parser.add_argument("--diagnostics", action="store_true", help="Run kernels and the tree depth sweep")
     parser.add_argument("--d8", action="store_true", help="Include the checkout's V8 shell")
+    parser.add_argument("--private-buffers", action="store_true", help="Enable experimental private buffer lowering")
     parser.add_argument("--perf", type=Path, help="Save separate whole-process perf stat runs in a new directory")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--json", type=Path, help="Record each process and its individual calls")
     args = parser.parse_args()
+    if args.private_buffers:
+        CONFIGS["private-buffers"] = ["--private-buffers"]
     if args.diagnostics:
         args.fixtures.extend([*KERNELS, "trees-depth"])
     if args.rounds < 1 or any(name not in choices for name in args.fixtures):

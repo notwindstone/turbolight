@@ -1557,6 +1557,95 @@ for (const [effect, reason] of [["published = n;", "store"], ["record(n);", "cal
   });
 }
 
+function privateFixture(t, source, options = []) {
+  const fixture = compileFixture(t, source, "--module", "run", ["--explain", "--private-buffers", ...options]);
+  assert.match(fixture.diagnostics, /private-buffer zero=required/);
+  return fixture;
+}
+
+for (const profile of [[], ["--compat"]]) {
+  test(`private buffer capacity and disabled region ${profile}`, t => {
+    const source = fs.readFileSync(path.join(root, "benchmarks/arrays/fixture.ts"), "utf8");
+    const { run, image } = privateFixture(t, source, profile);
+    const result = run("[0,2]", "[524287,2]", "[524288,2]", "[32,2]", "[4,\"2\"]");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "0\n137438167041\n137438691328\n496\n6\n");
+    assert.match(result.stderr, /peak_bytes=4194296 .*buffers=1 restarts=0 zeroed=4194296/);
+    assert.equal(result.stderr.match(/buffers=1/g)?.length, 3);
+    assert.match(result.stderr, /array_buffer_before=0 array_buffer_after=4194304/);
+    const disabled = spawnSync(path.join(root, "scripts/run_image.sh"),
+      ["--trace", image, "[4096,2]"], { encoding: "utf8", env: { ...process.env, TURBOLIGHT_NO_REGION: "1" } });
+    assert.equal(disabled.status, 0, disabled.stderr);
+    assert.equal(disabled.stdout, "8386560\n");
+    assert.match(disabled.stderr, /array_buffer_before=0 array_buffer_after=32768/);
+  });
+}
+
+test("private buffer clears bytes left by a previous invocation", t => {
+  const { run } = privateFixture(t, `
+    export function run(n: number, limit: number) {
+      const values = new Float64Array(n);
+      for (let index = 0; index < limit; ++index) values[index] = index;
+      let total = 0;
+      for (let index = 0; index < n; ++index) total += values[index];
+      return total;
+    }
+  `);
+  const result = run("[16,16]", "[16,3]", "[16,0]", "[16,17]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "120\n3\n0\n120\n");
+  assert.equal(result.stderr.match(/buffers=1 restarts=0 zeroed=128/g)?.length, 3);
+  assert.match(result.stderr, /buffers=0 restarts=1 zeroed=128/);
+});
+
+test("private buffer falls back to a replaced constructor with the expected result map", t => {
+  const { run } = privateFixture(t, `
+    const Original = Float64Array;
+    let calls = 0;
+    globalThis.Float64Array = function(n: number) {
+      const values = new Original(n);
+      values[0] = ++calls;
+      return values;
+    } as any;
+    export function run(n: number) {
+      const values = new Float64Array(n);
+      let total = 0;
+      for (let index = 0; index < n; ++index) total += values[index];
+      return total;
+    }
+  `, ["--compat"]);
+  const result = run("[8]", "[8]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "1\n2\n");
+  assert.doesNotMatch(result.stderr, /buffers=1/);
+});
+
+test("private buffer preserves constructor lookup and argument effects on restart", t => {
+  const { run } = privateFixture(t, `
+    const Original = Float64Array;
+    let count = 0;
+    Object.defineProperty(globalThis, "Float64Array", {get() {
+      if (++count !== 1) throw Error("repeated lookup");
+      return Original;
+    }});
+    function size(n: number) {
+      if (++count !== 2) throw Error("repeated argument");
+      return n;
+    }
+    export function run(n: number, limit: number) {
+      const values = new Float64Array(size(n));
+      for (let index = 0; index < limit; ++index) values[index] = index;
+      let total = 0;
+      for (let index = 0; index < n; ++index) total += values[index];
+      return total;
+    }
+  `, ["--compat", "--no-inline", "--no-scalar-calls"]);
+  const result = run("[8,9]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "28\n");
+  assert.match(result.stderr, /buffers=0 restarts=1/);
+});
+
 test("buffer candidates reject returned and unsupported views", t => {
   const { diagnostics } = compileFixture(t, `
     export function run(n: number) {

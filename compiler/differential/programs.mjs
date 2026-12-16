@@ -82,6 +82,22 @@ const fixtures = [
     ],
   },
   {
+    name: "private-buffer-restart",
+    flags: ["--private-buffers"],
+    marker: "private-buffer zero=required",
+    source: `export function run(n: number, limit: number) {
+      const values = new Float64Array(n);
+      for (let index = 0; index < limit; ++index) values[index] = index;
+      let total = 0;
+      for (let index = 0; index < n; ++index) total += values[index];
+      return total;
+    }`,
+    batches: [
+      { calls: ["[32,32]", "[32,2]", "[32,0]", "[0,0]", "[524288,1]", "[16,16]"], nativePrefix: 6 },
+      ...independent(["[8,9]", "[8,2.5]", "[3.5,2]", '["4",2]', "[null,0]", "[[1,2],0]", "[-0,0]"]),
+    ],
+  },
+  {
     name: "private-numeric-composition",
     flags: ["--no-inline"],
     marker: "unboxed-call=split f64=2 result=f64,f64",

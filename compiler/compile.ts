@@ -22,12 +22,13 @@ export interface CliOptions {
   scalarCalls: boolean;
   unboxed: boolean;
   closedCalls: boolean;
+  privateBuffers: boolean;
   fieldPruning: boolean;
   host: string;
 }
 
 const USAGE =
-  "Usage: compile.mjs [--host <path>] [--no-field-pruning] [--compat|--frozen-intrinsics] [--explain] [--no-inline] [--no-scalar-calls] [--unboxed-calls|--no-unboxed-calls] <input.ts> <exported factory|--module> <entry[,helper...]> <JSON argument array> <new directory>";
+  "Usage: compile.mjs [--host <path>] [--no-field-pruning] [--compat|--frozen-intrinsics] [--explain] [--private-buffers] [--no-inline] [--no-scalar-calls] [--unboxed-calls|--no-unboxed-calls] <input.ts> <exported factory|--module> <entry[,helper...]> <JSON argument array> <new directory>";
 
 const DEFAULT_HOST = fileURLToPath(new URL("../v8/out/x64.release/runtime/tlcompile", import.meta.url));
 
@@ -42,6 +43,7 @@ export function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv = proce
       compat: { type: "boolean", default: false },
       "frozen-intrinsics": { type: "boolean", default: false },
       explain: { type: "boolean", default: false },
+      "private-buffers": { type: "boolean", default: false },
       "no-field-pruning": { type: "boolean", default: false },
       "no-inline": { type: "boolean", default: false },
       "no-scalar-calls": { type: "boolean", default: false },
@@ -89,6 +91,7 @@ export function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv = proce
     direct,
     frozen,
     explain: values.explain,
+    privateBuffers: values["private-buffers"],
     inline: !values["no-inline"],
     scalarCalls: !values["no-scalar-calls"],
     unboxed,
@@ -123,6 +126,8 @@ export function buildImage(config: CliOptions) {
     fs.writeFileSync(bindings, encodeSites(javascript, sites, calls));
     const env: NodeJS.ProcessEnv = { ...process.env, TURBOLIGHT_SITES_FILE: bindings };
     delete env.TURBOLIGHT_HINTS_FILE;
+    if (config.privateBuffers) env.TURBOLIGHT_PRIVATE_BUFFERS = "1";
+    else delete env.TURBOLIGHT_PRIVATE_BUFFERS;
     if (config.closedCalls) env.TURBOLIGHT_CLOSED_CALLS = "1";
     else delete env.TURBOLIGHT_CLOSED_CALLS;
     if (frozen) env.TURBOLIGHT_FROZEN = "1";

@@ -4512,14 +4512,15 @@ index 00000000..2cecbbcc
 +#endif
 diff --git a/src/compiler/turbolight-buffers.h b/src/compiler/turbolight-buffers.h
 new file mode 100644
-index 00000000..6677b657
+index 00000000..8e226f78
 --- /dev/null
 +++ b/src/compiler/turbolight-buffers.h
-@@ -0,0 +1,236 @@
+@@ -0,0 +1,251 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_BUFFERS_H_
 +#define V8_COMPILER_TURBOLIGHT_BUFFERS_H_
 +
 +#include <iostream>
++#include <optional>
 +#include <vector>
 +
 +#include "src/compiler/access-builder.h"
@@ -4616,9 +4617,10 @@ index 00000000..6677b657
 +  int polls = 0;
 +  int exits = 0;
 +
-+  const char* Analyze(const Graph& graph, const TurbolightBufferCandidate& buffer) {
++  const char* Analyze(const Graph& graph, const TurbolightBufferCandidate& buffer,
++                      const Block* split = nullptr) {
 +    const auto& result = graph.Get(buffer.view).Cast<DidntThrowOp>();
-+    if (result.has_catch_block || !graph.StartBlock().Contains(buffer.view) ||
++    if (result.has_catch_block || !(split ? split : &graph.StartBlock())->Contains(buffer.view) ||
 +        graph.NextIndex(result.throwing_operation()) != buffer.view) {
 +      return "entry";
 +    }
@@ -4716,20 +4718,33 @@ index 00000000..6677b657
 +  }
 +};
 +
++inline std::optional<TurbolightBufferCandidate> FindTurbolightBuffer(
++    const Graph& graph, JSHeapBroker* broker, OpIndex view) {
++  auto* result = graph.Get(view).TryCast<DidntThrowOp>();
++  if (!result) return std::nullopt;
++  auto* call = graph.Get(result->throwing_operation()).TryCast<CallOp>();
++  if (!call || TryGetBuiltinId(graph.Get(call->callee()).TryCast<ConstantOp>(),
++                               broker) != Builtin::kConstruct) return std::nullopt;
++  auto args = call->arguments();
++  if (args.size() != 6 || args[0] != args[1]) return std::nullopt;
++  return TurbolightBufferCandidate{view, args[0], args[4]};
++}
++
 +template <typename LoopPlan>
-+inline void ExplainTurbolightBuffers(const Graph& graph, JSHeapBroker* broker,
-+                                     Zone* zone) {
++inline OpIndex AnalyzeTurbolightBuffers(const Graph& graph, JSHeapBroker* broker,
++                                       Zone* zone, bool explain) {
++  OpIndex selected = OpIndex::Invalid();
 +  UseMap uses(graph, zone);
 +  for (OpIndex view : graph.AllOperationIndices()) {
-+    auto* result = graph.Get(view).TryCast<DidntThrowOp>();
-+    if (!result) continue;
-+    auto* call = graph.Get(result->throwing_operation()).TryCast<CallOp>();
-+    if (!call || TryGetBuiltinId(graph.Get(call->callee()).TryCast<ConstantOp>(),
-+                                 broker) != Builtin::kConstruct) continue;
-+    auto args = call->arguments();
-+    if (args.size() != 6 || args[0] != args[1]) continue;
-+    TurbolightBufferCandidate candidate{view, args[0], args[4]};
++    auto found = FindTurbolightBuffer(graph, broker, view);
++    if (!found) continue;
++    auto& candidate = *found;
 +    candidate.Analyze(graph, uses);
++    TurbolightPrivateRegion<LoopPlan> region;
++    const char* reason = candidate.rejection ? candidate.rejection
++                                            : region.Analyze(graph, candidate);
++    if (!reason) selected = view;
++    if (!explain) continue;
 +    std::cerr << "buffer-candidate view=" << view.id() << " uses=";
 +    if (candidate.rejection) {
 +      std::cerr << candidate.rejection;
@@ -4737,8 +4752,7 @@ index 00000000..6677b657
 +      std::cerr << "local-f64 loads=" << candidate.loads << " stores="
 +                << candidate.stores << " states=" << candidate.states
 +                << " guards=constructor,length";
-+      TurbolightPrivateRegion<LoopPlan> region;
-+      if (const char* reason = region.Analyze(graph, candidate)) {
++      if (reason) {
 +        std::cerr << " region=reject reason=" << reason;
 +      } else {
 +        std::cerr << " region=restart-candidate loops=" << region.loops.size()
@@ -4747,6 +4761,7 @@ index 00000000..6677b657
 +    }
 +    std::cerr << '\n';
 +  }
++  return selected;
 +}
 +
 +}
@@ -9332,10 +9347,10 @@ index 00000000..0dcf0e16
 +#endif  // V8_COMPILER_TURBOLIGHT_LAYOUT_H_
 diff --git a/src/compiler/turbolight-loops.h b/src/compiler/turbolight-loops.h
 new file mode 100644
-index 00000000..0a6e3e8a
+index 00000000..625a3317
 --- /dev/null
 +++ b/src/compiler/turbolight-loops.h
-@@ -0,0 +1,508 @@
+@@ -0,0 +1,518 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_LOOPS_H_
 +#define V8_COMPILER_TURBOLIGHT_LOOPS_H_
 +
@@ -9347,6 +9362,7 @@ index 00000000..0a6e3e8a
 +#include <vector>
 +
 +#include "src/compiler/turbolight-buffers.h"
++#include "src/compiler/turbolight-region.h"
 +#include "src/compiler/turboshaft/copying-phase.h"
 +#include "src/compiler/turboshaft/loop-finder.h"
 +#include "src/compiler/turboshaft/phase.h"
@@ -9563,6 +9579,8 @@ index 00000000..0a6e3e8a
 +};
 +
 +#include "src/compiler/turboshaft/define-assembler-macros.inc"
++
++#include "src/compiler/turbolight-private.h"
 +
 +template <class Next>
 +class TurbolightLoopReducer : public Next {
@@ -9827,8 +9845,15 @@ index 00000000..0a6e3e8a
 +                                       "TurbolightLoops")
 +  void Run(PipelineData* data, Zone* zone) {
 +    const Graph& graph = data->graph();
-+    if (std::getenv("TURBOLIGHT_EXPLAIN")) {
-+      ExplainTurbolightBuffers<TurbolightLoopPlan>(graph, data->broker(), zone);
++    bool explain = std::getenv("TURBOLIGHT_EXPLAIN");
++    bool enable = std::getenv("TURBOLIGHT_PRIVATE_BUFFERS");
++    if (enable || explain) {
++      auto view = AnalyzeTurbolightBuffers<TurbolightLoopPlan>(
++          graph, data->broker(), zone, explain);
++      if (enable && view.valid()) {
++        CopyingPhase<TurbolightSplitReducer>::Run(data, zone);
++        CopyingPhase<TurbolightPrivateReducer>::Run(data, zone);
++      }
 +    }
 +    for (const Block& header : graph.blocks()) {
 +      if (!header.IsLoop()) continue;
@@ -10150,6 +10175,251 @@ index 00000000..6da80582
 +}  // namespace v8::internal::compiler
 +
 +#endif
+diff --git a/src/compiler/turbolight-private.h b/src/compiler/turbolight-private.h
+new file mode 100644
+index 00000000..23549d1d
+--- /dev/null
++++ b/src/compiler/turbolight-private.h
+@@ -0,0 +1,239 @@
++#ifndef V8_COMPILER_TURBOLIGHT_PRIVATE_H_
++#define V8_COMPILER_TURBOLIGHT_PRIVATE_H_
++
++template <class Next>
++class TurbolightSplitReducer : public Next {
++ public:
++  TURBOSHAFT_REDUCER_BOILERPLATE(TurbolightSplit)
++  void Analyze() {
++    Next::Analyze();
++    view_ = AnalyzeTurbolightBuffers<TurbolightLoopPlan>(
++        __ input_graph(), __ data()->broker(), __ phase_zone(), false);
++  }
++
++  OpIndex REDUCE_INPUT_GRAPH(DidntThrow)(OpIndex id, const DidntThrowOp& op) {
++    if (id == view_) {
++      Block* entry = __ NewBlock();
++      __ Goto(entry);
++      __ BindReachable(entry);
++    }
++    return Next::ReduceInputGraphDidntThrow(id, op);
++  }
++
++ private:
++  OpIndex view_;
++};
++
++template <class Next>
++class TurbolightPrivateReducer : public Next {
++  using Region = TurbolightRegion;
++  using Mem = MemoryRepresentation;
++  static_assert(kSystemPointerSize == 8 && Region::kStart % sizeof(double) == 0);
++
++ public:
++  TURBOSHAFT_REDUCER_BOILERPLATE(TurbolightPrivate)
++  bool CanAutoInlineBlocksWithSinglePredecessor() const { return false; }
++
++  void Analyze() {
++    Next::Analyze();
++    const Graph& graph = __ input_graph();
++    auto* entry = graph.StartBlock().LastOperation(graph).TryCast<GotoOp>();
++    if (!entry || entry->destination->PredecessorCount() != 1 ||
++        !__ CanCreateNVariables(graph.op_id_count())) return;
++    OpIndex call = entry->destination->begin();
++    if (!graph.Get(call).Is<CallOp>()) return;
++    auto candidate = FindTurbolightBuffer(graph, __ data()->broker(),
++                                          graph.NextIndex(call));
++    if (!candidate) return;
++    UseMap uses(graph, __ phase_zone());
++    candidate->Analyze(graph, uses);
++    if (candidate->rejection || plan_.Analyze(graph, *candidate, entry->destination)) return;
++    for (const Block& block : graph.blocks()) {
++      if (&block != &graph.StartBlock()) blocks_.push_back(&block);
++    }
++    if (blocks_.empty() || blocks_.front() != entry->destination) return;
++    buffer_ = *candidate;
++  }
++
++  V<Float64> Number(OpIndex input) {
++    using Convert = ConvertJSPrimitiveToUntaggedOp;
++    return V<Float64>::Cast(__ ConvertJSPrimitiveToUntagged(
++        V<JSPrimitive>::Cast(__ MapToNewGraph(input)),
++        Convert::UntaggedKind::kFloat64,
++        Convert::InputAssumptions::kNumberOrOddball));
++  }
++
++  void Increment(int offset) {
++    V<Word32> count = __ LoadOffHeap(owner_, offset, Mem::Uint32());
++    __ StoreOffHeap(owner_, __ Word32Add(count, 1), Mem::Uint32(), offset);
++  }
++
++  void Poll() {
++    auto pending = __ template LoadIsolateField<
++        IsolateFieldId::kNoHeapWriteInterruptRequest>();
++    __ GotoIf(UNLIKELY(pending), restart_);
++  }
++
++  V<None> REDUCE_INPUT_GRAPH(Goto)(OpIndex id, const GotoOp& op) {
++    if (!buffer_ || fast_ || op.destination != blocks_.front()) {
++      return Next::ReduceInputGraphGoto(id, op);
++    }
++    Block* managed = __ NewBlock();
++    auto context = __ HeapConstant(__ data()->broker()->target_native_context().object());
++    auto intrinsic = __ template LoadField<Object>(context,
++        AccessBuilder::ForContextSlot(Context::FLOAT64_ARRAY_FUN_INDEX));
++    __ GotoIfNot(LIKELY(__ TaggedEqual(__ MapToNewGraph(buffer_->constructor),
++                                       intrinsic)), managed);
++    V<Object> length = __ MapToNewGraph(buffer_->length);
++    __ GotoIfNot(LIKELY(__ ObjectIsSmi(length)), managed);
++    V<Word32> count = __ UntagSmi(V<Smi>::Cast(length));
++    __ GotoIfNot(LIKELY(__ Uint32LessThanOrEqual(count,
++        (Region::kCapacity - Region::kStart) / sizeof(double))), managed);
++    for (auto number : plan_.numbers) {
++      if (number != buffer_->length) {
++        __ GotoIfNot(LIKELY(__ ObjectIsNumber(__ MapToNewGraph(number))), managed);
++      }
++    }
++    owner_ = __ Load(__ LoadRootRegister(), LoadOp::Kind::RawAligned().NotLoadEliminable(),
++                     Mem::UintPtr(), IsolateData::embedder_data_offset() +
++                                         Region::kSlot * kSystemPointerSize);
++    __ GotoIf(UNLIKELY(__ WordPtrEqual(owner_, 0)), managed);
++    V<Word32> capacity = __ LoadOffHeap(owner_, offsetof(Region, capacity), Mem::Uint32());
++    V<Word32> bytes = __ Word32ShiftLeft(count, 3);
++    V<Word32> end = __ Word32Add(bytes, Region::kStart);
++    __ GotoIfNot(LIKELY(__ Uint32LessThanOrEqual(end, capacity)), managed);
++    V<WordPtr> base = __ LoadOffHeap(owner_, offsetof(Region, base), Mem::UintPtr());
++    base_ = __ WordPtrAdd(base, Region::kStart);
++    length_ = __ ChangeUint32ToUint64(count);
++    V<Word32> peak = __ LoadOffHeap(owner_, offsetof(Region, peak), Mem::Uint32());
++    IF (__ Uint32LessThan(peak, end)) {
++      __ StoreOffHeap(owner_, end, Mem::Uint32(), offsetof(Region, peak));
++    }
++    restart_ = __ NewBlock();
++    Poll();
++    Label<> cleared(this);
++    LoopLabel<WordPtr> zero(this);
++    GOTO(zero, __ WordPtrConstant(0));
++    BIND_LOOP(zero, index) {
++      GOTO_IF(__ WordPtrEqual(index, length_), cleared);
++      Poll();
++      __ StoreOffHeap(base_, index, __ Word64Constant(uint64_t{0}), Mem::Uint64(), 0);
++      GOTO(zero, __ WordPtrAdd(index, 1));
++    }
++    BIND(cleared);
++    V<Word32> cleared_bytes = __ LoadOffHeap(owner_, offsetof(Region, zeroed), Mem::Uint32());
++    __ StoreOffHeap(owner_, __ Word32Add(cleared_bytes, bytes), Mem::Uint32(),
++                    offsetof(Region, zeroed));
++    fast_ = true;
++    __ CloneSubGraph(blocks_, true);
++    fast_ = false;
++    __ BindReachable(restart_);
++    Increment(offsetof(Region, restarts));
++    __ Goto(managed);
++    __ BindReachable(managed);
++    if (std::getenv("TURBOLIGHT_EXPLAIN")) std::cerr << "private-buffer zero=required\n";
++    return Next::ReduceInputGraphGoto(id, op);
++  }
++
++  OpIndex REDUCE_INPUT_GRAPH(DidntThrow)(OpIndex id, const DidntThrowOp& op) {
++    if (fast_) return __ SmiConstant(Smi::zero());
++    return Next::ReduceInputGraphDidntThrow(id, op);
++  }
++
++  OpIndex REDUCE_INPUT_GRAPH(FrameState)(OpIndex id, const FrameStateOp& op) {
++    if (fast_) return OpIndex::Invalid();
++    return Next::ReduceInputGraphFrameState(id, op);
++  }
++
++  V<None> REDUCE_INPUT_GRAPH(PrepareForLoop)(OpIndex id, const PrepareForLoopOp& op) {
++    if (fast_) return {};
++    return Next::ReduceInputGraphPrepareForLoop(id, op);
++  }
++
++  V<None> REDUCE_INPUT_GRAPH(CheckMaps)(OpIndex id, const CheckMapsOp& op) {
++    if (fast_) return {};
++    return Next::ReduceInputGraphCheckMaps(id, op);
++  }
++
++  V<None> REDUCE_INPUT_GRAPH(JSStackCheck)(OpIndex id, const JSStackCheckOp& op) {
++    if (!fast_) return Next::ReduceInputGraphJSStackCheck(id, op);
++    Poll();
++    return {};
++  }
++
++  OpIndex REDUCE_INPUT_GRAPH(ConvertJSPrimitiveToUntaggedOrDeopt)(
++      OpIndex id, const ConvertJSPrimitiveToUntaggedOrDeoptOp& op) {
++    if (fast_) return Number(op.input());
++    return Next::ReduceInputGraphConvertJSPrimitiveToUntaggedOrDeopt(id, op);
++  }
++
++  OpIndex REDUCE_INPUT_GRAPH(Load)(OpIndex id, const LoadOp& op) {
++    if (!fast_) return Next::ReduceInputGraphLoad(id, op);
++    if (op.offset == AccessBuilder::ForJSTypedArrayBasePointer().offset) {
++      return __ SmiConstant(Smi::zero());
++    }
++    if (op.offset == AccessBuilder::ForJSTypedArrayExternalPointer().offset) return base_;
++    DCHECK_EQ(op.offset, AccessBuilder::ForJSTypedArrayByteLength().offset);
++    return __ WordPtrShiftLeft(length_, 3 + kBoundedSizeShift);
++  }
++
++  OpIndex REDUCE_INPUT_GRAPH(TypedArrayLength)(OpIndex id, const TypedArrayLengthOp& op) {
++    if (fast_) return length_;
++    return Next::ReduceInputGraphTypedArrayLength(id, op);
++  }
++
++  OpIndex CheckedIndex(OpIndex index) {
++    V<WordPtr> mapped = __ MapToNewGraph(index);
++    __ GotoIfNot(LIKELY(__ UintPtrLessThan(mapped, length_)), restart_);
++    return mapped;
++  }
++
++  OpIndex REDUCE_INPUT_GRAPH(LoadTypedElement)(OpIndex id, const LoadTypedElementOp& op) {
++    if (!fast_) return Next::ReduceInputGraphLoadTypedElement(id, op);
++    return __ LoadOffHeap(base_, CheckedIndex(op.index()), 0, Mem::Float64());
++  }
++
++  V<None> REDUCE_INPUT_GRAPH(StoreTypedElement)(OpIndex id, const StoreTypedElementOp& op) {
++    if (!fast_) return Next::ReduceInputGraphStoreTypedElement(id, op);
++    auto index = CheckedIndex(op.index());
++    __ StoreOffHeap(base_, index, __ MapToNewGraph(op.value()), Mem::Float64(), 0);
++    return {};
++  }
++
++  V<None> REDUCE_INPUT_GRAPH(DeoptimizeIf)(OpIndex id, const DeoptimizeIfOp& op) {
++    if (!fast_) return Next::ReduceInputGraphDeoptimizeIf(id, op);
++    auto test = __ MapToNewGraph(op.condition());
++    if (op.negated) __ GotoIfNot(LIKELY(test), restart_);
++    else __ GotoIf(UNLIKELY(test), restart_);
++    return {};
++  }
++
++  OpIndex REDUCE_INPUT_GRAPH(WordBinopDeoptOnOverflow)(
++      OpIndex id, const WordBinopDeoptOnOverflowOp& op) {
++    if (!fast_) return Next::ReduceInputGraphWordBinopDeoptOnOverflow(id, op);
++    V<Word32> left = V<Word32>::Cast(__ MapToNewGraph(op.input(0)));
++    V<Word32> right = V<Word32>::Cast(__ MapToNewGraph(op.input(1)));
++    auto checked = op.kind == WordBinopDeoptOnOverflowOp::Kind::kSignedAdd
++                       ? __ Int32AddCheckOverflow(left, right)
++                       : __ Int32SubCheckOverflow(left, right);
++    __ GotoIf(UNLIKELY(__ template Projection<1>(checked)), restart_);
++    return __ template Projection<0>(checked);
++  }
++
++  V<None> REDUCE_INPUT_GRAPH(Return)(OpIndex id, const ReturnOp& op) {
++    if (fast_) Increment(offsetof(Region, buffers));
++    return Next::ReduceInputGraphReturn(id, op);
++  }
++
++ private:
++  std::optional<TurbolightBufferCandidate> buffer_;
++  TurbolightPrivateRegion<TurbolightLoopPlan> plan_;
++  std::vector<const Block*> blocks_;
++  bool fast_ = false;
++  Block* restart_ = nullptr;
++  V<WordPtr> owner_;
++  V<WordPtr> base_;
++  V<WordPtr> length_;
++};
++
++#endif
 diff --git a/src/compiler/turbolight-reader.h b/src/compiler/turbolight-reader.h
 new file mode 100644
 index 00000000..a9c6c43b
@@ -10211,10 +10481,10 @@ index 00000000..a9c6c43b
 +#endif
 diff --git a/src/compiler/turbolight-region.h b/src/compiler/turbolight-region.h
 new file mode 100644
-index 00000000..156ed95d
+index 00000000..fb6d5409
 --- /dev/null
 +++ b/src/compiler/turbolight-region.h
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,24 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_REGION_H_
 +#define V8_COMPILER_TURBOLIGHT_REGION_H_
 +
@@ -10231,6 +10501,9 @@ index 00000000..156ed95d
 +  uint32_t peak = 0;
 +  enum Outcome { kSuccess, kInvalid, kStack, kFull, kBudget, kCount };
 +  uint32_t counts[kCount] = {};
++  uint32_t buffers = 0;
++  uint32_t restarts = 0;
++  uint32_t zeroed = 0;
 +};
 +
 +}

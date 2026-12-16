@@ -846,11 +846,29 @@ the original graph is not itself safe to replay. `array-mirror` currently
 declines a checked Float64-to-Int32 conversion, and `matrix` needs other
 buffers. These diagnostics do not enable private execution.
 
-**Next steps.** Preserve the global lookup and argument effects exactly once;
-check the actual target against the intrinsic before bypassing construction.
-A later result map check cannot establish constructor identity. Account for
-peeled operations, frame states and interrupt exits in the lifetime proof.
-Prove that no read can observe uninitialized bytes, including on fallback.
+**Experimental private execution (6.3f.3a).** `--private-buffers` splits the
+entry just before construction and clones the analyzed suffix in Turboshaft.
+The original constructor and loops remain available. A native-context load
+checks the evaluated target against the intrinsic, not a result map. Require
+a nonnegative Smi length, numeric operands and sufficient region capacity.
+Both paths share the evaluated lookup and arguments. Only the standalone
+runner owns embedder slot 3; other supported hosts must leave it null.
+This is the same host ABI as for recursive records, not an arbitrary
+embedder interface.
+
+The clone borrows one aligned span without a shared cursor. No other owner
+can enter: no calls, safepoints or managed stores occur while the bytes are
+live. Zero the entire span, check each raw index, and replace deoptimizing
+checks with branches to the original construction. Poll V8's no-heap-write
+interrupt request during zeroing and at the original loop checks. A pending
+request discards private work and takes the same managed restart; it does
+not clear the request. No private pointer is installed in a frame state or
+JS object. Boxing the final number occurs after the last private access.
+The trace counts successful buffers, restarts after acquisition, and bytes
+in completed zeroing passes. A partially interrupted clear is not counted.
+
+**Next steps.** Recover scalar range specialization in the private copy.
+Prove that no read can observe uninitialized bytes before omitting zeroing.
 Before SIMD, derive byte-range and cross-iteration dependencies (6.4a).
 
 | Technique | Purpose in Turboshaft |

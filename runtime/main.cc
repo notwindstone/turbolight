@@ -68,11 +68,13 @@ class PrivateStorage {
       }
     }
     std::fprintf(stderr, "region_reserved=%u peak_bytes=%u resident_bytes=%ld "
-                 "success=%u full=%u budget=%u stack=%u invalid=%u\n",
+                 "success=%u full=%u budget=%u stack=%u invalid=%u "
+                 "buffers=%u restarts=%u zeroed=%u\n",
                  region_.capacity, region_.peak ? region_.peak - Region::kStart : 0,
                  resident, region_.counts[Region::kSuccess], region_.counts[Region::kFull],
                  region_.counts[Region::kBudget], region_.counts[Region::kStack],
-                 region_.counts[Region::kInvalid]);
+                 region_.counts[Region::kInvalid], region_.buffers, region_.restarts,
+                 region_.zeroed);
   }
 
  private:
