@@ -52,9 +52,8 @@ If a type check fails, affected functions can resume in the interpreter.
 
 ## Next steps
 
-1. Let [reusable regions](ARCHITECTURE.md#reusable-regions) grow as needed so larger trees can use the same optimization.
-2. Support [multiple object layouts and mixed argument types](ARCHITECTURE.md#numeric-representations-across-calls-and-storage) across branches, loops and calls.
-3. Compile [recursive functions through Turboshaft](ARCHITECTURE.md#recursive-groups-in-turboshaft) so V8 can optimize their machine code and allocate registers.
+1. Support [multiple object layouts and mixed argument types](ARCHITECTURE.md#numeric-representations-across-calls-and-storage) across branches, loops and calls.
+2. Compile [recursive functions through Turboshaft](ARCHITECTURE.md#recursive-groups-in-turboshaft) so V8 can optimize their machine code and allocate registers.
 
 The [Turboshaft plan](ARCHITECTURE.md#turboshaft-optimization-plan) also covers
 specialized functions and faster loops. For example, one processor instruction
@@ -66,8 +65,8 @@ The [long-term plan](ARCHITECTURE.md#heap-free-deployment-goal) includes smaller
 
 The [binary tree example](benchmarks/trees/fixture.ts) builds a tree and sums
 its values. Turbolight passes numbers in registers across recursive calls.
-Each node uses 16 bytes of stack storage for a double and two child offsets.
-No node needs a heap allocation at the depths shown here.
+Each node uses 16 bytes in a [reusable region](ARCHITECTURE.md#reusable-regions)
+for a double and two child offsets. The table shows the earlier stack-buffer baseline.
 
 | Engine | First call, 2,047 nodes | Steady state, 32,767 nodes |
 | --- | ---: | ---: |
@@ -81,9 +80,9 @@ depth 10, then 24 warm-up calls and seven measured calls at depth 14.
 The table reports the median across seven processes, using each process’s
 median for steady state. Times exclude compilation, startup and image loading.
 
-At depth 15, the tree exceeds the 512 KiB stack buffer. Turbolight retries
-with ordinary heap allocation. In a [separate comparison](benchmarks/optimization/RESULTS.md#follow-up-on-recursive-calls-and-inline-fields),
-that took 1.570 ms versus 1.465 ms with the optimization disabled.
+In a [five-round depth sweep](benchmarks/optimization/RESULTS.md#reusable-private-regions),
+reusable storage reduced depth-15 steady time from 1.562 to 0.760 ms.
+Depth 17 still fits. Depth 18 falls back and was slower than the previous build.
 
 To repeat the [benchmark](benchmarks/optimization/), run
 `python3 benchmarks/optimization/run.py trees --rounds 7`.

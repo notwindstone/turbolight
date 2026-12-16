@@ -155,6 +155,10 @@ def invoke(name, directory, label, calls, probe=False):
         values = list(map(float, proc.stdout.splitlines()))
         record["young_samples"] = [int(value) if value.isdecimal() else None
                                    for value in re.findall(r"young_bytes=(\w+)", proc.stderr)]
+        regions = [dict((key, int(value)) for key, value in re.findall(r"(\w+)=(-?\d+)", line))
+                   for line in proc.stderr.splitlines() if line.startswith("region_reserved=")]
+        if regions:
+            record["regions"] = regions
         if probe:
             record["young_bytes"] = record["young_samples"][0]
     elif label.startswith("Go"):

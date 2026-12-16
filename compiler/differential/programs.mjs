@@ -36,7 +36,7 @@ function arithmetic(seed, depth) {
 }
 
 // Keep the recursive group independent of observation and prevent the
-// wrapper from inlining it. Exercise both region sizes and heap fallback.
+// wrapper from inlining it.
 const tree = fs.readFileSync(new URL("../../benchmarks/trees/fixture.ts", import.meta.url), "utf8");
 
 const fixtures = [
@@ -138,7 +138,7 @@ const fixtures = [
     flags: ["--no-inline"],
     marker: "closed-call=total",
     batches: [
-      { calls: ["[0,-0]", "[8,0.01]", "[14,0.01]", "[15,0.01]", "[8,1]"], nativePrefix: 5 },
+      { calls: ["[0,-0]", "[8,0.01]", "[14,0.01]", "[15,0.01]", "[17,0.5]", "[18,-1]", "[8,1]"], nativePrefix: 7 },
       { calls: ['[1,"x"]'], nativePrefix: 0 },
     ],
   },

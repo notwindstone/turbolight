@@ -1,5 +1,6 @@
 // Standalone image runner. No shell, flags from argv, or compiler entrypoints.
 #include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
@@ -9,13 +10,74 @@
 #include "include/libplatform/libplatform.h"
 #include "include/v8.h"
 #include "src/compiler/turbolight-module.h"
+#include "src/compiler/turbolight-region.h"
 #include "src/heap/heap.h"
 #include "src/objects/deoptimization-data-inl.h"
 #include "src/objects/bytecode-array-inl.h"
+#include <sys/mman.h>
+#include <unistd.h>
 
 namespace {
 using namespace v8;
 using Clock = std::chrono::steady_clock;
+using Region = i::compiler::TurbolightRegion;
+
+class PrivateStorage {
+ public:
+  explicit PrivateStorage(Isolate* isolate) : isolate_(isolate) {
+    CHECK_NULL(isolate_->GetData(Region::kSlot));
+    if (std::getenv("TURBOLIGHT_NO_REGION")) return;
+    void* base = mmap(nullptr, Region::kCapacity, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) return;
+    region_.base = base;
+    region_.capacity = Region::kCapacity;
+    isolate_->SetData(Region::kSlot, &region_);
+  }
+
+  ~PrivateStorage() {
+    isolate_->SetData(Region::kSlot, nullptr);
+    if (region_.capacity) munmap(region_.base, region_.capacity);
+  }
+
+  void Reset() { region_ = Region{region_.base, region_.capacity}; }
+
+  void Trim() {
+    constexpr uint32_t keep = 512 * 1024;
+    static_assert(Region::kCapacity > keep);
+    if (region_.peak > keep) {
+      idle_countdown_ = 8;
+    } else if (idle_countdown_ && --idle_countdown_ == 0) {
+      madvise(static_cast<char*>(region_.base) + keep,
+              region_.capacity - keep, MADV_DONTNEED);
+    }
+  }
+
+  void Report() const {
+    if (region_.capacity && !region_.peak) return;
+    long resident = 0;
+    if (region_.capacity) {
+      long page = sysconf(_SC_PAGESIZE);
+      std::vector<unsigned char> pages((region_.capacity + page - 1) / page);
+      if (mincore(region_.base, region_.capacity, pages.data())) {
+        resident = -1;
+      } else {
+        for (auto state : pages) resident += (state & 1) * page;
+      }
+    }
+    std::fprintf(stderr, "region_reserved=%u peak_bytes=%u resident_bytes=%ld "
+                 "success=%u full=%u budget=%u stack=%u invalid=%u\n",
+                 region_.capacity, region_.peak ? region_.peak - Region::kStart : 0,
+                 resident, region_.counts[Region::kSuccess], region_.counts[Region::kFull],
+                 region_.counts[Region::kBudget], region_.counts[Region::kStack],
+                 region_.counts[Region::kInvalid]);
+  }
+
+ private:
+  Isolate* isolate_;
+  Region region_;
+  int idle_countdown_ = 0;
+};
 
 void ImportMeta(Local<Context> context, Local<Module> module, Local<Object> meta) {
   auto* isolate = Isolate::GetCurrent();
@@ -30,6 +92,7 @@ bool Run(Local<Context> context, int argc, char** argv, bool trace,
          i::compiler::TurbolightImage& image, Clock::duration read_time) {
   auto* isolate = Isolate::GetCurrent();
   auto* engine = reinterpret_cast<i::Isolate*>(isolate);
+  PrivateStorage storage(isolate);
   if (trace) std::fprintf(stderr, "flags=%08x\n", i::FlagList::Hash());
   const auto start = Clock::now();
   std::string path = std::filesystem::absolute(argv[0]).lexically_normal();
@@ -89,6 +152,7 @@ bool Run(Local<Context> context, int argc, char** argv, bool trace,
     auto epoch = engine->heap()->gc_count();
     auto top = trace ? area.top() : 0;
     auto limit = trace ? area.limit() : 0;
+    storage.Reset();
     auto before = Clock::now();
     if (!entry->Call(context, instance, static_cast<int>(values.size()),
                      values.data()).ToLocal(&result)) return false;
@@ -106,9 +170,11 @@ bool Run(Local<Context> context, int argc, char** argv, bool trace,
         return false;
       }
     }
+    storage.Trim();
     if (trace) {
       auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
           Clock::now() - before).count();
+      storage.Report();
       if (top && limit == area.limit() && area.top() >= top &&
           engine->heap()->gc_count() == epoch) {
         std::fprintf(stderr, "young_bytes=%zu\n", static_cast<size_t>(area.top() - top));

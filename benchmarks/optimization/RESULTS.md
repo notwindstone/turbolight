@@ -4,6 +4,42 @@ For the seven-round baseline at `9538dd4`, including typed-array kernels
 and a recursive depth sweep, see [Performance diagnostics](BASELINE.md).
 The historical experiments below use earlier compiler revisions.
 
+## Reusable private regions
+
+Controlled comparison on 16 December 2026, Linux x64, AMD Ryzen 9 5950X.
+The control was `d35a840`; the candidate replaced the two stack attempts
+with one demand-paged mapping on the same V8 pin. Both runs used Node.js
+26.15.0, Bun 1.4.5 and Go 1.26.8. Reproduce on each build with
+`python3 benchmarks/optimization/run.py trees-depth --rounds 5 --json sweep.json`.
+
+Milliseconds, five-process medians. Each depth runs in a fresh process.
+First is Turbolight's first call at that depth; remaining columns are
+steady time after 24 warm-ups. No-unboxed keeps inlining enabled. It and
+the other engines are from the candidate run.
+
+| Depth | First, before → after | Before | After | No-unboxed | Go | Node | Bun |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 0.019 → 0.014 | 0.006 | 0.005 | 0.023 | 0.021 | 0.012 | 0.021 |
+| 10 | 0.037 → 0.041 | 0.021 | 0.022 | 0.062 | 0.064 | 0.035 | 0.044 |
+| 11 | 0.399 → 0.086 | 0.054 | 0.043 | 0.084 | 0.203 | 0.075 | 0.085 |
+| 14 | 0.754 → 0.640 | 0.377 | 0.366 | 0.639 | 0.835 | 0.681 | 0.525 |
+| 15 | 8.024 → 1.322 | 1.562 | 0.760 | 1.414 | 2.119 | 1.237 | 1.437 |
+| 16 | 11.820 → 2.635 | 2.550 | 1.499 | 2.439 | 3.977 | 2.699 | 3.354 |
+| 17 | 23.041 → 5.257 | 6.898 | 3.057 | 6.776 | 11.084 | 6.426 | 7.795 |
+| 18 | 43.350 → 45.031 | 11.742 | 12.381 | 10.974 | 20.336 | 10.304 | 11.823 |
+
+Depths 15–17 now allocate only 12 young bytes for the public result.
+At depth 17, median process peak RSS fell from 110.2 to 19.9 MiB.
+The cliff moved, not disappeared: depth 18 fills the 4 MiB region before
+ordinary execution, costing 5% more steady time than the previous build.
+Raising the cap alone would not satisfy the call budget.
+
+In a separate trace, depth 17 used 4,194,288 record bytes and all 4 MiB
+were resident. Subsequent depth-8 calls each used 8,176 record bytes.
+The eighth small call reduced residency to 512 KiB and took 0.234 ms,
+versus about 0.006 ms for adjacent calls. The reservation stayed constant.
+This one-off discard cost is not in the fixed-depth medians.
+
 ## Checked integer indices
 
 Controlled comparison on 16 December 2026, Linux x64, AMD Ryzen 9 5950X.

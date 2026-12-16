@@ -102,7 +102,7 @@ compiled native frames requires the additional machinery below.
 | 5 | Composition through several independently compiled functions | Implemented for chains of closed numeric transforms |
 | 6 | Interprocedural mutation and alias analysis | Implemented for guarded numeric updates and immutable aliases |
 | 7 | Deferred materialization and coordinated deoptimization of affected frames | Implemented for conditional publication and shared heap identities |
-| 8 | Local, caller and ancestor stack allocation of objects | Bounded ancestor storage for closed recursive groups on x64 |
+| 8 | Local, caller and ancestor allocation of objects | Bounded reusable regions for closed recursive groups on x64 |
 
 A stack argument slot in priority 3 carries a value. A stack object in
 priority 8 has an address, identity, lifetime and GC obligations. Keep these
@@ -111,17 +111,15 @@ decisions separate.
 The [closed recursive path](#closed-recursive-calls-on-x64) implements
 part of priority 8. The next steps, in proposed implementation order, are
 
-1. Replace stack retries with [reusable regions](#reusable-regions) for
-   variable-size graphs already proven private.
-2. Infer [signatures and layouts](#numeric-representations-across-calls-and-storage)
+1. Infer [signatures and layouts](#numeric-representations-across-calls-and-storage)
    across branches, loops and calls with multiple record types.
-3. Lower [recursive groups through Turboshaft](#recursive-groups-in-turboshaft).
-4. Extend [escape and lifetime analysis](#escape-lifetime-and-placement)
+2. Lower [recursive groups through Turboshaft](#recursive-groups-in-turboshaft).
+3. Extend [escape and lifetime analysis](#escape-lifetime-and-placement)
    so more programs qualify for scalar, stack or region placement.
-5. Support managed references in regions and
+4. Support managed references in regions and
    [coordinated materialization](#coordinated-deoptimization).
-6. Add inline doubles to escaping managed objects.
-7. Eliminate intermediate graphs through
+5. Add inline doubles to escaping managed objects.
+6. Eliminate intermediate graphs through
    [producer-consumer fusion](#producer-consumer-fusion) where legal.
 
 ### Numeric representations across calls and storage
@@ -203,7 +201,7 @@ Only named reads can observe them, so field order can differ. The layout
 packs inline Float64 values followed by 32-bit offsets into the owning
 activation's buffer. Offset zero means null. No GC pointers enter the
 buffer. No raw offset reaches a public entry, frame state or GC map.
-This is a restricted use of ancestor stack storage. Managed objects still
+The [region](#reusable-regions) lives outside the JS stack. Managed objects still
 use V8's ordinary field representations.
 
 The graph guards the numeric inputs and all transitive module cells at
@@ -216,53 +214,41 @@ After 1,048,576 calls, a stack check failure or a null property
 read, unwind normally and run the original optimized graph. That graph
 retains the JS exception and deoptimization continuations.
 
-Numeric-only groups need no record buffer. Other groups first reserve
-32 KiB and probe the stack one page at a time. On capacity exhaustion
-they can retry once with 512 KiB, sharing the work budget. This replay
-is valid only because private execution cannot publish effects. Larger
-graphs fall back and pay for both attempts. The stack reservation is
-separate from the runner's young-generation counter.
-
-Use `--explain` to see `closed-call=run functions=3 record-bytes=16` for
-`trees`. This path works with or without inlining. Disable it with
-`--no-unboxed-calls` or `--no-scalar-calls`. The depth-8 probe now
-allocates 12 young bytes with delta 0.01 for the public return and zero
-with delta 1. Depth 15 exceeds the private capacity.
+Numeric-only groups need no record buffer. Use `--explain` to see
+`closed-call=run functions=3 record-bytes=16` for `trees`. This path works
+with or without inlining. Disable it with `--no-unboxed-calls` or
+`--no-scalar-calls`.
 
 ### Reusable regions
 
-**Next experiment.** The [depth-15 comparison](benchmarks/optimization/RESULTS.md#follow-up-on-recursive-calls-and-inline-fields)
-shows the cost of building the same graph up to three times. Grow storage
-in place while preserving existing records. Keep the current admission
-proof initially. Allow only primitive fields and offsets within the same
-region. A growing buffer addresses storage exhaustion. Recursive stack
-checks and the work budget remain independent.
+The standalone Linux x64 runner reserves one 4 MiB anonymous writable
+mapping per single-threaded isolate when loading an image. It publishes
+its descriptor in isolate embedder slot 3 and clears the slot before
+unmapping on exit, including exceptions. No process address is serialized.
+A failed reservation, `TURBOLIGHT_NO_REGION=1`, or a host without a region
+(such as the d8 test harness) selects the original graph for record groups.
+Linux backs the mapping on demand. No growth helper, stack probing or
+capacity retry is needed. This is not recoverable page-by-page commitment:
+OS memory pressure after successful reservation can still kill the process.
 
-* Reserve a contiguous virtual address range lazily for each execution
-  thread within an isolate. Keep a stable base, a cursor, a committed
-  limit and a reservation end. Reserve offset zero for null. Bound the
-  usable range by the offset width and the runtime memory budget.
-* Check alignment and remaining capacity before advancing the cursor.
-  On the slow path commit more pages in batches, then resume the pending
-  allocation. The current private ABI permits no safepoints. A growth
-  helper must preserve live values and avoid GC and JS reentry, or growth
-  must return to a frame with the required metadata.
-* Save the cursor at the owning activation. Forward the same region to
-  producers and consumers. Restore the mark on every exit, including
-  failure and exception paths. Nested owners may reset only their own
-  suffix. Reject stores that let a younger allocation outlive its mark.
-  Reuse committed pages and release excess idle pages after large runs.
-* On reservation or commit failure, unwind before taking the existing
-  fallback. Restart only computations proven safe to replay. Once effects
-  are admitted, resume at a recorded continuation or decline region
-  placement. Before admitting heap pointers, trace and update live slots
-  across moving GC, including partially initialized records.
+Each private entry starts the register cursor at 8. The aligned record
+size must fit the capacity, and the unsigned cursor must not exceed
+capacity minus record size before each allocation. Recursive producers
+and consumers share that cursor. The only exit unwinds all private frames;
+the cursor dies on either outcome. No independent owner can enter during
+that interval: the group cannot call JS, suspend or reach a safepoint.
+Reentry would require separate marks and lifetime checks. Managed pointers
+would require tracing and relocation, including partially built records.
 
-Measure reserved, committed, peak live and retained bytes separately from
-young allocation. Count growth calls, retries and fallbacks by reason.
-Compare small and large inputs on both sides of each capacity boundary,
-including repeated small calls after a large one. Test nested ownership,
-forced commit failure, offset overflow and cleanup after exceptions.
+The cap fits 262,143 16-byte nodes (depth 17). Depth 18 exhausts capacity
+and would also exceed the independent call budget even with more space.
+Fallback discards private work and runs the original graph once. This is
+safe only under the closed group's existing no-publication proof.
+After eight consecutive public calls using at most 512 KiB, the runner
+asks Linux to discard pages above that threshold. The delay avoids
+repeated faults when alternating large and small calls. See the
+[depth sweep](benchmarks/optimization/RESULTS.md#reusable-private-regions)
+for timings and memory measurements.
 
 ### Logical objects in the frontend
 

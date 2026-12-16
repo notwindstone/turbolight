@@ -2200,7 +2200,7 @@ test("deferred shape hints and recursive Phi map propagation stay native across 
 
 test("closed recursive calls store doubles inline and recover on overflow", t => {
   const source = fs.readFileSync(path.join(root, "benchmarks/trees/fixture.ts"), "utf8");
-  const { diagnostics, run } = compileFixture(t, source, "--module", "run", ["--explain"]);
+  const { diagnostics, run, image } = compileFixture(t, source, "--module", "run", ["--explain"]);
   assert.match(diagnostics, /closed-call=run functions=3 record-bytes=16/);
   const result = run("[8,0.01]", "[14,0.01]", "[15,0.01]", "[8,1]", '[1,"x"]');
   assert.equal(result.status, 0, result.stderr);
@@ -2208,14 +2208,51 @@ test("closed recursive calls store doubles inline and recover on overflow", t =>
     ["5384.109999999999", "639306.6699999999", "1376914.3499999999", "5890", "xx100x200"]);
   const bytes = [...result.stderr.matchAll(/young_bytes=(\w+)/g)].map(m => m[1]);
   assert.equal(bytes[0], "12"); // Public JS result only.
-  assert.equal(bytes[1], "12"); // Retry in the larger private buffer.
+  assert.equal(bytes[1], "12");
+  assert.equal(bytes[2], "12");
   assert.equal(bytes[3], "0");
   assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(m => m[1]),
     ["1", "1", "1", "1", "0"]);
 
+  const sequence = run("[17,0.01]", "[18,0.01]", ...Array(9).fill("[8,1]"), "[15,0.01]");
+  assert.equal(sequence.status, 0, sequence.stderr);
+  assert.deepEqual(sequence.stdout.trim().split("\n"),
+    ["6294080.43", "13374589.87", ...Array(9).fill("5890"), "1376914.3499999999"]);
+  const reports = sequence.stderr.split("\n").filter(line => line.startsWith("region_reserved="));
+  assert.match(reports[0], /region_reserved=4194304 peak_bytes=4194288 .*success=1 full=0/);
+  assert.match(reports[1], /peak_bytes=4194288 .*success=0 full=1 budget=0/);
+  assert.match(reports[2], /peak_bytes=8176 .*success=1 full=0/);
+  assert.match(reports[11], /peak_bytes=1048560 .*success=1 full=0/);
+  const resident = Number(/resident_bytes=(-?\d+)/.exec(reports[10])[1]);
+  assert.ok(resident >= 0 && resident <= 512 * 1024);
+
+  const disabled = spawnSync(path.join(root, "scripts/run_image.sh"),
+    ["--trace", image, "[8,0.01]"], { encoding: "utf8", env: { ...process.env, TURBOLIGHT_NO_REGION: "1" } });
+  assert.equal(disabled.status, 0, disabled.stderr);
+  assert.equal(disabled.stdout, "5384.109999999999\n");
+  assert.match(disabled.stderr, /region_reserved=0/);
+  assert.match(disabled.stderr, /young_bytes=30648/);
+
   const control = compileFixture(t, source, "--module", "run", ["--no-unboxed-calls", "--explain"]);
   assert.doesNotMatch(control.diagnostics, /closed-call=/);
   assert.match(control.run("[8,0.01]").stderr, /young_bytes=30648/);
+});
+
+test("private record ownership ends on work exhaustion before ordinary fallback", t => {
+  const { diagnostics, run } = compileFixture(t, `
+    export function visit(depth: number, pair: { value: number }): number {
+      if (depth === 0) return pair.value;
+      return visit(depth - 1, pair) + visit(depth - 1, pair);
+    }
+    export function run(depth: number, value: number) {
+      return visit(depth, { value });
+    }`, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /closed-call=run functions=2 record-bytes=8/);
+  const result = run("[20,0.5]", "[3,1.25]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "524288\n10\n");
+  assert.match(result.stderr, /peak_bytes=8 .*success=0 full=0 budget=1/);
+  assert.match(result.stderr, /peak_bytes=8 .*success=1 full=0 budget=0/);
 });
 
 test("closed comparisons normalize greater-than without reversing arithmetic", t => {

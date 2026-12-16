@@ -4489,10 +4489,10 @@ index 00000000..2cecbbcc
 +#endif
 diff --git a/src/compiler/turbolight-closed.h b/src/compiler/turbolight-closed.h
 new file mode 100644
-index 00000000..370a2db7
+index 00000000..486a8828
 --- /dev/null
 +++ b/src/compiler/turbolight-closed.h
-@@ -0,0 +1,545 @@
+@@ -0,0 +1,541 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -4505,6 +4505,7 @@ index 00000000..370a2db7
 +#include "src/codegen/assembler.h"
 +#include "src/codegen/code-desc.h"
 +#include "src/compiler/turbolight-numeric.h"
++#include "src/compiler/turbolight-region.h"
 +#include "src/execution/isolate-data.h"
 +
 +namespace v8::internal::compiler {
@@ -4797,43 +4798,29 @@ index 00000000..370a2db7
 +    Label entries[16], failure, finish;
 +    Operand limit(kRootRegister, IsolateData::jslimit_offset());
 +    a.movl(r10, Immediate(1 << 20));
++    using Region = TurbolightRegion;
++    static_assert(Region::kSlot < Internals::kNumIsolateDataSlots);
++    static_assert(Region::kSuccess == 0);
++    Operand owner(kRootRegister, IsolateData::embedder_data_offset() +
++                                     Region::kSlot * kSystemPointerSize);
 +    if (record_size_) {
-+      // Avoid faulting in a large stack for small graphs. Only a full
-+      // buffer merits a retry. The shared work budget still applies.
-+      a.movapd(xmm2, xmm0);
-+      if (plan.arity == 2) a.movapd(xmm3, xmm1);
-+      auto attempt = [&](int bytes) {
-+        a.leaq(rax, Operand(rsp, -bytes - 4096));
-+        a.cmpq(rax, limit);
-+        a.j(below_equal, &failure);
-+        // Probe pages in order, never jumping over a stack guard page.
-+        a.movl(rcx, Immediate(bytes / 4096));
-+        Label probe;
-+        a.bind(&probe);
-+        a.subq(rsp, Immediate(4096));
-+        a.movl(Operand(rsp, 0), rcx);
-+        a.decl(rcx);
-+        a.j(not_zero, &probe);
-+        a.movq(r8, rsp);
-+        a.movl(r9, Immediate(8));
-+        a.movl(r11, Immediate(bytes - record_size_));
-+        a.call(&entries[0]);
-+        a.addq(rsp, Immediate(bytes));
-+      };
-+      Label done;
-+      attempt(32 * 1024);
-+      a.testl(rdx, rdx);
-+      a.j(zero, &done);
-+      a.cmpl(r9, r11);
-+      a.j(below_equal, &failure);
-+      a.testl(r10, r10);
-+      a.j(less_equal, &failure);
-+      a.movapd(xmm0, xmm2);
-+      if (plan.arity == 2) a.movapd(xmm1, xmm3);
-+      attempt(512 * 1024);
-+      a.bind(&done);
-+    } else {
-+      a.call(&entries[0]);
++      a.movq(rcx, owner);
++      a.testq(rcx, rcx);
++      a.j(zero, &failure);
++      a.movq(r8, Operand(rcx, offsetof(Region, base)));
++      a.movl(r11, Operand(rcx, offsetof(Region, capacity)));
++      a.subl(r11, Immediate(record_size_));
++      a.j(below, &failure);
++      a.movl(r9, Immediate(Region::kStart));
++    }
++    a.call(&entries[0]);
++    if (record_size_) {
++      a.movq(rcx, owner);
++      Operand peak(rcx, offsetof(Region, peak));
++      a.cmpl(r9, peak);
++      a.cmovl(below, r9, peak);
++      a.movl(peak, r9);
++      a.incl(Operand(rcx, rdx, times_4, offsetof(Region, counts)));
 +    }
 +    a.testl(rdx, rdx);
 +    a.j(not_zero, &failure);
@@ -4853,10 +4840,10 @@ index 00000000..370a2db7
 +      // Each position has its own FP and integer argument location.
 +      constexpr Register gp[] = {rax, rcx};
 +      constexpr XMMRegister fp[] = {xmm0, xmm1};
-+      Label abort, exhausted, next;
++      Label abort, exhausted, next, full, unwind, budget;
 +      a.bind(&entries[i]);
 +      a.decl(r10);
-+      a.j(sign, &exhausted);
++      a.j(sign, &budget);
 +      a.leaq(rdx, Operand(rsp, -f.frame() - 64));
 +      a.cmpq(rdx, limit);
 +      a.j(below_equal, &exhausted);
@@ -4886,7 +4873,7 @@ index 00000000..370a2db7
 +            break;
 +          case Allocate:
 +            a.cmpl(r9, r11);
-+            a.j(above, &abort);
++            a.j(above, &full);
 +            a.movl(slot(op.dst), r9);
 +            a.addl(r9, Immediate(record_size_));
 +            break;
@@ -4923,7 +4910,7 @@ index 00000000..370a2db7
 +            }
 +            a.call(&entries[op.bits]);
 +            a.testl(rdx, rdx);
-+            a.j(not_zero, &abort);
++            a.j(not_zero, &unwind);
 +            if (number(op.dst))
 +              a.movsd(slot(op.dst), xmm0);
 +            else
@@ -4956,10 +4943,19 @@ index 00000000..370a2db7
 +            break;
 +        }
 +      }
++      a.bind(&full);
++      a.movl(rdx, Immediate(Region::kFull));
++      a.jmp(&unwind);
 +      a.bind(&abort);
++      a.movl(rdx, Immediate(Region::kInvalid));
++      a.bind(&unwind);
 +      a.addq(rsp, Immediate(f.frame()));
++      a.ret(0);
 +      a.bind(&exhausted);
-+      a.movl(rdx, Immediate(1));
++      a.movl(rdx, Immediate(Region::kStack));
++      a.ret(0);
++      a.bind(&budget);
++      a.movl(rdx, Immediate(Region::kBudget));
 +      a.ret(0);
 +    }
 +    CodeDesc desc;
@@ -9432,6 +9428,33 @@ index 00000000..a9c6c43b
 +};
 +
 +}  // namespace v8::internal::compiler
++
++#endif
+diff --git a/src/compiler/turbolight-region.h b/src/compiler/turbolight-region.h
+new file mode 100644
+index 00000000..156ed95d
+--- /dev/null
++++ b/src/compiler/turbolight-region.h
+@@ -0,0 +1,21 @@
++#ifndef V8_COMPILER_TURBOLIGHT_REGION_H_
++#define V8_COMPILER_TURBOLIGHT_REGION_H_
++
++#include <cstdint>
++
++namespace v8::internal::compiler {
++
++struct TurbolightRegion {
++  static constexpr int kSlot = 3;
++  static constexpr uint32_t kCapacity = 4 * 1024 * 1024;
++  static constexpr uint32_t kStart = 8;
++  void* base = nullptr;
++  uint32_t capacity = 0;
++  uint32_t peak = 0;
++  enum Outcome { kSuccess, kInvalid, kStack, kFull, kBudget, kCount };
++  uint32_t counts[kCount] = {};
++};
++
++}
 +
 +#endif
 diff --git a/src/d8/d8.cc b/src/d8/d8.cc

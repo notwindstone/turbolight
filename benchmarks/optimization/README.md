@@ -130,8 +130,13 @@ These are not measurements of kernels accepting arbitrary views as arguments.
 The depth sweep uses the selected depth for first call, warm-up, measured
 calls and allocation probe. It adds `no-unboxed` (`--no-unboxed-calls`)
 to compare with default while keeping inlining enabled. An attached native
-entry does not prove a private call succeeded. Use the capacity and work
-limits to interpret the sweep; the trace does not count internal retries.
+entry does not prove a private call succeeded. The JSON `regions` list
+records trace reports in order for calls that entered private record groups
+or lacked a mapping. `region_reserved` is virtual capacity, `peak_bytes`
+excludes the null prefix, and `resident_bytes` samples pages after trimming
+with `mincore` (-1 if unavailable). These are not managed allocations or
+an OS commitment guarantee. `success`, `full`, `budget`, `stack` and
+`invalid` count outcomes per public call. Trimming is timed; sampling is not.
 
 ### Inspecting code and hardware counters
 
