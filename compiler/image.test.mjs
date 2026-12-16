@@ -1502,6 +1502,63 @@ test("typed-array element accesses and extended numeric ops stay native and hand
   assert.equal(result.stdout, expected);
 });
 
+for (const profile of [[], ["--compat"]]) {
+  test(`buffer candidates distinguish SSA aliases from publication ${profile}`, t => {
+    const { diagnostics, run } = compileFixture(t, `
+      export let latest: Float64Array;
+      export function run(n: number) {
+        const values = new Float64Array(n);
+        const alias = values;
+        latest = new Float64Array(n);
+        for (let index = 0; index < n; ++index) alias[index] = index;
+        let total = 0;
+        for (let index = 0; index < n; ++index) total += values[index];
+        return total;
+      }
+    `, "--module", "run", ["--explain", ...profile]);
+    assert.match(diagnostics, /buffer-candidate view=\d+ uses=local-f64 loads=2 stores=2 states=[1-9]\d* guards=constructor,length/);
+    assert.match(diagnostics, /buffer-candidate view=\d+ uses=store/);
+    const result = run("[0]", "[4]", "[3.5]");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "0\n6\nNaN\n");
+  });
+}
+
+test("buffer candidates reject returned and unsupported views", t => {
+  const { diagnostics } = compileFixture(t, `
+    export function run(n: number) {
+      const other = new Float32Array(n);
+      other[0] = n;
+      const result = new Float64Array(n);
+      result[0] = other[0];
+      return result;
+    }
+  `, "--module", "run", ["--explain"]);
+  assert.match(diagnostics, /buffer-candidate view=\d+ uses=return/);
+  assert.match(diagnostics, /buffer-candidate view=\d+ uses=(map|element)/);
+  assert.doesNotMatch(diagnostics, /uses=local-f64/);
+});
+
+test("buffer candidates do not establish constructor identity in compat", t => {
+  const { diagnostics, run } = compileFixture(t, `
+    const Original = Float64Array;
+    let calls = 0;
+    globalThis.Float64Array = function(n: number) {
+      ++calls;
+      return new Original(n);
+    } as any;
+    export function run(n: number) {
+      const values = new Float64Array(n);
+      values[0] = n;
+      return values[0] + calls;
+    }
+  `, "--module", "run", ["--explain", "--compat"]);
+  assert.match(diagnostics, /uses=local-f64 .*guards=constructor,length/);
+  const result = run("[2]", "[3]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "3\n5\n");
+});
+
 for (const [outputType, inputType] of [["Float64", "Float64"], ["Int16", "Float32"]]) {
   test(`versioned ${outputType}/${inputType} loops keep fractional limits native and resume after earlier stores`, t => {
     const { run, diagnostics } = compileFixture(t, `

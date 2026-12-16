@@ -4510,6 +4510,132 @@ index 00000000..2cecbbcc
 +}  // namespace v8::internal
 +
 +#endif
+diff --git a/src/compiler/turbolight-buffers.h b/src/compiler/turbolight-buffers.h
+new file mode 100644
+index 00000000..dc7f4b91
+--- /dev/null
++++ b/src/compiler/turbolight-buffers.h
+@@ -0,0 +1,120 @@
++#ifndef V8_COMPILER_TURBOLIGHT_BUFFERS_H_
++#define V8_COMPILER_TURBOLIGHT_BUFFERS_H_
++
++#include <iostream>
++
++#include "src/compiler/access-builder.h"
++#include "src/compiler/turboshaft/use-map.h"
++
++namespace v8::internal::compiler::turboshaft {
++
++struct TurbolightBufferCandidate {
++  OpIndex view;
++  OpIndex constructor;
++  OpIndex length;
++  int loads = 0;
++  int stores = 0;
++  int states = 0;
++  int checks = 0;
++  const char* rejection = nullptr;
++
++  static bool Field(const Graph& graph, OpIndex value, OpIndex object,
++                    int offset) {
++    auto* load = graph.Get(value).TryCast<LoadOp>();
++    return load && load->kind.tagged_base && load->base() == object &&
++           !load->index().valid() && load->offset == offset;
++  }
++
++  template <typename Access>
++  bool Matches(const Graph& graph, const Access& access) const {
++    return access.buffer() == view && access.array_type == kExternalFloat64Array &&
++           Field(graph, access.base(), view,
++                 AccessBuilder::ForJSTypedArrayBasePointer().offset) &&
++           Field(graph, access.external(), view,
++                 AccessBuilder::ForJSTypedArrayExternalPointer().offset);
++  }
++
++  bool PointerUses(const Graph& graph, const UseMap& uses, OpIndex pointer,
++                   bool external) const {
++    for (OpIndex user : uses.uses(pointer)) {
++      const Operation& op = graph.Get(user);
++      auto matches = [&](const auto& access) {
++        return Matches(graph, access) &&
++               (external ? access.external() : access.base()) == pointer &&
++               access.index() != pointer;
++      };
++      if (auto* load = op.TryCast<LoadTypedElementOp>()) {
++        if (matches(*load)) continue;
++      } else if (auto* store = op.TryCast<StoreTypedElementOp>()) {
++        if (matches(*store) && store->value() != pointer) continue;
++      }
++      return false;
++    }
++    return true;
++  }
++
++  void Analyze(const Graph& graph, const UseMap& uses) {
++    for (OpIndex user : uses.uses(view)) {
++      const Operation& op = graph.Get(user);
++      if (op.Is<FrameStateOp>()) {
++        ++states;
++      } else if (auto* check = op.TryCast<CheckMapsOp>()) {
++        if (check->maps.size() != 1 ||
++            check->maps[0].elements_kind() != FLOAT64_ELEMENTS ||
++            check->flags != CheckMapsFlags{}) rejection = "map";
++        ++checks;
++      } else if (auto* size = op.TryCast<TypedArrayLengthOp>()) {
++        if (size->elements_kind != FLOAT64_ELEMENTS) rejection = "length";
++      } else if (op.Is<LoadOp>()) {
++        if (Field(graph, user, view,
++                  AccessBuilder::ForJSTypedArrayByteLength().offset)) continue;
++        bool external = Field(graph, user, view,
++                              AccessBuilder::ForJSTypedArrayExternalPointer().offset);
++        if ((!external && !Field(graph, user, view,
++                                AccessBuilder::ForJSTypedArrayBasePointer().offset)) ||
++            !PointerUses(graph, uses, user, external)) rejection = "metadata";
++      } else if (auto* load = op.TryCast<LoadTypedElementOp>()) {
++        if (!Matches(graph, *load)) rejection = "element";
++        ++loads;
++      } else if (auto* store = op.TryCast<StoreTypedElementOp>()) {
++        if (!Matches(graph, *store)) rejection = "element";
++        ++stores;
++      } else if (op.Is<ReturnOp>() || op.Is<StoreOp>() || op.Is<CallOp>()) {
++        rejection = op.Is<ReturnOp>() ? "return" : op.Is<StoreOp>() ? "store" : "call";
++        return;
++      } else {
++        rejection = "unsupported-use";
++      }
++    }
++    if (!rejection && (!checks || !(loads + stores))) rejection = "no-access";
++  }
++};
++
++inline void ExplainTurbolightBuffers(const Graph& graph, JSHeapBroker* broker,
++                                     Zone* zone) {
++  UseMap uses(graph, zone);
++  for (OpIndex view : graph.AllOperationIndices()) {
++    auto* result = graph.Get(view).TryCast<DidntThrowOp>();
++    if (!result) continue;
++    auto* call = graph.Get(result->throwing_operation()).TryCast<CallOp>();
++    if (!call || TryGetBuiltinId(graph.Get(call->callee()).TryCast<ConstantOp>(),
++                                 broker) != Builtin::kConstruct) continue;
++    auto args = call->arguments();
++    if (args.size() != 6 || args[0] != args[1]) continue;
++    TurbolightBufferCandidate candidate{view, args[0], args[4]};
++    candidate.Analyze(graph, uses);
++    std::cerr << "buffer-candidate view=" << view.id() << " uses=";
++    if (candidate.rejection) {
++      std::cerr << candidate.rejection;
++    } else {
++      std::cerr << "local-f64 loads=" << candidate.loads << " stores="
++                << candidate.stores << " states=" << candidate.states
++                << " guards=constructor,length";
++    }
++    std::cerr << '\n';
++  }
++}
++
++}
++
++#endif
 diff --git a/src/compiler/turbolight-closed.h b/src/compiler/turbolight-closed.h
 new file mode 100644
 index 00000000..486a8828
@@ -9090,10 +9216,10 @@ index 00000000..0dcf0e16
 +#endif  // V8_COMPILER_TURBOLIGHT_LAYOUT_H_
 diff --git a/src/compiler/turbolight-loops.h b/src/compiler/turbolight-loops.h
 new file mode 100644
-index 00000000..70d358fd
+index 00000000..541d8c35
 --- /dev/null
 +++ b/src/compiler/turbolight-loops.h
-@@ -0,0 +1,504 @@
+@@ -0,0 +1,508 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_LOOPS_H_
 +#define V8_COMPILER_TURBOLIGHT_LOOPS_H_
 +
@@ -9104,6 +9230,7 @@ index 00000000..70d358fd
 +#include <optional>
 +#include <vector>
 +
++#include "src/compiler/turbolight-buffers.h"
 +#include "src/compiler/turboshaft/copying-phase.h"
 +#include "src/compiler/turboshaft/loop-finder.h"
 +#include "src/compiler/turboshaft/phase.h"
@@ -9584,6 +9711,9 @@ index 00000000..70d358fd
 +                                       "TurbolightLoops")
 +  void Run(PipelineData* data, Zone* zone) {
 +    const Graph& graph = data->graph();
++    if (std::getenv("TURBOLIGHT_EXPLAIN")) {
++      ExplainTurbolightBuffers(graph, data->broker(), zone);
++    }
 +    for (const Block& header : graph.blocks()) {
 +      if (!header.IsLoop()) continue;
 +      const Block* body = header.LastPredecessor();

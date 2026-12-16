@@ -820,8 +820,20 @@ iteration with its own element access and interrupt check. Both residual
 loops qualify for scalar versioning. The empty and nonempty paths have
 separate returns, and the latter boxes the sum after the loop.
 
-**Next steps.** Classify the construction and its uses before changing
-execution. Preserve the global lookup and argument effects exactly once;
+**Buffer use diagnostics (6.3f.2a).** With `--explain`, inspect generic
+single-argument constructs whose target and new target are the same SSA
+value. `buffer-candidate view=...` identifies the normal call result in
+the input graph, not an allocation known to be fresh. `uses=local-f64`
+means the view has Float64 map checks and matching element operations,
+including base and external pointer loads from that same view. Local SSA
+aliases need no special treatment. Counts include peeled accesses and
+frame-state input edges. Returns, stores, calls, unsupported metadata and
+other unrecognized uses are rejected. Even an ordinary constructor can
+produce a candidate: the diagnostic does not establish its identity,
+numeric length, absence of effects, or safety of discarding frame states.
+It does not change the graph.
+
+**Next steps.** Preserve the global lookup and argument effects exactly once;
 check the actual target against the intrinsic before bypassing construction.
 A later result map check cannot establish constructor identity. Account for
 peeled operations, frame states and interrupt exits in the lifetime proof.
