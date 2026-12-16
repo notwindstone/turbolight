@@ -1676,7 +1676,7 @@ test("packed private updates preserve signed zero and separate rounding", t => {
       return total;
     }
   `);
-  assert.equal(diagnostics.match(/simd=f64x2/g)?.length, 2);
+  assert.equal(diagnostics.match(/private-loop lanes=2 simd=f64x2/g)?.length, 2);
   // Skip the peeled element and use odd lengths to observe only packed results.
   // Rounding (1 + 2^-27) * (1 - 2^-27) before subtracting 1 gives +0.
   // A fused multiply-add would leave a negative nonzero result.
@@ -1704,7 +1704,7 @@ test("packed Float32 pairs end exactly at the private region boundary", t => {
       return total;
     }
   `);
-  assert.equal(diagnostics.match(/simd=f64x2/g)?.length, 2);
+  assert.equal(diagnostics.match(/private-loop lanes=2 simd=f64x2/g)?.length, 2);
   // Two odd spans fill the region. The final pair of the first span
   // borders the next span, and the second ends at the capacity limit.
   const result = run("[7,1]", "[8,1]", "[524287,1]", "[524288,1]");
@@ -1953,7 +1953,7 @@ for (const profile of [[], ["--compat"]]) {
   test(`private buffer pair shares capacity without overlapping ${profile}`, t => {
     const source = fs.readFileSync(path.join(root, "benchmarks/array-private-pair/fixture.ts"), "utf8");
     const { run, diagnostics } = privateFixture(t, source, profile);
-    assert.equal(diagnostics.match(/simd=f64x2/g)?.length, 1);
+    assert.equal(diagnostics.match(/private-loop lanes=2 simd=f64x2/g)?.length, 1);
     assert.equal(diagnostics.match(/private-buffer zero=elided/g)?.length, 2);
     assert.match(diagnostics, /typed-memory storage=private accesses=2 disjoint=1 same-iteration=2 carried=0 may-alias=0 unknown=0/);
     assert.match(diagnostics, /typed-memory storage=managed accesses=2 disjoint=0 same-iteration=2 carried=0 may-alias=1 unknown=0/);
@@ -2207,11 +2207,54 @@ test("typed memory treats offset views of the same buffer as possible aliases", 
     }
   `, "--module", "run", ["--explain"]);
   assert.match(diagnostics, /typed-memory storage=managed accesses=2 disjoint=0 same-iteration=1 carried=0 may-alias=1/);
-  assert.doesNotMatch(diagnostics, /simd=f64x2/);
+  assert.match(diagnostics, /managed-ranges views=2 disjoint-checks=1/);
   const result = run("[12]", "[7]");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "12\n7\n");
 });
+
+for (const profile of [[], ["--compat"]]) {
+  test(`managed SIMD checks byte ranges on each invocation ${profile}`, t => {
+    const { diagnostics, run } = compileFixture(t, `
+      const bytes = new ArrayBuffer(2048);
+      const input = new Float64Array(bytes, 0, 64);
+      const shifted = new Float64Array(bytes, 8, 64);
+      const separate = new Float64Array(bytes, 1024, 64);
+      export function run(n: number, overlap: boolean) {
+        const out = overlap ? shifted : separate;
+        for (let i = 0; i < n; ++i) out[i] = input[i] + 1;
+        return out[n - 1];
+      }
+    `, "--module", "run", ["--explain", ...profile]);
+    assert.match(diagnostics, /managed-loop lanes=2 simd=f64x2/);
+    assert.match(diagnostics, /managed-ranges views=2 disjoint-checks=1/);
+    const result = run("[31,false]", "[14,true]", "[7,true]", "[8,false]", "[1,true]",
+                       "[64,true]", "[65,true]");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "1\n14\n7\n8\n1\n64\nundefined\n");
+    assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(m => m[1]),
+      ["1", "1", "1", "1", "1", "1", "0"]);
+  });
+}
+
+for (const storage of ["ArrayBuffer", "SharedArrayBuffer"]) {
+  test(`managed SIMD preserves completed stores across fallback with ${storage}`, t => {
+    const { diagnostics, run } = compileFixture(t, `
+      const values = new Float64Array(new ${storage}(512));
+      export function run(n: number) {
+        for (let i = 0; i < n; ++i) values[i] = values[i] + 1;
+        return values[0] * 10000 + values[1] * 1000 + values[30] * 100
+             + values[62] * 10 + values[63];
+      }
+    `, "--module", "run", ["--explain"]);
+    assert.match(diagnostics, /managed-ranges views=1 disjoint-checks=0/);
+    const result = run("[0]", "[2]", "[63]", "[64]", "[30.5]", "[65]", "[0]");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "0\n11000\n22110\n33221\n44321\n55432\n55432\n");
+    assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(m => m[1]),
+      ["1", "1", "1", "1", "1", "0", "0"]);
+  });
+}
 
 test("typed memory reports same-iteration dependencies for descending stores", t => {
   const { run, diagnostics } = compileFixture(t, `

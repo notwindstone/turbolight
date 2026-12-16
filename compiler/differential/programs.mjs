@@ -180,6 +180,24 @@ const fixtures = [
   })),
   ...["Int8", "Uint8", "Uint8Clamped", "Int16", "Uint16", "Int32", "Uint32", "Float32", "Float64"].map(numericView),
   {
+    name: "managed-mixed-ranges",
+    marker: "managed-ranges views=2 disjoint-checks=1",
+    source: `const bytes = new ArrayBuffer(2048);
+    const input = new Float32Array(bytes, 0, 64);
+    const shifted = new Float64Array(bytes, 8, 64);
+    const separate = new Float64Array(bytes, 1024, 64);
+    export function run(n: number, overlap: boolean, scale: number) {
+      const out = overlap ? shifted : separate;
+      for (let i = 0; i < n; ++i) out[i] = input[i] * scale + 1;
+      return observe(input[3], input[7], out[0], out[3], out[15], out[63]);
+    }`,
+    batches: [
+      { calls: ["[64,false,2]", "[16,true,2]", "[31,false,0.5]", "[64,true,-1]",
+                "[4.5,true,0.1]", "[0,false,0]"], nativePrefix: 6 },
+      ...independent(["[65,true,1]", '[7,false,"2"]', '["7",true,1]']),
+    ],
+  },
+  {
     name: "same-view-recurrence",
     marker: "same-iteration=1 carried=1 may-alias=0 unknown=0",
     source: `const values = new Float64Array(65);

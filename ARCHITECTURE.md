@@ -999,7 +999,7 @@ the group schedule lowers to two-lane Float64 operations. Broadcast constants
 and loop-invariant numbers before the loop. For counter values, add the lane
 offsets `[0, 1]` to the broadcast first index. Both indices are nonnegative
 Int32 values and the addition is exact. Each add, subtract, multiply and
-divide keeps its own rounding step. Keep reductions and managed loops scalar.
+divide keeps its own rounding step. Keep reductions in scalar order.
 
 A packed Float64 access transfers 16 bytes at `base + 8 * first`. Neither the peeled
 prefix nor the preceding span needs to be a multiple of 16 bytes. Use the
@@ -1024,6 +1024,31 @@ Float64 before double arithmetic and round back to Float32 at the original
 narrowing operation. A guarded nonnegative counter and its sign- or
 zero-extended index have the same numeric value, so either can supply an
 exact pair of double indices.
+
+**Guarded managed SIMD (6.4b.3).** The managed and private reducers
+share the same operation schedule and packed emitter. The planner verifies
+that each base and external pointer came from the corresponding view.
+After the scalar trip and range guards, a nonempty managed loop requires
+an off-heap base, a fixed, attached, unshared, mutable buffer and enough bytes in the
+view for `limit * element_width`. The checked limit is a nonnegative Int32.
+The byte count fits a 64-bit machine word.
+
+For each potentially aliasing pair involving a write, compare the actual
+data pointers, which already include view offsets. If the unsigned distance
+from either start to the other is smaller than the first range's byte count,
+use the scalar loop. This conservative comparison includes the prefix before
+the initial counter. Different views on one buffer can pass if their ranges
+are disjoint. Read-only pairs need no comparison. Preserve ArrayBuffer memory
+effects and retain the views across the packed accesses.
+
+A failed storage or overlap check enters the existing native scalar loop at
+its original counter. A pending interrupt between groups enters it at the
+first unprocessed element, preserving completed stores. Reserve at least
+one scalar iteration for the original stack check and frame state. The
+managed path never restarts the loop from the beginning after a packed store.
+`--explain` reports `managed-loop lanes=2 simd=f64x2` and the view and
+range-check counts under `managed-ranges`. These entries describe generated
+code. Runtime guards can still choose scalar execution.
 
 | Technique | Purpose in Turboshaft |
 | --- | --- |

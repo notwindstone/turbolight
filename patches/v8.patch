@@ -6029,10 +6029,10 @@ index 00000000..ae9876f4
 +#endif  // V8_COMPILER_TURBOLIGHT_COLLECTION_FUSION_H_
 diff --git a/src/compiler/turbolight-dependencies.h b/src/compiler/turbolight-dependencies.h
 new file mode 100644
-index 00000000..cd4a18c6
+index 00000000..e42fcfd4
 --- /dev/null
 +++ b/src/compiler/turbolight-dependencies.h
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,133 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_DEPENDENCIES_H_
 +#define V8_COMPILER_TURBOLIGHT_DEPENDENCIES_H_
 +
@@ -6136,8 +6136,11 @@ index 00000000..cd4a18c6
 +
 +  // Self-pairs prove that a store does not revisit its own address.
 +  // Cross-access same-iteration pairs require preserving operation order.
-+  bool IndependentIterations() const {
++  template <typename Guard>
++  bool IndependentIterations(Guard require_disjoint) const {
 +    for (const auto& pair : pairs) {
++      if (pair.relation == Relation::kMayAlias &&
++          require_disjoint(pair.first, pair.second)) continue;
 +      if (pair.relation != Relation::kDisjoint &&
 +          pair.relation != Relation::kSameIteration) return false;
 +    }
@@ -7259,10 +7262,10 @@ index 00000000..c2a3f1e7
 +#endif
 diff --git a/src/compiler/turbolight-groups.h b/src/compiler/turbolight-groups.h
 new file mode 100644
-index 00000000..f5724951
+index 00000000..f4a1ca0a
 --- /dev/null
 +++ b/src/compiler/turbolight-groups.h
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,246 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_GROUPS_H_
 +#define V8_COMPILER_TURBOLIGHT_GROUPS_H_
 +
@@ -7272,16 +7275,45 @@ index 00000000..f5724951
 +  std::vector<OpIndex> broadcasts;
 +  std::vector<OpIndex> operations;
 +
++  // Managed storage requires checks at the original loop entry. Only
++  // views involved in a possible write conflict need a range comparison.
++  std::map<OpIndex, TurbolightDependencies::Access> views;
++  std::vector<std::pair<OpIndex, OpIndex>> guards;
++
 +  static bool Supports(ExternalArrayType type) {
 +    return type == kExternalFloat64Array || type == kExternalFloat32Array;
 +  }
 +
 +  bool Analyze(const Graph& graph, const TurbolightLoopPlan& loop,
-+               const TurbolightDependencies& memory) {
-+    // Caller has established a bounded private loop. Require direct indexing
++               const TurbolightDependencies& memory, bool managed = false) {
++    // Caller has established bounded integer iteration. Require direct indexing
 +    // so the same length guard covers every lane, including loads.
-+    if (loop.step != 1 || !memory.IndependentIterations()) return false;
++    if (loop.step != 1 || loop.floating || !loop.terms.empty()) return false;
++    auto require_disjoint = [&](OpIndex first, OpIndex second) {
++      if (!managed) return false;
++      OpIndex left = graph.Get(first).input(0);
++      OpIndex right = graph.Get(second).input(0);
++      if (left == right) return false;
++      if (right < left) std::swap(left, right);
++      auto key = std::make_pair(left, right);
++      if (std::find(guards.begin(), guards.end(), key) == guards.end()) {
++        guards.push_back(key);
++      }
++      return true;
++    };
++    if (!memory.IndependentIterations(require_disjoint)) return false;
 +    for (const auto& access : memory.accesses) {
++      if (managed) {
++        // The retain operand can be a buffer instead of the actual view.
++        // Require matching metadata loads before reading view fields.
++        if (!TurbolightBufferCandidate::Field(graph, access.base, access.view,
++                AccessBuilder::ForJSTypedArrayBasePointer().offset) ||
++            !TurbolightBufferCandidate::Field(graph, access.external, access.view,
++                AccessBuilder::ForJSTypedArrayExternalPointer().offset)) return false;
++        const auto& origin = views.emplace(access.view, access).first->second;
++        if (origin.base != access.base || origin.external != access.external ||
++            origin.width != access.width) return false;
++      }
 +      if (loop.Index(graph, graph.Get(access.operation).input(3)) != loop.counter) {
 +        return false;
 +      }
@@ -7305,10 +7337,15 @@ index 00000000..f5724951
 +      return true;
 +    };
 +    bool writes = false;
++    bool polled = false;
 +    for (const Block* block : {&header, body}) {
 +      for (OpIndex id : graph.OperationIndices(*block)) {
 +        const Operation& op = graph.Get(id);
 +        if (op.Is<PhiOp>() && id != loop.counter) return false;
++        if (auto* check = op.TryCast<JSStackCheckOp>()) {
++          if (block != body || check->kind != JSStackCheckOp::Kind::kLoop) return false;
++          polled = true;
++        }
 +        if (auto* store = op.TryCast<StoreTypedElementOp>()) {
 +          if (!Supports(store->array_type) || !available(store->value())) {
 +            return false;
@@ -7329,6 +7366,9 @@ index 00000000..f5724951
 +            continue;
 +          }
 +        } else if (auto* binary = op.TryCast<FloatBinopOp>()) {
++          using Kind = FloatBinopOp::Kind;
++          if (binary->kind != Kind::kAdd && binary->kind != Kind::kSub &&
++              binary->kind != Kind::kMul && binary->kind != Kind::kDiv) return false;
 +          if (binary->rep != FloatRepresentation::Float64() ||
 +              !available(binary->left()) || !available(binary->right())) continue;
 +        } else {
@@ -7339,9 +7379,137 @@ index 00000000..f5724951
 +        operations.push_back(id);
 +      }
 +    }
-+    return writes;
++    return writes && polled;
 +  }
 +};
++
++#ifdef V8_ENABLE_SIMD128
++template <class Assembly>
++struct TurbolightGroupEmitter {
++  using Mem = MemoryRepresentation;
++  Assembly& assembler;
++  explicit TurbolightGroupEmitter(Assembly& assembler) : assembler(assembler) {}
++  Assembly& Asm() { return assembler; }
++
++  static Simd128BinopOp::Kind PackedKind(FloatBinopOp::Kind kind) {
++    using Scalar = FloatBinopOp::Kind;
++    using Packed = Simd128BinopOp::Kind;
++    switch (kind) {
++      case Scalar::kAdd: return Packed::kF64x2Add;
++      case Scalar::kSub: return Packed::kF64x2Sub;
++      case Scalar::kMul: return Packed::kF64x2Mul;
++      case Scalar::kDiv: return Packed::kF64x2Div;
++      default: UNREACHABLE();  // Checked by TurbolightGroupPlan.
++    }
++  }
++
++  template <class Address>
++  V<Word32> Emit(const TurbolightGroupPlan& group, V<Word32> start, V<Word32> end,
++                 Address address, Block* restart) {
++    const Graph& graph = __ input_graph();
++    // Only private groups have a restart target. Managed groups resume
++    // scalar execution and retain ArrayBuffer memory effects.
++    using Packed = Simd128BinopOp::Kind;
++    auto splat = [&](V<Float64> scalar) {
++      return __ Simd128Splat(scalar, Simd128SplatOp::Kind::kF64x2);
++    };
++    // Only numeric inputs cross into the packed loop. Hoist broadcasts
++    // of invariant operands, including constants defined in the body.
++    std::map<OpIndex, V<Simd128>> values;
++    for (OpIndex input : group.broadcasts) {
++      const auto& op = graph.Get(input);
++      auto* constant = op.TryCast<ConstantOp>();
++      if (op.outputs_rep()[0] == RegisterRepresentation::Float32()) {
++        V<Float32> scalar = constant ? __ Float32Constant(constant->float32())
++                                     : V<Float32>::Cast(__ MapToNewGraph(input));
++        values[input] = __ Simd128Splat(scalar, Simd128SplatOp::Kind::kF32x4);
++      } else {
++        values[input] = splat(constant ? __ Float64Constant(constant->float64())
++                                       : V<Float64>::Cast(__ MapToNewGraph(input)));
++      }
++    }
++    const double offsets[] = {0.0, 1.0};
++    auto lanes = __ Simd128Constant(reinterpret_cast<const uint8_t*>(offsets));
++    Label<Word32> tail(this);
++    LoopLabel<Word32> pairs(this);
++    GOTO(pairs, start);
++    BIND_LOOP(pairs, first) {
++      // The guards establish nonnegative Int32 endpoints. Both additions
++      // fit Uint32, and the backedge counter never exceeds end.
++      auto second = __ Word32Add(first, 1);
++      GOTO_IF_NOT(__ Uint32LessThan(second, end), tail, first);
++      auto pending = __ template LoadIsolateField<
++          IsolateFieldId::kNoHeapWriteInterruptRequest>();
++      if (restart) {
++        __ GotoIf(UNLIKELY(pending), restart);
++      } else {
++        // Earlier managed stores are observable. Hand the first pending
++        // iteration to the scalar loop with its original stack check.
++        GOTO_IF(UNLIKELY(pending), tail, first);
++      }
++      // A peeled prefix may leave only scalar alignment. Float32 pairs
++      // occupy the low 64 bits. Never touch the two following elements.
++      auto index = __ ChangeUint32ToUint64(first);
++      constexpr int float_shift = Mem::Float32().SizeInBytesLog2();
++      auto kind = LoadOp::Kind::MaybeUnaligned(Mem::Simd128());
++      auto half = LoadOp::Kind::MaybeUnaligned(Mem::Uint64());
++      if (!restart) {
++        kind = kind.NotLoadEliminable();
++        half = half.NotLoadEliminable();
++      }
++      for (OpIndex id : group.operations) {
++        const Operation& op = graph.Get(id);
++        if (auto* store = op.TryCast<StoreTypedElementOp>()) {
++          auto base = address(store->buffer());
++          auto value = values.at(store->value());
++          if (store->array_type == kExternalFloat32Array) {
++            using Lane = Simd128LaneMemoryOp;
++            __ Simd128LaneMemory(base, __ WordPtrShiftLeft(index, float_shift), value,
++                                 Lane::Mode::kStore, half, Lane::LaneKind::k64, 0, 0);
++          } else {
++            __ Store(base, index, value, kind, Mem::Simd128(),
++                     WriteBarrierKind::kNoWriteBarrier, 0, kDoubleSizeLog2);
++          }
++        } else if (auto* load = op.TryCast<LoadTypedElementOp>()) {
++          auto base = address(load->buffer());
++          if (load->array_type == kExternalFloat32Array) {
++            values[id] = __ Simd128LoadTransform(
++                base, __ WordPtrShiftLeft(index, float_shift), half,
++                Simd128LoadTransformOp::TransformKind::k64Zero, 0);
++          } else {
++            values[id] = __ Load(base, index, kind, Mem::Simd128(), 0, kDoubleSizeLog2);
++          }
++        } else if (auto* binary = op.TryCast<FloatBinopOp>()) {
++          values[id] = __ Simd128Binop(values.at(binary->left()), values.at(binary->right()),
++                                       PackedKind(binary->kind));
++        } else {
++          const auto& change = op.Cast<ChangeOp>();
++          if (change.kind == ChangeOp::Kind::kFloatConversion) {
++            using Unary = Simd128UnaryOp::Kind;
++            values[id] = __ Simd128Unary(values.at(change.input()),
++                change.to == RegisterRepresentation::Float32()
++                    ? Unary::kF32x4DemoteF64x2Zero : Unary::kF64x2PromoteLowF32x4);
++            continue;
++          }
++          // Both nonnegative Int32 counters are exactly representable.
++          values[id] = __ Simd128Binop(splat(__ ChangeInt32ToFloat64(first)),
++                                       lanes, Packed::kF64x2Add);
++        }
++      }
++      GOTO(pairs, __ Word32Add(first, 2));
++    }
++    BIND(tail, next);
++    if (std::getenv("TURBOLIGHT_EXPLAIN")) {
++      std::cerr << (restart ? "private" : "managed")
++                << "-loop lanes=2 simd=f64x2 operations=" << group.operations.size() << '\n';
++    }
++    return next;
++  }
++};
++
++template <class Assembly>
++TurbolightGroupEmitter(Assembly&) -> TurbolightGroupEmitter<Assembly>;
++#endif
 +
 +#endif
 diff --git a/src/compiler/turbolight-hints.cc b/src/compiler/turbolight-hints.cc
@@ -9793,10 +9961,10 @@ index 00000000..0dcf0e16
 +#endif  // V8_COMPILER_TURBOLIGHT_LAYOUT_H_
 diff --git a/src/compiler/turbolight-loops.h b/src/compiler/turbolight-loops.h
 new file mode 100644
-index 00000000..bae447de
+index 00000000..16222867
 --- /dev/null
 +++ b/src/compiler/turbolight-loops.h
-@@ -0,0 +1,535 @@
+@@ -0,0 +1,602 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_LOOPS_H_
 +#define V8_COMPILER_TURBOLIGHT_LOOPS_H_
 +
@@ -10049,6 +10217,8 @@ index 00000000..bae447de
 +    V<Word32> first;
 +    V<Word32> limit32;
 +    V<Word64> extent;
++    std::optional<TurbolightGroupPlan> group;
++    V<Word32> tail;
 +    int trip_depth = 0;
 +    int range_depth = 0;
 +  };
@@ -10070,9 +10240,12 @@ index 00000000..bae447de
 +      if (info.has_inner_loops || info.block_count != 2) continue;
 +      ScheduledLoop candidate;
 +      if (!candidate.Analyze(graph, &header, info.end)) continue;
-+      if (std::getenv("TURBOLIGHT_EXPLAIN")) {
-+        TurbolightDependencies(graph, candidate, nullptr).Explain("managed");
-+      }
++      TurbolightDependencies memory(graph, candidate, nullptr);
++      if (std::getenv("TURBOLIGHT_EXPLAIN")) memory.Explain("managed");
++#ifdef V8_ENABLE_SIMD128
++      TurbolightGroupPlan group;
++      if (group.Analyze(graph, candidate, memory, true)) candidate.group = std::move(group);
++#endif
 +      auto& plan = plans_.emplace(&header, std::move(candidate)).first->second;
 +      const Block* trip = &header;
 +      const Block* range = &header;
@@ -10210,6 +10383,65 @@ index 00000000..bae447de
 +    }
 +  }
 +
++#ifdef V8_ENABLE_SIMD128
++  V<Word32> EmitManagedGroups(const ScheduledLoop& plan) {
++    const auto& group = *plan.group;
++    Label<Word32> scalar(this);
++    GOTO_IF_NOT(__ Uint32LessThan(plan.first, plan.limit32), scalar, plan.first);
++    std::map<OpIndex, V<WordPtr>> pointers;
++    std::map<OpIndex, V<WordPtr>> lengths;
++    for (const auto& [id, access] : group.views) {
++      // Only off-heap, fixed, unshared backing stores. Validate the entire
++      // prefix independently of which scalar bounds checks survived.
++      V<JSArrayBufferView> view = __ MapToNewGraph(id);
++      GOTO_IF_NOT(__ TaggedEqual(__ MapToNewGraph(access.base), __ SmiConstant(Smi::zero())),
++                  scalar, plan.first);
++      auto buffer = __ template LoadField<HeapObject>(
++          view, AccessBuilder::ForJSArrayBufferViewBuffer());
++      auto flags = __ template LoadField<Word32>(buffer, AccessBuilder::ForJSArrayBufferBitField());
++      constexpr uint32_t mask = JSArrayBuffer::kIsShared | JSArrayBuffer::kIsResizableByJs |
++                                JSArrayBuffer::kWasDetached | JSArrayBuffer::kIsImmutable;
++      GOTO_IF(__ Word32BitwiseAnd(flags, mask), scalar, plan.first);
++      auto bytes = __ template LoadField<WordPtr>(
++          view, AccessBuilder::ForJSArrayBufferViewByteLength());
++      auto needed = __ WordPtrMul(plan.extent, access.width);
++      GOTO_IF_NOT(__ UintPtrLessThanOrEqual(needed, bytes), scalar, plan.first);
++      pointers[id] = __ MapToNewGraph(access.external);
++      lengths[id] = needed;
++    }
++    for (auto [left, right] : group.guards) {
++      auto a = pointers.at(left);
++      auto b = pointers.at(right);
++      // Check both unsigned distances. The smaller-address range must
++      // end by the other start. No end pointer arithmetic can overflow.
++      GOTO_IF(__ UintPtrLessThan(__ WordPtrSub(b, a), lengths.at(left)), scalar, plan.first);
++      GOTO_IF(__ UintPtrLessThan(__ WordPtrSub(a, b), lengths.at(right)), scalar, plan.first);
++    }
++    TurbolightGroupEmitter emitter(Asm());
++    // Leave at least one original iteration and its interrupt check.
++    auto next = emitter.Emit(group, plan.first, __ Word32Sub(plan.limit32, 1),
++                             [&](OpIndex id) { return pointers.at(id); }, nullptr);
++    for (const auto& entry : group.views) __ Retain(__ MapToNewGraph(entry.first));
++    GOTO(scalar, next);
++    BIND(scalar, first);
++    if (std::getenv("TURBOLIGHT_EXPLAIN")) {
++      std::cerr << "managed-ranges views=" << group.views.size()
++                << " disjoint-checks=" << group.guards.size() << '\n';
++    }
++    return first;
++  }
++#endif
++
++  OpIndex REDUCE_INPUT_GRAPH(Phi)(OpIndex id, const PhiOp& op) {
++    if (fast_ && id == fast_->counter && fast_->tail.valid()) {
++#ifdef DEBUG
++      __ current_block()->set_has_peeled_iteration();
++#endif
++      return __ PendingLoopPhi(fast_->tail, op.rep);
++    }
++    return Next::ReduceInputGraphPhi(id, op);
++  }
++
 +  V<None> REDUCE_INPUT_GRAPH(Goto)(V<None> id, const GotoOp& jump) {
 +    const Block* header = jump.destination;
 +    if (jump.is_backedge || !header->IsLoop()) {
@@ -10228,6 +10460,9 @@ index 00000000..bae447de
 +    auto blocks = finder_.GetLoopBody(header);
 +    IF (LIKELY(plan.eligible)) {
 +      fast_ = &plan;
++#ifdef V8_ENABLE_SIMD128
++      if (plan.group) plan.tail = EmitManagedGroups(plan);
++#endif
 +      if (plan.floating) {
 +        induction_ = __ NewVariable(RegisterRepresentation::Word32());
 +        __ SetVariable(*induction_, plan.first);
@@ -10640,10 +10875,10 @@ index 00000000..6da80582
 +#endif
 diff --git a/src/compiler/turbolight-private.h b/src/compiler/turbolight-private.h
 new file mode 100644
-index 00000000..77e2a193
+index 00000000..03a52fee
 --- /dev/null
 +++ b/src/compiler/turbolight-private.h
-@@ -0,0 +1,475 @@
+@@ -0,0 +1,379 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_PRIVATE_H_
 +#define V8_COMPILER_TURBOLIGHT_PRIVATE_H_
 +
@@ -10764,106 +10999,6 @@ index 00000000..77e2a193
 +    __ GotoIf(UNLIKELY(pending), restart_);
 +  }
 +
-+#ifdef V8_ENABLE_SIMD128
-+  static Simd128BinopOp::Kind PackedKind(FloatBinopOp::Kind kind) {
-+    using Scalar = FloatBinopOp::Kind;
-+    using Packed = Simd128BinopOp::Kind;
-+    switch (kind) {
-+      case Scalar::kAdd: return Packed::kF64x2Add;
-+      case Scalar::kSub: return Packed::kF64x2Sub;
-+      case Scalar::kMul: return Packed::kF64x2Mul;
-+      case Scalar::kDiv: return Packed::kF64x2Div;
-+      default: UNREACHABLE();  // Checked by TurbolightPrivateRegion.
-+    }
-+  }
-+
-+  void EmitGroups(const TurbolightLoopPlan& loop, const TurbolightGroupPlan& group) {
-+    const Graph& graph = __ input_graph();
-+    using Packed = Simd128BinopOp::Kind;
-+    auto splat = [&](V<Float64> scalar) {
-+      return __ Simd128Splat(scalar, Simd128SplatOp::Kind::kF64x2);
-+    };
-+    // Only numeric inputs cross into the packed loop. Hoist broadcasts
-+    // of invariant operands, including constants defined in the body.
-+    std::map<OpIndex, V<Simd128>> values;
-+    for (OpIndex input : group.broadcasts) {
-+      const auto& op = graph.Get(input);
-+      auto* constant = op.TryCast<ConstantOp>();
-+      if (op.outputs_rep()[0] == RegisterRepresentation::Float32()) {
-+        V<Float32> scalar = constant ? __ Float32Constant(constant->float32())
-+                                     : V<Float32>::Cast(__ MapToNewGraph(input));
-+        values[input] = __ Simd128Splat(scalar, Simd128SplatOp::Kind::kF32x4);
-+      } else {
-+        values[input] = splat(constant ? __ Float64Constant(constant->float64())
-+                                       : V<Float64>::Cast(__ MapToNewGraph(input)));
-+      }
-+    }
-+    const double offsets[] = {0.0, 1.0};
-+    auto lanes = __ Simd128Constant(reinterpret_cast<const uint8_t*>(offsets));
-+    Label<Word32> tail(this);
-+    LoopLabel<Word32> pairs(this);
-+    GOTO(pairs, __ MapToNewGraph(loop.start));
-+    BIND_LOOP(pairs, first) {
-+      // The initial counter is nonnegative Int32. Subsequent counters
-+      // never exceed the guarded region capacity, so both additions fit Uint32.
-+      auto second = __ Word32Add(first, 1);
-+      GOTO_IF_NOT(__ Uint32LessThan(second, __ TruncateWord64ToWord32(length_)),
-+                  tail, first);
-+      Poll();
-+      // A peeled prefix may leave only scalar alignment. Float32 pairs
-+      // occupy the low 64 bits. Never touch the two following elements.
-+      auto index = __ ChangeUint32ToUint64(first);
-+      auto kind = LoadOp::Kind::MaybeUnaligned(Mem::Simd128());
-+      auto half = LoadOp::Kind::MaybeUnaligned(Mem::Uint64());
-+      for (OpIndex id : group.operations) {
-+        const Operation& op = graph.Get(id);
-+        if (auto* store = op.TryCast<StoreTypedElementOp>()) {
-+          const auto& span = spans_.at(store->buffer());
-+          auto value = values.at(store->value());
-+          if (store->array_type == kExternalFloat32Array) {
-+            using Lane = Simd128LaneMemoryOp;
-+            __ Simd128LaneMemory(span.base, __ WordPtrShiftLeft(index, span.shift), value,
-+                                 Lane::Mode::kStore, half, Lane::LaneKind::k64, 0, 0);
-+          } else {
-+            __ Store(span.base, index, value, kind, Mem::Simd128(),
-+                     WriteBarrierKind::kNoWriteBarrier, 0, span.shift);
-+          }
-+        } else if (auto* load = op.TryCast<LoadTypedElementOp>()) {
-+          const auto& span = spans_.at(load->buffer());
-+          if (load->array_type == kExternalFloat32Array) {
-+            values[id] = __ Simd128LoadTransform(
-+                span.base, __ WordPtrShiftLeft(index, span.shift), half,
-+                Simd128LoadTransformOp::TransformKind::k64Zero, 0);
-+          } else {
-+            values[id] = __ Load(span.base, index, kind, Mem::Simd128(), 0, span.shift);
-+          }
-+        } else if (auto* binary = op.TryCast<FloatBinopOp>()) {
-+          values[id] = __ Simd128Binop(values.at(binary->left()), values.at(binary->right()),
-+                                       PackedKind(binary->kind));
-+        } else {
-+          const auto& change = op.Cast<ChangeOp>();
-+          if (change.kind == ChangeOp::Kind::kFloatConversion) {
-+            using Unary = Simd128UnaryOp::Kind;
-+            values[id] = __ Simd128Unary(values.at(change.input()),
-+                change.to == RegisterRepresentation::Float32()
-+                    ? Unary::kF32x4DemoteF64x2Zero : Unary::kF64x2PromoteLowF32x4);
-+            continue;
-+          }
-+          // Both nonnegative Int32 counters are exactly representable.
-+          values[id] = __ Simd128Binop(splat(__ ChangeInt32ToFloat64(first)),
-+                                       lanes, Packed::kF64x2Add);
-+        }
-+      }
-+      GOTO(pairs, __ Word32Add(first, 2));
-+    }
-+    BIND(tail, next);
-+    tails_.emplace(loop.counter, next);
-+    if (std::getenv("TURBOLIGHT_EXPLAIN")) {
-+      std::cerr << "private-loop lanes=2 simd=f64x2 operations=" << group.operations.size() << '\n';
-+    }
-+  }
-+#endif
-+
 +  OpIndex REDUCE_INPUT_GRAPH(Phi)(OpIndex id, const PhiOp& op) {
 +    if (fast_) {
 +      if (auto it = tails_.find(id); it != tails_.end()) {
@@ -10889,7 +11024,11 @@ index 00000000..77e2a193
 +        }
 +#ifdef V8_ENABLE_SIMD128
 +        if (auto group = groups_.find(op.destination); group != groups_.end()) {
-+          EmitGroups(*found->second, group->second);
++          const auto& loop = *found->second;
++          TurbolightGroupEmitter emitter(Asm());
++          tails_.emplace(loop.counter, emitter.Emit(
++              group->second, __ MapToNewGraph(loop.start), __ TruncateWord64ToWord32(length_),
++              [&](OpIndex view) { return spans_.at(view).base; }, restart_));
 +        }
 +#endif
 +      }

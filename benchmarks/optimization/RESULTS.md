@@ -4,6 +4,34 @@ For the seven-round baseline at `9538dd4`, including typed-array kernels
 and a recursive depth sweep, see [Performance diagnostics](BASELINE.md).
 The historical experiments below use earlier compiler revisions.
 
+## Managed SIMD with range guards (6.4b.3)
+
+Seven rounds on 16 December 2026, Linux x64, Ryzen 9 5950X, V8 `085d36ab`,
+Node.js 26.15.0, Bun 1.4.5 and Go 1.26.8. First (32,768 elements) and
+steady (262,144 elements) show `3d1575a` → new process medians in ms.
+Other columns show steady ms. All results and checksums agreed.
+
+```sh
+python3 benchmarks/optimization/run.py array-fill array-copy array-scale array-add array-f32 array-interleave \
+  --rounds 7 --previous-host "$PREVIOUS_HOST"
+```
+
+| Workload | First | Steady | Go | Node | Bun |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| array-fill | 0.132 → 0.155 | 0.093 → 0.065 | 0.131 | 0.122 | 0.189 |
+| array-copy | 0.144 → 0.152 | 0.070 → 0.065 | 0.219 | 0.121 | 0.124 |
+| array-scale | 0.133 → 0.159 | 0.070 → 0.061 | 0.204 | 0.129 | 0.135 |
+| array-add | 0.154 → 0.156 | 0.119 → 0.081 | 0.300 | 0.126 | 0.161 |
+| array-f32 | 0.079 → 0.073 | 0.108 → 0.059 | 0.199 | 0.168 | 0.179 |
+| array-interleave | 0.150 → 0.154 | 0.106 → 0.109 | 0.236 | 0.208 | 0.195 |
+
+The x64 addition loop emitted two packed loads, `vaddpd` and a packed
+store after two disjointness checks. Its steady median fell by 32%.
+Float32 scaling fell by 45%. The copy and scale changes were smaller
+than their previous steady interquartile ranges (0.027 and 0.037 ms).
+Interleaving still uses the scalar path. First calls were slower on five
+workloads, with the largest increase on scaling (0.026 ms).
+
 ## Private Float32 storage (6.4b.2)
 
 Seven rounds on 16 December 2026, Linux x64, Ryzen 9 5950X, V8 `085d36ab`,
