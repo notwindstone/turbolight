@@ -2,10 +2,12 @@
 import argparse
 import json
 import os
+import platform
 from pathlib import Path
+from math import gcd
 import re
 import shutil
-from statistics import median
+from statistics import median, quantiles
 import subprocess
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -14,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 NODE = ROOT / "tools/node-v26.15.0-linux-x64/bin/node"
 BUN = ROOT / "tools/bun-linux-x64/bun"
 RUNNER = ROOT / "v8/out/x64.release/runtime/dist/tlrun"
+D8 = ROOT / "v8/out/x64.release/d8"
 DRIVER = ROOT / "compiler/compile.mjs"
 INLINE_COUNTS = {"numeric": 0, "trees": 2, "arrays": 0, "maps": 0, "matrix": 0,
                  "publication": 1, "mutation": 2, "paths": 2, "composition": 3}
@@ -34,7 +37,12 @@ CONFIGS = {
     "ordinary": ["--no-inline", "--no-scalar-calls"],
     "private": ["--no-inline"],
     "default": [],
+    "no-unboxed": ["--no-unboxed-calls"],
 }
+KERNELS = ["array-alloc", "array-touch", "array-reuse", "array-fill", "array-sum", "array-copy",
+           "array-scale", "array-add", "array-dot", "array-stride", "matrix-kernel"]
+CHECKSUM = {"array-fill", "array-copy", "array-scale", "array-add", "matrix-kernel"}
+DEPTHS = (8, 10, 11, 14, 15, 16, 17, 18)
 HERE = Path(__file__).resolve().parent
 # First call, steady call and separate allocation probe. Trees use depth,
 # matrices use side length. All other fixtures take an iteration or item count.
@@ -45,10 +53,14 @@ SIZES = {
     "maps": (4096, 32768, 256),
     "matrix": (24, 64, 8),
 }
+for kernel in KERNELS:
+    SIZES[kernel] = SIZES["matrix" if kernel == "matrix-kernel" else "arrays"]
+    INLINE_COUNTS[kernel] = 0
 MEASURE = """
 import {run} from "./module.mjs";
 const rows = [];
-for (const [n, delta] of JSON.parse(process.argv[2])) {
+const inputs = typeof process === "undefined" ? globalThis.arguments[0] : process.argv[2];
+for (const [n, delta] of JSON.parse(inputs)) {
   const start = performance.now();
   const result = run(n, delta);
   rows.push([performance.now() - start, result]);
@@ -65,17 +77,20 @@ def execute(*command, cwd=ROOT):
     return process
 
 
-def build(name, directory):
-    source = ROOT / "benchmarks" / name
+def build(name, directory, include_d8):
+    source = ROOT / "benchmarks" / ("trees" if name == "trees-depth" else name)
     artifacts = {}
     runtime = sum(p.stat().st_size for p in RUNNER.parent.iterdir() if p.is_file())
     for label, flags in CONFIGS.items():
+        if label == "no-unboxed" and name != "trees-depth":
+            continue
         dest = directory / label
         start = perf_counter()
         proc = execute(NODE, DRIVER, "--explain", *flags, source / "fixture.ts",
                        "--module", "run", "[]", dest)
         elapsed = (perf_counter() - start) * 1000
-        if label == "private" and any(marker not in proc.stderr for marker in FIXTURES[name]):
+        markers = FIXTURES.get(source.name, ())
+        if label == "private" and any(marker not in proc.stderr for marker in markers):
             raise RuntimeError(f"Missing specialization for {name}\n{proc.stderr}")
         # Default compilation can append scalar siblings. The source functions
         # must still match the original JS that both JITs execute.
@@ -98,13 +113,18 @@ def build(name, directory):
         execute("go", "build", "-o", label, *flags, "driver.go", fixture, cwd=directory)
         elapsed = (perf_counter() - start) * 1000
         artifacts[label] = dict(build_ms=elapsed, deploy_bytes=(directory / label).stat().st_size)
-    for label, engine in [("Node", NODE), ("Bun", BUN)]:
+    engines = [("Node", NODE), ("Bun", BUN)]
+    if include_d8:
+        engines.append(("d8", D8))
+    for label, engine in engines:
         size = sum((directory / "ordinary" / f).stat().st_size for f in ["module.mjs", "measure.mjs"])
+        if label == "d8":
+            size += sum((D8.parent / file).stat().st_size for file in ("snapshot_blob.bin", "icudtl.dat"))
         artifacts[label] = dict(deploy_bytes=engine.stat().st_size + size)
     return artifacts
 
 
-def invoke(name, directory, label, calls, probe=False):
+def command_for(directory, label, calls, probe=False):
     if label in CONFIGS:
         command = [RUNNER, "--trace", directory / label / "app.tli", *map(json.dumps, calls)]
     elif label.startswith("Go"):
@@ -112,23 +132,31 @@ def invoke(name, directory, label, calls, probe=False):
         if probe:
             command.append("--alloc")
         command.extend(str(arg) for call in calls for arg in call)
+    elif label == "d8":
+        command = [D8, "--module", directory / "ordinary/measure.mjs", "--", json.dumps(calls)]
     else:
         command = [NODE if label == "Node" else BUN,
                    directory / "ordinary/measure.mjs", json.dumps(calls)]
+    return command
+
+
+def invoke(name, directory, label, calls, probe=False):
+    command = command_for(directory, label, calls, probe)
     proc = execute(directory.parent / "measure", *command)
-    stats = re.search(r"wall_ns=(\d+) peak_kib=(\d+)", proc.stderr)
-    record = dict(wall_ms=int(stats[1]) / 1e6, peak_kib=int(stats[2]))
+    stats = re.search(r"wall_ns=(\d+) peak_kib=(\d+) minor_faults=(\d+)", proc.stderr)
+    record = dict(wall_ms=int(stats[1]) / 1e6, peak_kib=int(stats[2]), minor_faults=int(stats[3]))
     if label in CONFIGS:
-        expected = INLINE_COUNTS.get(name, 1) if label == "default" else 0
+        expected = INLINE_COUNTS.get(name, 1) if label in ("default", "no-unboxed") else 0
         times = [int(x) / 1e6 for x in re.findall(
             r"call_ns=(\d+) native=1 feedback=0 unchanged=1", proc.stderr)]
         if (len(times) != len(calls) or "initializer_native=1\n" not in proc.stderr
                 or f"inlinees={expected}\n" not in proc.stderr):
             raise RuntimeError(f"Unexpected execution mode for {name}/{label}\n{proc.stderr}")
         values = list(map(float, proc.stdout.splitlines()))
+        record["young_samples"] = [int(value) if value.isdecimal() else None
+                                   for value in re.findall(r"young_bytes=(\w+)", proc.stderr)]
         if probe:
-            count = re.search(r"young_bytes=(\w+)", proc.stderr)[1]
-            record["young_bytes"] = int(count) if count.isdecimal() else None
+            record["young_bytes"] = record["young_samples"][0]
     elif label.startswith("Go"):
         rows = [line.split() for line in proc.stdout.splitlines()]
         values = [float(row[-1]) for row in rows]
@@ -144,16 +172,25 @@ def invoke(name, directory, label, calls, probe=False):
     return record
 
 
-def benchmark(name, directory, rounds):
-    directory.mkdir()
-    first, steady, probe = SIZES.get(name, DEFAULT_SIZES)
+def profile(directory, key, result, destination):
+    events = "cycles,instructions,branches,branch-misses,minor-faults"
+    for label in ("default", "Go"):
+        command = command_for(directory, label, result["calls"])
+        output = destination / f"{key}-{label}.csv"
+        execute("perf", "stat", "-x,", "-e", events, "-o", output, "--", *command)
+
+
+def benchmark(name, directory, rounds, builds, depth=None):
+    first, steady, probe = (depth, depth, depth) if depth else SIZES.get(name, DEFAULT_SIZES)
     # Short workloads can still be tiering up after several full-size calls.
     warmup = 24 if name in SIZES else 2
     measured = slice(1 + warmup, 1 + warmup + 7)
     calls = [(first, 0.01)] + [(steady, 0.01)] * (warmup + 7)
+    if name in CHECKSUM:
+        calls.append((0, 0.0))
     calls.extend([(1, 0.25), (2, -0.5), (3, -50.0)])
     print(f"\n{name}  first={first} steady={steady} warmup={warmup} probe={probe}", flush=True)
-    artifacts = build(name, directory)
+    artifacts = {label: data.copy() for label, data in builds.items()}
     labels = list(artifacts)
     reference = {}
     samples = {label: [] for label in labels}
@@ -165,23 +202,28 @@ def benchmark(name, directory, rounds):
             raise RuntimeError(f"{name}/{label}/{kind}: {row['values']} != {expected}")
         return row
 
+    step = 3 if gcd(3, len(labels)) == 1 else 1
     for r in range(rounds):
         # Rotate process order. No two benchmark processes run concurrently.
-        offset = (r * 3) % len(labels)
+        offset = (r * step) % len(labels)
         for label in labels[offset:] + labels[:offset]:
             start = checked(label, "startup", [(1, 0.25)])
             run = checked(label, "timed", calls)
-            run.update(startup_ms=start["wall_ms"], first_ms=run["times_ms"][0],
+            run.update(startup_ms=start["wall_ms"], startup_minor_faults=start["minor_faults"],
+                       first_ms=run["times_ms"][0],
                        steady_ms=median(run["times_ms"][measured]))
             samples[label].append(run)
     print("engine       first_ms steady_ms start_ms RSS_MiB build_ms pkg_MiB mallocs heap_B young_B")
     for label, rows in samples.items():
-        if label not in ("Node", "Bun"):
+        if label not in ("Node", "Bun", "d8"):
             stats = checked(label, "probe", [(probe, 0.01)])
             artifacts[label].update({k: stats[k] for k in ("mallocs", "heap_bytes", "young_bytes")
                                      if k in stats})
         summary = {k: median(row[k] for row in rows)
-                   for k in ("first_ms", "steady_ms", "startup_ms", "peak_kib")}
+                   for k in ("first_ms", "steady_ms", "startup_ms", "peak_kib", "minor_faults")}
+        if rounds > 1:
+            low, _, high = quantiles([row["steady_ms"] for row in rows], method="inclusive")
+            summary["steady_iqr_ms"] = high - low
         data = artifacts[label]
         data.update(summary, samples=rows)
         build_ms = f"{data['build_ms']:.1f}" if "build_ms" in data else "-"
@@ -194,22 +236,46 @@ def benchmark(name, directory, rounds):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("fixtures", nargs="*", help=", ".join(FIXTURES))
+    choices = [*FIXTURES, *KERNELS, "trees-depth"]
+    parser.add_argument("fixtures", nargs="*", help=", ".join(choices))
+    parser.add_argument("--diagnostics", action="store_true", help="Run kernels and the tree depth sweep")
+    parser.add_argument("--d8", action="store_true", help="Include the checkout's V8 shell")
+    parser.add_argument("--perf", type=Path, help="Save separate whole-process perf stat runs in a new directory")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--json", type=Path, help="Record each process and its individual calls")
     args = parser.parse_args()
-    if args.rounds < 1 or any(name not in FIXTURES for name in args.fixtures):
+    if args.diagnostics:
+        args.fixtures.extend([*KERNELS, "trees-depth"])
+    if args.rounds < 1 or any(name not in choices for name in args.fixtures):
         parser.error("Choose known fixtures and a positive round count")
     if len(set(args.fixtures)) != len(args.fixtures):
         parser.error("Choose each fixture only once")
+    if args.perf:
+        args.perf = args.perf.resolve()
+        args.perf.mkdir()
     versions = {"Node": execute(NODE, "-v").stdout.strip(), "Bun": execute(BUN, "-v").stdout.strip(),
                 "Go": execute("go", "version").stdout.strip()}
-    print(versions)
+    if args.d8:
+        versions["d8"] = execute(D8, "--version").stdout.strip()
+    cpu = next(line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
+               if line.startswith("model name"))
+    versions.update(compiler=execute("git", "rev-parse", "HEAD").stdout.strip(),
+                    v8=execute("git", "-C", "v8", "rev-parse", "HEAD").stdout.strip(),
+                    os=platform.platform(), cpu=cpu)
+    print(versions, flush=True)
     results = dict(versions=versions, rounds=args.rounds, fixtures={})
     with TemporaryDirectory() as temp:
         base = Path(temp)
         execute("cc", "-O2", HERE / "measure.c", "-o", base / "measure")
         for name in args.fixtures or FIXTURES:
-            results["fixtures"][name] = benchmark(name, base / name, args.rounds)
-            if args.json:
-                args.json.write_text(json.dumps(results, indent=2) + "\n")
+            directory = base / name
+            directory.mkdir()
+            builds = build(name, directory, args.d8)
+            for depth in DEPTHS if name == "trees-depth" else (None,):
+                key = f"trees-{depth}" if depth else name
+                results["fixtures"][key] = benchmark("trees" if depth else name, directory,
+                                                     args.rounds, builds, depth)
+                if args.json:
+                    args.json.write_text(json.dumps(results, indent=2) + "\n")
+                if args.perf:
+                    profile(directory, key, results["fixtures"][key], args.perf)

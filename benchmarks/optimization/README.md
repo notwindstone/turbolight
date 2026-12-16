@@ -84,12 +84,80 @@ Each process also checks three small inputs with different values of
 each input, including the warm-up calls. The JSON file includes the
 individual times and results.
 
+## Performance diagnostics
+
+The default workload list is unchanged. To repeat the controlled baseline
+and the additional experiments, run these commands **sequentially**:
+
+```sh
+python3 benchmarks/optimization/run.py --rounds 7 --json /tmp/baseline.json
+python3 benchmarks/optimization/run.py arrays matrix --diagnostics --d8 --rounds 7 --json /tmp/kernels.json
+```
+
+`--diagnostics` adds the workloads below. Each name also works on its own.
+`--d8` includes the shell built from the V8 checkout, running the same
+emitted module and call sequence as Node and Bun. This is a warmed JIT
+control, not a guarantee of any particular tier or identical build flags.
+The JSON records checkout revisions (not binary provenance), engine versions,
+CPU, OS, and the interquartile range of process medians for multiple rounds.
+
+| Workload | What changes relative to the end-to-end tests |
+| --- | --- |
+| `array-alloc` | Publish a fresh zeroed array and read its length and last element. No bulk writes. |
+| `array-touch` | Also write one double every 4 KiB to include first-write costs. |
+| `array-reuse` | Run both `arrays` loops on the same preallocated buffer. |
+| `array-fill`, `array-copy`, `array-scale`, `array-add` | Write one output stream from the index, one input, one scaled input, or two inputs. |
+| `array-sum`, `array-dot` | Ordered reduction of one input or the products of two inputs. |
+| `array-stride` | Sum every eighth element over the same span, **one eighth** as many loads. |
+| `matrix-kernel` | Accumulate into an existing matrix using flat indexing in both languages. |
+| `trees-depth` | Separate processes at depths 8, 10, 11, 14, 15, 16, 17 and 18. |
+
+Array and matrix sizes match `arrays` and `matrix`. Module initialization
+allocates the reusable buffers and fills input streams outside the call
+timer. The first call can still fault in output pages. Store-only loops
+return an element, then a separate `run(0, 0)` after the measured calls
+checks the full output sum across engines. It is not part of the median.
+The matrix kernel uses integral inputs and retains the accumulated output
+across calls, including the first smaller multiply. Unlike `matrix`, Go
+does not reslice rows here. Several kernels ignore `delta` by design.
+
+Use the fresh and reused two-loop workloads together. `array-alloc` alone
+does not include first writes. Subtracting medians cannot isolate allocator
+time: page faults, GC, cache state and generated code also change. JITs can
+specialize module constants after initialization, unlike AOT compilation.
+These are not measurements of kernels accepting arbitrary views as arguments.
+
+The depth sweep uses the selected depth for first call, warm-up, measured
+calls and allocation probe. It adds `no-unboxed` (`--no-unboxed-calls`)
+to compare with default while keeping inlining enabled. An attached native
+entry does not prove a private call succeeded. Use the capacity and work
+limits to interpret the sweep; the trace does not count internal retries.
+
+### Inspecting code and hardware counters
+
+```sh
+tools/node-v26.15.0-linux-x64/bin/node compiler/compile.mjs \
+  --host "$PWD/benchmarks/optimization/print-code.sh" \
+  benchmarks/matrix/fixture.ts --module run '[]' /tmp/matrix-code > /tmp/matrix.asm
+python3 benchmarks/optimization/run.py arrays array-reuse matrix matrix-kernel \
+  --rounds 1 --perf /tmp/kernel-counters
+```
+
+Use fresh output directories. The wrapper enables the disassembler only
+for native emission, not for the runtime-compatible bytecode cache.
+`--perf` requires Linux perf access. It replays the timed batch separately
+for default and Go and saves CSV counters. These include startup, warm-up,
+validation, tracing, GC and shutdown. They are **not** per-loop counts.
+
 ## Other measurements
 
 - **Startup** includes process creation, program load, `run(1, 0.25)`,
   output and process exit. This measurement uses a separate process.
 - **Peak RSS** measures the maximum resident memory of the process that
   runs the timed calls. It includes the runtime and warm-up calls.
+- **Minor faults** are whole-process `ru_minflt`. Each JSON sample also
+  records `startup_minor_faults` from its separate one-call process. Neither
+  is an allocation count or a direct measurement of external bytes.
 - **Build time** measures one compiler invocation per configuration.
   The Go build can use its existing cache. The test excludes the cost
   to build Turbolight itself.
@@ -100,4 +168,5 @@ individual times and results.
   changes in `Mallocs` and `TotalAlloc`. Turbolight reports bytes in the
   young generation. A collection or allocation area change can make this
   value unknown. The counter excludes external storage such as array buffers.
-  Do not compare it directly with the Go byte count.
+  Do not compare it directly with the Go byte count. `young_samples` records
+  the same counter for every timed-process call, with `null` for unknown.

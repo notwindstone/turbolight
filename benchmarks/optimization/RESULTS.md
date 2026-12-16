@@ -1,5 +1,9 @@
 # Reference results
 
+For the seven-round baseline at `9538dd4`, including typed-array kernels
+and a recursive depth sweep, see [Performance diagnostics](BASELINE.md).
+The historical experiments below use earlier compiler revisions.
+
 On 14 December 2026, the suite ran on an AMD Ryzen 9 5950X with Linux x64.
 It used Turbolight at `a32cba1`, Go 1.26.8 (`GOAMD64=v1`), Node.js 26.15.0
 and Bun 1.4.5. See the [method and inputs](README.md) to repeat the tests.
