@@ -7259,10 +7259,10 @@ index 00000000..c2a3f1e7
 +#endif
 diff --git a/src/compiler/turbolight-groups.h b/src/compiler/turbolight-groups.h
 new file mode 100644
-index 00000000..1173455f
+index 00000000..f5724951
 --- /dev/null
 +++ b/src/compiler/turbolight-groups.h
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,81 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_GROUPS_H_
 +#define V8_COMPILER_TURBOLIGHT_GROUPS_H_
 +
@@ -7271,6 +7271,10 @@ index 00000000..1173455f
 +struct TurbolightGroupPlan {
 +  std::vector<OpIndex> broadcasts;
 +  std::vector<OpIndex> operations;
++
++  static bool Supports(ExternalArrayType type) {
++    return type == kExternalFloat64Array || type == kExternalFloat32Array;
++  }
 +
 +  bool Analyze(const Graph& graph, const TurbolightLoopPlan& loop,
 +               const TurbolightDependencies& memory) {
@@ -7288,11 +7292,13 @@ index 00000000..1173455f
 +      if (std::find(operations.begin(), operations.end(), input) != operations.end()) {
 +        return true;
 +      }
-+      if (auto* constant = graph.Get(input).TryCast<ConstantOp>()) {
-+        if (constant->kind != ConstantOp::Kind::kFloat64) return false;
-+      } else if (header.Contains(input) || body->Contains(input)) {
++      const auto& op = graph.Get(input);
++      if (!op.Is<ConstantOp>() && (header.Contains(input) || body->Contains(input))) {
 +        return false;
 +      }
++      auto reps = op.outputs_rep();
++      if (reps.size() != 1 || (reps[0] != RegisterRepresentation::Float64() &&
++                               reps[0] != RegisterRepresentation::Float32())) return false;
 +      if (std::find(broadcasts.begin(), broadcasts.end(), input) == broadcasts.end()) {
 +        broadcasts.push_back(input);
 +      }
@@ -7304,16 +7310,24 @@ index 00000000..1173455f
 +        const Operation& op = graph.Get(id);
 +        if (op.Is<PhiOp>() && id != loop.counter) return false;
 +        if (auto* store = op.TryCast<StoreTypedElementOp>()) {
-+          if (store->array_type != kExternalFloat64Array || !available(store->value())) {
++          if (!Supports(store->array_type) || !available(store->value())) {
 +            return false;
 +          }
 +          writes = true;
 +        } else if (auto* load = op.TryCast<LoadTypedElementOp>()) {
-+          if (load->array_type != kExternalFloat64Array) return false;
++          if (!Supports(load->array_type)) return false;
 +        } else if (auto* change = op.TryCast<ChangeOp>()) {
-+          if (change->input() != loop.counter ||
-+              change->kind != ChangeOp::Kind::kSignedToFloat ||
-+              change->to != RegisterRepresentation::Float64()) continue;
++          using Rep = RegisterRepresentation;
++          if (change->kind == ChangeOp::Kind::kFloatConversion) {
++            bool narrow = change->from == Rep::Float64() && change->to == Rep::Float32();
++            bool widen = change->from == Rep::Float32() && change->to == Rep::Float64();
++            if ((!narrow && !widen) || !available(change->input())) continue;
++          } else if (change->kind != ChangeOp::Kind::kSignedToFloat ||
++                     change->to != Rep::Float64() ||
++                     (change->input() != loop.counter &&
++                      loop.Index(graph, change->input()) != loop.counter)) {
++            continue;
++          }
 +        } else if (auto* binary = op.TryCast<FloatBinopOp>()) {
 +          if (binary->rep != FloatRepresentation::Float64() ||
 +              !available(binary->left()) || !available(binary->right())) continue;
@@ -10626,10 +10640,10 @@ index 00000000..6da80582
 +#endif
 diff --git a/src/compiler/turbolight-private.h b/src/compiler/turbolight-private.h
 new file mode 100644
-index 00000000..aa8cbadd
+index 00000000..77e2a193
 --- /dev/null
 +++ b/src/compiler/turbolight-private.h
-@@ -0,0 +1,449 @@
+@@ -0,0 +1,475 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_PRIVATE_H_
 +#define V8_COMPILER_TURBOLIGHT_PRIVATE_H_
 +
@@ -10773,10 +10787,15 @@ index 00000000..aa8cbadd
 +    // of invariant operands, including constants defined in the body.
 +    std::map<OpIndex, V<Simd128>> values;
 +    for (OpIndex input : group.broadcasts) {
-+      if (auto* constant = graph.Get(input).TryCast<ConstantOp>()) {
-+        values[input] = splat(__ Float64Constant(constant->float64()));
++      const auto& op = graph.Get(input);
++      auto* constant = op.TryCast<ConstantOp>();
++      if (op.outputs_rep()[0] == RegisterRepresentation::Float32()) {
++        V<Float32> scalar = constant ? __ Float32Constant(constant->float32())
++                                     : V<Float32>::Cast(__ MapToNewGraph(input));
++        values[input] = __ Simd128Splat(scalar, Simd128SplatOp::Kind::kF32x4);
 +      } else {
-+        values[input] = splat(V<Float64>::Cast(__ MapToNewGraph(input)));
++        values[input] = splat(constant ? __ Float64Constant(constant->float64())
++                                       : V<Float64>::Cast(__ MapToNewGraph(input)));
 +      }
 +    }
 +    const double offsets[] = {0.0, 1.0};
@@ -10791,24 +10810,45 @@ index 00000000..aa8cbadd
 +      GOTO_IF_NOT(__ Uint32LessThan(second, __ TruncateWord64ToWord32(length_)),
 +                  tail, first);
 +      Poll();
-+      // A span or a peeled prefix can start eight bytes off a vector
-+      // boundary. Scale by the scalar element size even for packed I/O.
++      // A peeled prefix may leave only scalar alignment. Float32 pairs
++      // occupy the low 64 bits. Never touch the two following elements.
 +      auto index = __ ChangeUint32ToUint64(first);
-+      auto rep = Mem::Simd128();
-+      auto kind = LoadOp::Kind::MaybeUnaligned(rep);
-+      constexpr int shift = kDoubleSizeLog2;
++      auto kind = LoadOp::Kind::MaybeUnaligned(Mem::Simd128());
++      auto half = LoadOp::Kind::MaybeUnaligned(Mem::Uint64());
 +      for (OpIndex id : group.operations) {
 +        const Operation& op = graph.Get(id);
 +        if (auto* store = op.TryCast<StoreTypedElementOp>()) {
-+          __ Store(spans_.at(store->buffer()).base, index, values.at(store->value()),
-+                   kind, rep, WriteBarrierKind::kNoWriteBarrier, 0, shift);
++          const auto& span = spans_.at(store->buffer());
++          auto value = values.at(store->value());
++          if (store->array_type == kExternalFloat32Array) {
++            using Lane = Simd128LaneMemoryOp;
++            __ Simd128LaneMemory(span.base, __ WordPtrShiftLeft(index, span.shift), value,
++                                 Lane::Mode::kStore, half, Lane::LaneKind::k64, 0, 0);
++          } else {
++            __ Store(span.base, index, value, kind, Mem::Simd128(),
++                     WriteBarrierKind::kNoWriteBarrier, 0, span.shift);
++          }
 +        } else if (auto* load = op.TryCast<LoadTypedElementOp>()) {
-+          values[id] = __ Load(spans_.at(load->buffer()).base, index, kind, rep, 0, shift);
++          const auto& span = spans_.at(load->buffer());
++          if (load->array_type == kExternalFloat32Array) {
++            values[id] = __ Simd128LoadTransform(
++                span.base, __ WordPtrShiftLeft(index, span.shift), half,
++                Simd128LoadTransformOp::TransformKind::k64Zero, 0);
++          } else {
++            values[id] = __ Load(span.base, index, kind, Mem::Simd128(), 0, span.shift);
++          }
 +        } else if (auto* binary = op.TryCast<FloatBinopOp>()) {
 +          values[id] = __ Simd128Binop(values.at(binary->left()), values.at(binary->right()),
 +                                       PackedKind(binary->kind));
 +        } else {
-+          DCHECK(op.Is<ChangeOp>());
++          const auto& change = op.Cast<ChangeOp>();
++          if (change.kind == ChangeOp::Kind::kFloatConversion) {
++            using Unary = Simd128UnaryOp::Kind;
++            values[id] = __ Simd128Unary(values.at(change.input()),
++                change.to == RegisterRepresentation::Float32()
++                    ? Unary::kF32x4DemoteF64x2Zero : Unary::kF64x2PromoteLowF32x4);
++            continue;
++          }
 +          // Both nonnegative Int32 counters are exactly representable.
 +          values[id] = __ Simd128Binop(splat(__ ChangeInt32ToFloat64(first)),
 +                                       lanes, Packed::kF64x2Add);

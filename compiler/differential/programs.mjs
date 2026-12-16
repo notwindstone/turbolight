@@ -92,6 +92,32 @@ const fixtures = [
     ],
   },
   {
+    name: "packed-private-precision",
+    marker: "private-loop lanes=2 simd=f64x2",
+    source: `export function run(n: number, x: number) {
+      const Small = Float32Array;
+      const Large = Float64Array;
+      const a = new Small(n);
+      const b = new Large(n);
+      for (let i = 0; i < n; ++i) {
+        b[i] = i * x;
+        a[i] = b[i] + 1;
+      }
+      for (let i = 0; i < n; ++i) {
+        b[i] = a[i] - b[i];
+        a[i] = b[i] * x;
+      }
+      let total = 0;
+      for (let i = 0; i < n; ++i) total += a[i] + b[i];
+      return total;
+    }`,
+    batches: [
+      { calls: ["[0,2]", "[1,2]", "[2,2]", "[3,16777216]", "[9,16777216]", "[8,0.1]",
+                "[13,-0]", "[5,1e-45]", "[7,1e38]", "[17,-1e308]"], nativePrefix: 10 },
+      ...independent(["[7.5,1]", '[7,"2"]', "[6,null]"]),
+    ],
+  },
+  {
     name: "private-managed-continuation",
     flags: ["--no-inline", "--no-scalar-calls"],
     marker: "continuations=1",

@@ -4,6 +4,28 @@ For the seven-round baseline at `9538dd4`, including typed-array kernels
 and a recursive depth sweep, see [Performance diagnostics](BASELINE.md).
 The historical experiments below use earlier compiler revisions.
 
+## Private Float32 storage (6.4b.2)
+
+Seven rounds on 16 December 2026, Linux x64, Ryzen 9 5950X, V8 `085d36ab`,
+Node.js 26.15.0, Bun 1.4.5 and Go 1.26.8. First (32,768 elements) and
+steady (262,144 elements) show `13db63c` → new process medians in ms.
+Other columns show steady ms. All outputs agreed.
+
+```sh
+python3 benchmarks/optimization/run.py array-private-f32 array-private-pair arrays \
+  --rounds 7 --previous-host "$PREVIOUS_HOST"
+```
+
+| Workload | First | Steady | Go | Node | Bun |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| array-private-f32 | 0.120 → 0.112 | 0.310 → 0.275 | 0.447 | 0.829 | 0.469 |
+| array-private-pair | 0.232 → 0.224 | 0.389 → 0.276 | 0.558 | 1.993 | 0.590 |
+| arrays | 0.170 → 0.164 | 0.248 → 0.247 | 0.466 | 1.270 | 0.434 |
+
+Steady time fell by 11% for the Float32 fill and 29% for the loop that
+fills a Float32 and a Float64 span together. The already vectorized
+Float64 control changed by 0.001 ms. The reductions still run in order.
+
 ## Private Float64 loops (6.4a.3 and 6.4b.1)
 
 Seven rounds per comparison on 16 December 2026, Linux x64, Ryzen 9 5950X,

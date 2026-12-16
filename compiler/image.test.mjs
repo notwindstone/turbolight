@@ -1687,6 +1687,33 @@ test("packed private updates preserve signed zero and separate rounding", t => {
   assert.equal(result.stderr.match(/buffers=1 restarts=0/g)?.length, 4);
 });
 
+test("packed Float32 pairs end exactly at the private region boundary", t => {
+  const { diagnostics, run } = privateFixture(t, `
+    export function run(n: number, x: number) {
+      const Left = Float32Array;
+      const Right = Float32Array;
+      const a = new Left(n);
+      const b = new Right(n);
+      for (let i = 0; i < n; ++i) {
+        a[i] = i * x;
+        b[i] = i + x;
+      }
+      for (let i = 0; i < n; ++i) a[i] = b[i] - a[i];
+      let total = 0;
+      for (let i = 0; i < n; ++i) total += a[i];
+      return total;
+    }
+  `);
+  assert.equal(diagnostics.match(/simd=f64x2/g)?.length, 2);
+  // Two odd spans fill the region. The final pair of the first span
+  // borders the next span, and the second ends at the capacity limit.
+  const result = run("[7,1]", "[8,1]", "[524287,1]", "[524288,1]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "7\n8\n524287\n524288\n");
+  assert.match(result.stderr, /peak_bytes=4194296 .*buffers=2 restarts=0 zeroed=0/);
+  assert.match(result.stderr, /array_buffer_before=0 array_buffer_after=4194304/);
+});
+
 test("private loop groups decline a loop-carried scalar value", t => {
   const { diagnostics, run } = privateFixture(t, `
     export function run(n: number, x: number) {
@@ -1926,6 +1953,7 @@ for (const profile of [[], ["--compat"]]) {
   test(`private buffer pair shares capacity without overlapping ${profile}`, t => {
     const source = fs.readFileSync(path.join(root, "benchmarks/array-private-pair/fixture.ts"), "utf8");
     const { run, diagnostics } = privateFixture(t, source, profile);
+    assert.equal(diagnostics.match(/simd=f64x2/g)?.length, 1);
     assert.equal(diagnostics.match(/private-buffer zero=elided/g)?.length, 2);
     assert.match(diagnostics, /typed-memory storage=private accesses=2 disjoint=1 same-iteration=2 carried=0 may-alias=0 unknown=0/);
     assert.match(diagnostics, /typed-memory storage=managed accesses=2 disjoint=0 same-iteration=2 carried=0 may-alias=1 unknown=0/);
