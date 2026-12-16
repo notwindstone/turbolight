@@ -883,7 +883,24 @@ and remove direct-index checks only in the proven body. Peeled accesses,
 independent limits and unsupported ranges retain checks. Strided writes
 are safe under this proof but need not initialize the whole buffer.
 
-**Next steps.** Prove that no read can observe uninitialized bytes before omitting zeroing.
+**Definite initialization (6.3f.4).** Skip clearing a private span only
+after proving full coverage before reads. The initial proof requires a
+unit-step direct store in an unconditional two-block loop with no reads.
+For ascending Word32 counters cover `[0, length)`; for descending Float64
+counters cover `length - 1` through zero. These counters are exact under
+the workspace bound. If peeling moves the first iteration out of the loop,
+require the matching endpoint store on its forward edge. Checked Float64
+index conversions use an integer round trip and restart on failure.
+
+Walk the graph from construction, stopping paths at the certified loop
+header. Reject any reachable read before that point. For positive lengths
+the tests `0 < length` and `0 <= length - 1` are true; follow both edges
+of other branches. At zero length no private memory access can succeed.
+An interrupted or failed fill discards the workspace, never exposes it to
+the managed path. `--keep-buffer-zeroing` disables this optimization without
+disabling private storage. See [measurements](benchmarks/optimization/RESULTS.md#private-initialization-63f4).
+
+**Next steps.** Extend the storage proof to multiple buffers and representations.
 Before SIMD, derive byte-range and cross-iteration dependencies (6.4a).
 
 | Technique | Purpose in Turboshaft |

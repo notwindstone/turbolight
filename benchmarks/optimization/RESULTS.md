@@ -4,6 +4,34 @@ For the seven-round baseline at `9538dd4`, including typed-array kernels
 and a recursive depth sweep, see [Performance diagnostics](BASELINE.md).
 The historical experiments below use earlier compiler revisions.
 
+## Private initialization (6.3f.4)
+
+Seven rounds on 16 December 2026, Linux x64, Ryzen 9 5950X, V8 `085d36ab`,
+Node.js 26.15.0, Bun 1.4.5, Go 1.26.8. The runner also included the saved
+`e7783bb` host as the prior compiler. First and steady times are prior →
+new process medians in ms. Zeroed forces clearing; managed disables private
+buffers. These and the reference engines report steady time. Outputs matched.
+
+```sh
+python3 benchmarks/optimization/run.py arrays array-private-reverse array-private-partial array-mirror array-reuse --private-buffers --rounds 7
+```
+
+| Workload | First | Steady | Zeroed | Managed | Go | Node | Bun |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| arrays | 0.188 → 0.195 | 0.396 → 0.331 | 0.389 | 1.355 | 0.499 | 1.466 | 0.648 |
+| array-private-reverse | 0.287 → 0.198 | 1.348 → 0.448 | 0.549 | 1.282 | 0.469 | 1.483 | 0.735 |
+| array-private-partial | 0.181 → 0.184 | 0.339 → 0.338 | 0.339 | 1.320 | 0.484 | 1.265 | 0.364 |
+| array-mirror | 0.278 → 0.189 | 1.446 → 0.378 | 0.591 | 1.296 | 0.726 | 1.589 | 0.761 |
+| array-reuse | 0.158 → 0.190 | 0.301 → 0.314 | 0.291 | 0.284 | 0.378 | 0.339 | 0.410 |
+
+The partial fill cleared 2 MiB per full-size call. The other three fresh
+workloads cleared none. Reverse and mirror also gained private execution
+through checked conversions, so use the zeroed column to isolate clearing.
+`arrays` was about 5% slower than preallocation on steady calls; first call
+did not improve over the prior compiler. `array-reuse` has no private
+allocation and ran last, overlapping the start of test runs. Treat its
+variation and the exact ratio with caution.
+
 ## Private scalar ranges (6.3f.3b)
 
 Seven rounds on 16 December 2026, Linux x64, Ryzen 9 5950X, V8 `085d36ab`,

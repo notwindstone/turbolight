@@ -4513,10 +4513,10 @@ index 00000000..2cecbbcc
 +#endif
 diff --git a/src/compiler/turbolight-buffers.h b/src/compiler/turbolight-buffers.h
 new file mode 100644
-index 00000000..8e226f78
+index 00000000..175ededb
 --- /dev/null
 +++ b/src/compiler/turbolight-buffers.h
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,261 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_BUFFERS_H_
 +#define V8_COMPILER_TURBOLIGHT_BUFFERS_H_
 +
@@ -4678,6 +4678,16 @@ index 00000000..8e226f78
 +            auto kind = op.Cast<ChangeOp>().kind;
 +            if (kind != Kind::kSignedToFloat && kind != Kind::kZeroExtend &&
 +                kind != Kind::kSignExtend && kind != Kind::kTruncate) return "change";
++            break;
++          }
++          case Opcode::kChangeOrDeopt: {
++            const auto& change = op.Cast<ChangeOrDeoptOp>();
++            using Kind = ChangeOrDeoptOp::Kind;
++            if ((change.kind != Kind::kFloat64ToInt64 &&
++                 change.kind != Kind::kFloat64ToInt32) ||
++                change.minus_zero_mode != CheckForMinusZeroMode::kDontCheckForMinusZero) {
++              return "conversion";
++            }
 +            break;
 +          }
 +          case Opcode::kFloatBinop: {
@@ -7748,6 +7758,113 @@ index 00000000..4aec38a6
 +}
 +
 +#endif
+diff --git a/src/compiler/turbolight-initialization.h b/src/compiler/turbolight-initialization.h
+new file mode 100644
+index 00000000..bfc1a590
+--- /dev/null
++++ b/src/compiler/turbolight-initialization.h
+@@ -0,0 +1,101 @@
++#ifndef V8_COMPILER_TURBOLIGHT_INITIALIZATION_H_
++#define V8_COMPILER_TURBOLIGHT_INITIALIZATION_H_
++
++struct TurbolightInitialization {
++  const Graph& graph;
++  const TurbolightBufferCandidate& buffer;
++
++  bool FloatConstant(OpIndex id, double value) const {
++    auto* constant = graph.Get(id).TryCast<ConstantOp>();
++    return constant && constant->kind == ConstantOp::Kind::kFloat64 &&
++           constant->float64().get_scalar() == value;
++  }
++
++  bool Length(OpIndex id) const {
++    using Convert = ConvertJSPrimitiveToUntaggedOrDeoptOp;
++    auto* conversion = graph.Get(id).TryCast<Convert>();
++    return conversion && conversion->input() == buffer.length &&
++           conversion->to_kind == Convert::UntaggedKind::kFloat64;
++  }
++
++  bool LastIndex(OpIndex id) const {
++    auto* sub = graph.Get(id).TryCast<FloatBinopOp>();
++    return sub && sub->kind == FloatBinopOp::Kind::kSub &&
++           sub->rep == FloatRepresentation::Float64() &&
++           Length(sub->left()) && FloatConstant(sub->right(), 1);
++  }
++
++  bool NonemptyTest(OpIndex id) const {
++    auto* test = graph.Get(id).TryCast<ComparisonOp>();
++    if (!test || test->rep != RegisterRepresentation::Float64() ||
++        !FloatConstant(test->left(), 0)) return false;
++    return (test->kind == ComparisonOp::Kind::kSignedLessThan && Length(test->right())) ||
++           (test->kind == ComparisonOp::Kind::kSignedLessThanOrEqual && LastIndex(test->right()));
++  }
++
++  bool CoversStart(const TurbolightLoopPlan& loop, const Block& forward) const {
++    if (loop.step == 1 && !loop.floating && Length(loop.limit)) {
++      auto* start = graph.Get(loop.start).TryCast<ConstantOp>();
++      if (!start || start->kind != ConstantOp::Kind::kWord32) return false;
++      if (start->word32() == 0) return true;
++      if (start->word32() != 1) return false;
++      for (OpIndex id : graph.OperationIndices(forward)) {
++        auto* store = graph.Get(id).TryCast<StoreTypedElementOp>();
++        if (!store || !buffer.Matches(graph, *store)) continue;
++        auto* index = graph.Get(store->index()).TryCast<ConstantOp>();
++        if (index && index->kind == ConstantOp::Kind::kWord64 &&
++            index->word64() == 0) return true;
++      }
++    } else if (loop.step == -1 && loop.floating && FloatConstant(loop.limit, 0)) {
++      if (LastIndex(loop.start)) return true;
++      auto* previous = graph.Get(loop.start).TryCast<FloatBinopOp>();
++      if (!previous || previous->kind != FloatBinopOp::Kind::kSub ||
++          !LastIndex(previous->left()) || !FloatConstant(previous->right(), 1)) return false;
++      for (OpIndex id : graph.OperationIndices(forward)) {
++        auto* store = graph.Get(id).TryCast<StoreTypedElementOp>();
++        if (!store || !buffer.Matches(graph, *store)) continue;
++        auto* index = graph.Get(store->index()).TryCast<ChangeOrDeoptOp>();
++        if (index && index->kind == ChangeOrDeoptOp::Kind::kFloat64ToInt64 &&
++            index->input() == previous->left()) return true;
++      }
++    }
++    return false;
++  }
++
++  bool CoversAllReads(const TurbolightLoopPlan& loop) const {
++    const Block& header = graph.Get(graph.BlockOf(loop.counter));
++    const Block* body = header.LastPredecessor();
++    const Block* forward = body->NeighboringPredecessor();
++    if (!CoversStart(loop, *forward)) return false;
++    bool writes = false;
++    for (OpIndex id : graph.OperationIndices(*body)) {
++      const auto& op = graph.Get(id);
++      if (op.Is<LoadTypedElementOp>()) return false;
++      if (auto* store = op.TryCast<StoreTypedElementOp>()) {
++        if (buffer.Matches(graph, *store) &&
++            loop.Index(graph, store->index()) == loop.counter) writes = true;
++      }
++    }
++    if (!writes) return false;
++    std::vector<const Block*> pending{&graph.Get(graph.BlockOf(buffer.view))};
++    std::vector<bool> visited(graph.block_count());
++    while (!pending.empty()) {
++      const Block* block = pending.back();
++      pending.pop_back();
++      if (block == &header || visited[block->index().id()]) continue;
++      visited[block->index().id()] = true;
++      for (OpIndex id : graph.OperationIndices(*block)) {
++        if (graph.Get(id).Is<LoadTypedElementOp>()) return false;
++      }
++      const auto& end = block->LastOperation(graph);
++      if (auto* branch = end.TryCast<BranchOp>(); branch && NonemptyTest(branch->condition())) {
++        pending.push_back(branch->if_true);
++      } else {
++        for (auto* next : SuccessorBlocks(end)) pending.push_back(next);
++      }
++    }
++    return true;
++  }
++};
++
++#endif
 diff --git a/src/compiler/turbolight-install.cc b/src/compiler/turbolight-install.cc
 new file mode 100644
 index 00000000..c3dee22a
@@ -9348,10 +9465,10 @@ index 00000000..0dcf0e16
 +#endif  // V8_COMPILER_TURBOLIGHT_LAYOUT_H_
 diff --git a/src/compiler/turbolight-loops.h b/src/compiler/turbolight-loops.h
 new file mode 100644
-index 00000000..9bd68eb6
+index 00000000..8cafb34e
 --- /dev/null
 +++ b/src/compiler/turbolight-loops.h
-@@ -0,0 +1,529 @@
+@@ -0,0 +1,530 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_LOOPS_H_
 +#define V8_COMPILER_TURBOLIGHT_LOOPS_H_
 +
@@ -9592,6 +9709,7 @@ index 00000000..9bd68eb6
 +
 +#include "src/compiler/turboshaft/define-assembler-macros.inc"
 +
++#include "src/compiler/turbolight-initialization.h"
 +#include "src/compiler/turbolight-private.h"
 +
 +template <class Next>
@@ -10189,10 +10307,10 @@ index 00000000..6da80582
 +#endif
 diff --git a/src/compiler/turbolight-private.h b/src/compiler/turbolight-private.h
 new file mode 100644
-index 00000000..0241cac7
+index 00000000..67a6d196
 --- /dev/null
 +++ b/src/compiler/turbolight-private.h
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,310 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_PRIVATE_H_
 +#define V8_COMPILER_TURBOLIGHT_PRIVATE_H_
 +
@@ -10250,7 +10368,11 @@ index 00000000..0241cac7
 +    }
 +    if (blocks_.empty() || blocks_.front() != entry->destination) return;
 +    buffer_ = *candidate;
++    TurbolightInitialization initialization{graph, *buffer_};
 +    for (const auto& loop : plan_.loops) {
++      if (!std::getenv("TURBOLIGHT_KEEP_ZEROING") && initialization.CoversAllReads(loop)) {
++        overwrite_ = true;
++      }
 +      if (!loop.IsBoundedByLength(graph, buffer_->length, kMaxElements)) continue;
 +      const Block& header = graph.Get(graph.BlockOf(loop.counter));
 +      const Block* forward = header.LastPredecessor()->NeighboringPredecessor();
@@ -10330,19 +10452,21 @@ index 00000000..0241cac7
 +    }
 +    restart_ = __ NewBlock();
 +    Poll();
-+    Label<> cleared(this);
-+    LoopLabel<WordPtr> zero(this);
-+    GOTO(zero, __ WordPtrConstant(0));
-+    BIND_LOOP(zero, index) {
-+      GOTO_IF(__ WordPtrEqual(index, length_), cleared);
-+      Poll();
-+      __ StoreOffHeap(base_, index, __ Word64Constant(uint64_t{0}), Mem::Uint64(), 0);
-+      GOTO(zero, __ WordPtrAdd(index, 1));
++    if (!overwrite_) {
++      Label<> cleared(this);
++      LoopLabel<WordPtr> zero(this);
++      GOTO(zero, __ WordPtrConstant(0));
++      BIND_LOOP(zero, index) {
++        GOTO_IF(__ WordPtrEqual(index, length_), cleared);
++        Poll();
++        __ StoreOffHeap(base_, index, __ Word64Constant(uint64_t{0}), Mem::Uint64(), 0);
++        GOTO(zero, __ WordPtrAdd(index, 1));
++      }
++      BIND(cleared);
++      V<Word32> cleared_bytes = __ LoadOffHeap(owner_, offsetof(Region, zeroed), Mem::Uint32());
++      __ StoreOffHeap(owner_, __ Word32Add(cleared_bytes, bytes), Mem::Uint32(),
++                      offsetof(Region, zeroed));
 +    }
-+    BIND(cleared);
-+    V<Word32> cleared_bytes = __ LoadOffHeap(owner_, offsetof(Region, zeroed), Mem::Uint32());
-+    __ StoreOffHeap(owner_, __ Word32Add(cleared_bytes, bytes), Mem::Uint32(),
-+                    offsetof(Region, zeroed));
 +    fast_ = true;
 +    __ CloneSubGraph(blocks_, true);
 +    fast_ = false;
@@ -10351,7 +10475,8 @@ index 00000000..0241cac7
 +    __ Goto(managed);
 +    __ BindReachable(managed);
 +    if (std::getenv("TURBOLIGHT_EXPLAIN")) {
-+      std::cerr << "private-buffer zero=required bounded-loops=" << bounded_.size()
++      std::cerr << "private-buffer zero=" << (overwrite_ ? "elided" : "required")
++                << " bounded-loops=" << bounded_.size()
 +                << " direct-accesses=" << direct_.size() << '\n';
 +    }
 +    return Next::ReduceInputGraphGoto(id, op);
@@ -10402,6 +10527,19 @@ index 00000000..0241cac7
 +  OpIndex REDUCE_INPUT_GRAPH(TypedArrayLength)(OpIndex id, const TypedArrayLengthOp& op) {
 +    if (fast_) return length_;
 +    return Next::ReduceInputGraphTypedArrayLength(id, op);
++  }
++
++  OpIndex REDUCE_INPUT_GRAPH(ChangeOrDeopt)(OpIndex id, const ChangeOrDeoptOp& op) {
++    if (!fast_) return Next::ReduceInputGraphChangeOrDeopt(id, op);
++    V<Float64> value = V<Float64>::Cast(__ MapToNewGraph(op.input()));
++    auto wide = __ TruncateFloat64ToInt64OverflowToMin(value);
++    if (op.kind == ChangeOrDeoptOp::Kind::kFloat64ToInt32) {
++      auto narrow = __ TruncateWord64ToWord32(wide);
++      __ GotoIfNot(LIKELY(__ Float64Equal(__ ChangeInt32ToFloat64(narrow), value)), restart_);
++      return narrow;
++    }
++    __ GotoIfNot(LIKELY(__ Float64Equal(__ ChangeInt64ToFloat64(wide), value)), restart_);
++    return wide;
 +  }
 +
 +  OpIndex REDUCE_INPUT_GRAPH(Comparison)(OpIndex id, const ComparisonOp& op) {
@@ -10475,6 +10613,7 @@ index 00000000..0241cac7
 +  std::map<const Block*, const TurbolightLoopPlan*> bounded_;
 +  std::vector<OpIndex> direct_;
 +  bool fast_ = false;
++  bool overwrite_ = false;
 +  Block* restart_ = nullptr;
 +  V<WordPtr> owner_;
 +  V<WordPtr> base_;

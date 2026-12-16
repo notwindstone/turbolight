@@ -1529,7 +1529,7 @@ for (const profile of [[], ["--compat"]]) {
     const source = fs.readFileSync(path.join(root, "benchmarks/arrays/fixture.ts"), "utf8");
     const { diagnostics, run } = compileFixture(t, source, "--module", "run", ["--explain", ...profile]);
     assert.match(diagnostics, /region=restart-candidate loops=2 polls=4 exits=2/);
-    assert.match(diagnostics, /private-buffer zero=required bounded-loops=2/);
+    assert.match(diagnostics, /private-buffer zero=elided bounded-loops=2/);
     const result = run("[0,2]", "[4,2]", "[3.5,2]");
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, "0\n6\nNaN\n");
@@ -1560,7 +1560,7 @@ for (const [effect, reason] of [["published = n;", "store"], ["record(n);", "cal
 
 function privateFixture(t, source, options = []) {
   const fixture = compileFixture(t, source, "--module", "run", ["--explain", "--private-buffers", ...options]);
-  assert.match(fixture.diagnostics, /private-buffer zero=required/);
+  assert.match(fixture.diagnostics, /private-buffer zero=(required|elided)/);
   return fixture;
 }
 
@@ -1572,7 +1572,7 @@ for (const profile of [[], ["--compat"]]) {
     const result = run("[0,2]", "[524287,2]", "[524288,2]", "[32,2]", "[4,\"2\"]");
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, "0\n137438167041\n137438691328\n496\n6\n");
-    assert.match(result.stderr, /peak_bytes=4194296 .*buffers=1 restarts=0 zeroed=4194296/);
+    assert.match(result.stderr, /peak_bytes=4194296 .*buffers=1 restarts=0 zeroed=0/);
     assert.equal(result.stderr.match(/buffers=1/g)?.length, 3);
     assert.match(result.stderr, /array_buffer_before=0 array_buffer_after=4194304/);
     const disabled = spawnSync(path.join(root, "scripts/run_image.sh"),
@@ -1614,6 +1614,7 @@ test("private buffer clears bytes left by a previous invocation", t => {
     }
   `);
   assert.match(diagnostics, /bounded-loops=1 direct-accesses=1/);
+  assert.match(diagnostics, /zero=required/);
   const result = run("[16,16]", "[16,3]", "[16,0]", "[16,17]");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "120\n3\n0\n120\n");
@@ -1632,10 +1633,80 @@ test("private buffer range proof accepts strided writes without assuming full co
     }
   `);
   assert.match(diagnostics, /bounded-loops=2 direct-accesses=2/);
+  assert.match(diagnostics, /zero=required/);
   const result = run("[7,2]", "[6,-1]", "[1,3]", "[0,0]");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "24\n-6\n0\n0\n");
   assert.equal(result.stderr.match(/buffers=1 restarts=0/g)?.length, 4);
+});
+
+test("private buffer descending full overwrite includes the peeled last element", t => {
+  const { run, diagnostics } = privateFixture(t, `
+    export function run(n: number, delta: number) {
+      const values = new Float64Array(n);
+      const alias = values;
+      for (let index = n - 1; index >= 0; --index) alias[index] = index * delta;
+      let total = 0;
+      for (let index = 0; index < n; ++index) total += values[index];
+      return total;
+    }
+  `);
+  assert.match(diagnostics, /zero=elided/);
+  const result = run("[8,2]", "[7,-1]", "[1,2]", "[0,2]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "56\n-21\n0\n0\n");
+  assert.equal(result.stderr.match(/buffers=1 restarts=0 zeroed=0/g)?.length, 4);
+});
+
+for (const [kind, before, fill, expected] of [
+  ["early read", "total = values[3];", "values[index] = index;", 28],
+  ["read-modify-write", "", "values[index] += index;", 28],
+  ["skipped prefix", "", "values[index] = index;", 27],
+]) {
+  test(`private buffer retains zeroing for ${kind}`, t => {
+    const { run, diagnostics } = privateFixture(t, `
+      export function run(n: number) {
+        const values = new Float64Array(n);
+        let total = 0;
+        ${before}
+        for (let index = ${kind === "skipped prefix" ? 2 : 0}; index < n; ++index) ${fill}
+        for (let index = 0; index < n; ++index) total += values[index];
+        return total;
+      }
+    `);
+    assert.match(diagnostics, /zero=required/);
+    const result = run("[8]", "[8]");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, `${expected}\n${expected}\n`);
+    assert.equal(result.stderr.match(/buffers=1 restarts=0 zeroed=64/g)?.length, 2);
+  });
+}
+
+test("private buffer fill on only one branch cannot establish coverage", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    export function run(n: number, flag: number) {
+      const values = new Float64Array(n);
+      if (flag > 0) {
+        for (let index = 0; index < n; ++index) values[index] = index;
+      }
+      let total = 0;
+      for (let index = 0; index < n; ++index) total += values[index];
+      return total;
+    }
+  `, "--module", "run", ["--explain"]);
+  assert.doesNotMatch(diagnostics, /zero=elided/);
+  const result = run("[8,1]", "[8,0]", "[8,-1]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "28\n0\n0\n");
+});
+
+test("private buffer forced zeroing retains storage reuse", t => {
+  const source = fs.readFileSync(path.join(root, "benchmarks/arrays/fixture.ts"), "utf8");
+  const { run, diagnostics } = privateFixture(t, source, ["--keep-buffer-zeroing"]);
+  assert.match(diagnostics, /zero=required/);
+  const result = run("[4096,2]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /buffers=1 restarts=0 zeroed=32768/);
 });
 
 test("private buffer falls back to a replaced constructor with the expected result map", t => {

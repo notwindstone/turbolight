@@ -48,6 +48,7 @@ It builds each program in a temporary directory.
 | private | Turbolight with `--no-inline`. Helpers can receive separate field values. |
 | default | Turbolight with its usual optimizations, including inlining |
 | managed-buffers | Added by `--private-buffers`: compile with `--no-private-buffers` to compare with the enabled default in the same run. |
+| zeroed-buffers | Also added by `--private-buffers`: use `--keep-buffer-zeroing` to isolate the benefit of omitting initialization. |
 | Go | Standard `go build` |
 | Go-noinline | `go build -gcflags=-l` disables inlining in the test package. |
 | Node, Bun | Both engines execute the JavaScript from the ordinary build. |
@@ -109,6 +110,8 @@ CPU, OS, and the interquartile range of process medians for multiple rounds.
 | `array-reuse` | Run both `arrays` loops on the same preallocated buffer. |
 | `array-reuse-zero` | Explicitly zero the active prefix of the reused buffer before overwriting it. |
 | `array-mirror` | Fill a fresh array, then multiply opposite ends in an ordered reduction. |
+| `array-private-reverse` | Fill every element from the last to the first, then sum in ascending order. |
+| `array-private-partial` | Write even indices only, then read all elements, including the initially zero gaps. |
 | `array-fill`, `array-copy`, `array-scale`, `array-add` | Write one output stream from the index, one input, one scaled input, or two inputs. |
 | `array-f32`, `array-mixed`, `array-clamp` | Scale Float32 into Float32, Int16 into Uint32, or Uint16 into Uint8Clamped, respectively. |
 | `array-sum`, `array-dot` | Ordered reduction of one input or the products of two inputs. |

@@ -40,7 +40,7 @@ CONFIGS = {
     "no-unboxed": ["--no-unboxed-calls"],
 }
 KERNELS = ["array-alloc", "array-touch", "array-reuse", "array-fill", "array-sum", "array-copy",
-           "array-reuse-zero", "array-mirror",
+           "array-reuse-zero", "array-mirror", "array-private-reverse", "array-private-partial",
            "array-scale", "array-add", "array-dot", "array-stride", "array-interleave",
            "array-backward", "array-rows", "array-f32", "array-mixed", "array-clamp", "matrix-kernel"]
 CHECKSUM = {"array-fill", "array-copy", "array-scale", "array-add", "array-interleave",
@@ -150,7 +150,7 @@ def invoke(name, directory, label, calls, probe=False):
     stats = re.search(r"wall_ns=(\d+) peak_kib=(\d+) minor_faults=(\d+)", proc.stderr)
     record = dict(wall_ms=int(stats[1]) / 1e6, peak_kib=int(stats[2]), minor_faults=int(stats[3]))
     if label in CONFIGS:
-        expected = INLINE_COUNTS.get(name, 1) if label in ("default", "no-unboxed", "managed-buffers") else 0
+        expected = 0 if label in ("ordinary", "private") else INLINE_COUNTS.get(name, 1)
         times = [int(x) / 1e6 for x in re.findall(
             r"call_ns=(\d+) native=1 feedback=0 unchanged=1", proc.stderr)]
         if (len(times) != len(calls) or "initializer_native=1\n" not in proc.stderr
@@ -260,6 +260,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.private_buffers:
         CONFIGS["managed-buffers"] = ["--no-private-buffers"]
+        CONFIGS["zeroed-buffers"] = ["--keep-buffer-zeroing"]
     if args.diagnostics:
         args.fixtures.extend([*KERNELS, "trees-depth"])
     if args.rounds < 1 or any(name not in choices for name in args.fixtures):

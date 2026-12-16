@@ -64,6 +64,15 @@ function numericView(type) {
 const tree = fs.readFileSync(new URL("../../benchmarks/trees/fixture.ts", import.meta.url), "utf8");
 
 const fixtures = [
+  ...["arrays", "array-private-reverse", "array-private-partial", "array-mirror"].map(name => ({
+    name: `initialization-${name}`,
+    marker: `private-buffer zero=${name === "array-private-partial" ? "required" : "elided"}`,
+    source: fs.readFileSync(new URL(`../../benchmarks/${name}/fixture.ts`, import.meta.url), "utf8"),
+    batches: [
+      { calls: ["[0,2]", "[1,-1]", "[31,1.25]", "[32,-3]", "[7,0]", "[8,1e308]"], nativePrefix: 6 },
+      ...independent(["[3.5,2]", '["4",1]', '[4,"2"]', "[null,1]", "[-0,1]", "[4,null]"]),
+    ],
+  })),
   ...["Int8", "Uint8", "Uint8Clamped", "Int16", "Uint16", "Int32", "Uint32", "Float32", "Float64"].map(numericView),
   {
     name: "mixed-view-overlap",
