@@ -9090,16 +9090,17 @@ index 00000000..0dcf0e16
 +#endif  // V8_COMPILER_TURBOLIGHT_LAYOUT_H_
 diff --git a/src/compiler/turbolight-loops.h b/src/compiler/turbolight-loops.h
 new file mode 100644
-index 00000000..a8cd1599
+index 00000000..4d68c556
 --- /dev/null
 +++ b/src/compiler/turbolight-loops.h
-@@ -0,0 +1,374 @@
+@@ -0,0 +1,483 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_LOOPS_H_
 +#define V8_COMPILER_TURBOLIGHT_LOOPS_H_
 +
 +#include <algorithm>
 +#include <cstdlib>
 +#include <iostream>
++#include <map>
 +#include <optional>
 +#include <vector>
 +
@@ -9301,24 +9302,76 @@ index 00000000..a8cd1599
 +
 +template <class Next>
 +class TurbolightLoopReducer : public Next {
++  struct ScheduledLoop : TurbolightLoopPlan {
++    V<Word32> eligible;
++    V<Word32> first;
++    V<Word32> limit32;
++    V<Word64> extent;
++    int trip_depth = 0;
++    int range_depth = 0;
++  };
++
++  struct Schedule {
++    std::vector<ScheduledLoop*> trips;
++    std::vector<ScheduledLoop*> ranges;
++  };
++
 + public:
 +  TURBOSHAFT_REDUCER_BOILERPLATE(TurbolightLoop)
 +
-+  V<None> REDUCE_INPUT_GRAPH(Goto)(V<None> id, const GotoOp& jump) {
-+    const Block* header = jump.destination;
-+    if (jump.is_backedge || !header->IsLoop()) {
-+      return Next::ReduceInputGraphGoto(id, jump);
++  void Analyze() {
++    Next::Analyze();
++    const Graph& graph = __ input_graph();
++    for (const Block& header : graph.blocks()) {
++      if (!header.IsLoop()) continue;
++      auto info = finder_.GetLoopInfo(&header);
++      if (info.has_inner_loops || info.block_count != 2) continue;
++      ScheduledLoop candidate;
++      if (!candidate.Analyze(graph, &header, info.end)) continue;
++      auto& plan = plans_.emplace(&header, std::move(candidate)).first->second;
++      const Block* trip = &header;
++      const Block* range = &header;
++      for (auto* parent = finder_.GetLoopHeader(&header); parent;
++           parent = finder_.GetLoopHeader(parent)) {
++        if (parent->PredecessorCount() != 2) break;
++        const Block* entry = parent->LastPredecessor()->NeighboringPredecessor();
++        auto* jump = entry->LastOperation(graph).TryCast<GotoOp>();
++        if (!jump || jump->destination != parent || jump->is_backedge ||
++            !header.IsDominatedBy(parent)) break;
++        auto available = [&](OpIndex value) {
++          return entry->IsDominatedBy(&graph.Get(graph.BlockOf(value)));
++        };
++        bool constant_start = !plan.floating &&
++                              graph.Get(plan.start).template Is<ConstantOp>();
++        if (!available(plan.limit) || (!constant_start && !available(plan.start))) break;
++        trip = parent;
++        ++plan.trip_depth;
++        if (plan.range_depth != plan.trip_depth - 1) continue;
++        bool ready = true;
++        for (const auto& bound : plan.bounds) {
++          if (!available(bound.second)) ready = false;
++        }
++        for (auto term : plan.terms) {
++          const auto& op = graph.Get(term);
++          for (auto input : {op.input(0), op.input(1)}) {
++            if (!plan.IsTerm(input) && !graph.Get(input).template Is<ConstantOp>() &&
++                !available(input)) ready = false;
++          }
++        }
++        if (ready) {
++          range = parent;
++          plan.range_depth = plan.trip_depth;
++        }
++      }
++      schedule_[trip].trips.push_back(&plan);
++      schedule_[range].ranges.push_back(&plan);
 +    }
-+    auto info = finder_.GetLoopInfo(header);
-+    TurbolightLoopPlan plan;
-+    if (info.has_inner_loops || info.block_count != 2 ||
-+        !__ CanCreateNVariables(2 * info.op_count + 1) ||
-+        !plan.Analyze(__ input_graph(), header, info.end)) {
-+      return Next::ReduceInputGraphGoto(id, jump);
-+    }
-+    V<Word32> eligible = __ Word32Constant(1);
++  }
++
++  void EmitTrip(ScheduledLoop& plan) {
++    plan.eligible = __ Word32Constant(1);
 +    auto require = [&](V<Word32> condition) {
-+      eligible = __ Word32BitwiseAnd(eligible, condition);
++      plan.eligible = __ Word32BitwiseAnd(plan.eligible, condition);
 +    };
 +    auto exact = [&](V<Float64> value) {
 +      auto result = __ TruncateWord64ToWord32(
@@ -9326,22 +9379,58 @@ index 00000000..a8cd1599
 +      require(__ Float64Equal(__ ChangeInt32ToFloat64(result), value));
 +      return result;
 +    };
-+    limit32_ = exact(__ MapToNewGraph(plan.limit));
-+    V<Word32> start = plan.floating ? exact(__ MapToNewGraph(plan.start))
-+                                    : V<Word32>::Cast(__ MapToNewGraph(plan.start));
-+    require(__ Uint32LessThanOrEqual(start, INT32_MAX));
-+    require(__ Uint32LessThanOrEqual(limit32_,
-+        plan.step > 0 ? INT32_MAX - (plan.step - 1) : INT32_MAX));
-+    for (auto [index, bound] : plan.bounds) {
-+      if (index != plan.counter) continue;
-+      auto length = __ MapToNewGraph(bound);
-+      require(plan.step > 0
-+                  ? __ Uint64LessThanOrEqual(__ ChangeUint32ToUint64(limit32_), length)
-+                  : __ Uint64LessThan(__ ChangeUint32ToUint64(start), length));
++    plan.limit32 = exact(__ MapToNewGraph(plan.limit));
++    if (plan.floating) {
++      plan.first = exact(__ MapToNewGraph(plan.start));
++    } else if (auto* initial = __ input_graph().Get(plan.start).template TryCast<ConstantOp>()) {
++      plan.first = __ Word32Constant(initial->word32());
++    } else {
++      plan.first = __ MapToNewGraph(plan.start);
 +    }
-+    if (!plan.terms.empty()) {
-+      auto end = plan.step > 0 ? __ Word32Sub(limit32_, 1) : limit32_;
-+      for (auto endpoint : {start, end}) {
++    require(__ Uint32LessThanOrEqual(plan.first, INT32_MAX));
++    require(__ Uint32LessThanOrEqual(plan.limit32,
++        plan.step > 0 ? INT32_MAX - (plan.step - 1) : INT32_MAX));
++    plan.extent = __ ChangeUint32ToUint64(
++        plan.step > 0 ? plan.limit32 : __ Word32Add(plan.first, 1));
++  }
++
++  bool IsTranslatedRange(const ScheduledLoop& plan) {
++    const Graph& graph = __ input_graph();
++    for (auto term : plan.terms) {
++      const auto& op = graph.Get(term).template Cast<WordBinopDeoptOnOverflowOp>();
++      if (op.kind != WordBinopDeoptOnOverflowOp::Kind::kSignedAdd ||
++          (op.input(0) != plan.counter && op.input(1) != plan.counter) ||
++          (plan.IsTerm(op.input(0)) && plan.IsTerm(op.input(1)))) return false;
++    }
++    return true;
++  }
++
++  void EmitRange(ScheduledLoop& plan) {
++    auto require = [&](V<Word32> condition) {
++      plan.eligible = __ Word32BitwiseAnd(plan.eligible, condition);
++    };
++    for (auto [index, bound] : plan.bounds) {
++      if (index == plan.counter) {
++        require(__ Uint64LessThanOrEqual(plan.extent, __ MapToNewGraph(bound)));
++      }
++    }
++    if (plan.terms.empty()) return;
++    if (IsTranslatedRange(plan)) {
++      for (auto term : plan.terms) {
++        const auto& op = __ input_graph().Get(term);
++        OpIndex base = op.input(0) == plan.counter ? op.input(1) : op.input(0);
++        auto* constant = __ input_graph().Get(base).template TryCast<ConstantOp>();
++        V<Word32> offset = constant ? __ Word32Constant(constant->word32())
++                                    : V<Word32>::Cast(__ MapToNewGraph(base));
++        auto end = __ Word64Add(__ ChangeUint32ToUint64(offset), plan.extent);
++        require(__ Uint64LessThanOrEqual(end, uint64_t{1} << 31));
++        for (auto [index, bound] : plan.bounds) {
++          if (index == term) require(__ Uint64LessThanOrEqual(end, __ MapToNewGraph(bound)));
++        }
++      }
++    } else {
++      auto end = plan.step > 0 ? __ Word32Sub(plan.limit32, 1) : plan.limit32;
++      for (auto endpoint : {plan.first, end}) {
 +        std::vector<std::pair<OpIndex, V<Word64>>> values;
 +        values.emplace_back(plan.counter, __ ChangeInt32ToInt64(endpoint));
 +        auto evaluate = [&](OpIndex input) -> V<Word64> {
@@ -9374,12 +9463,29 @@ index 00000000..a8cd1599
 +        }
 +      }
 +    }
++  }
++
++  V<None> REDUCE_INPUT_GRAPH(Goto)(V<None> id, const GotoOp& jump) {
++    const Block* header = jump.destination;
++    if (jump.is_backedge || !header->IsLoop()) {
++      return Next::ReduceInputGraphGoto(id, jump);
++    }
++    if (auto entry = schedule_.find(header); entry != schedule_.end()) {
++      for (auto* plan : entry->second.trips) EmitTrip(*plan);
++      for (auto* plan : entry->second.ranges) EmitRange(*plan);
++    }
++    auto found = plans_.find(header);
++    if (found == plans_.end() ||
++        !__ CanCreateNVariables(2 * finder_.GetLoopInfo(header).op_count + 1)) {
++      return Next::ReduceInputGraphGoto(id, jump);
++    }
++    auto& plan = found->second;
 +    auto blocks = finder_.GetLoopBody(header);
-+    IF (LIKELY(eligible)) {
++    IF (LIKELY(plan.eligible)) {
 +      fast_ = &plan;
 +      if (plan.floating) {
 +        induction_ = __ NewVariable(RegisterRepresentation::Word32());
-+        __ SetVariable(*induction_, start);
++        __ SetVariable(*induction_, plan.first);
 +      }
 +      __ CloneSubGraph(blocks, true);
 +      induction_.reset();
@@ -9389,7 +9495,9 @@ index 00000000..a8cd1599
 +    }
 +    if (std::getenv("TURBOLIGHT_EXPLAIN")) {
 +      std::cerr << "typed-loop step=" << plan.step << " bounds="
-+                << plan.bounds.size() << " affine=" << plan.terms.size() << std::endl;
++                << plan.bounds.size() << " affine=" << plan.terms.size()
++                << " trip-hoist=" << plan.trip_depth
++                << " range-hoist=" << plan.range_depth << std::endl;
 +    }
 +    return {};
 +  }
@@ -9397,8 +9505,8 @@ index 00000000..a8cd1599
 +  OpIndex REDUCE_INPUT_GRAPH(Comparison)(OpIndex id, const ComparisonOp& op) {
 +    if (fast_ && id == fast_->comparison) {
 +      current_ = induction_ ? __ GetVariable(*induction_) : __ MapToNewGraph(fast_->counter);
-+      return fast_->step > 0 ? __ Int32LessThan(current_, limit32_)
-+                             : __ Int32LessThanOrEqual(limit32_, current_);
++      return fast_->step > 0 ? __ Int32LessThan(current_, fast_->limit32)
++                             : __ Int32LessThanOrEqual(fast_->limit32, current_);
 +    }
 +    return Next::ReduceInputGraphComparison(id, op);
 +  }
@@ -9441,8 +9549,9 @@ index 00000000..a8cd1599
 +
 + private:
 +  LoopFinder finder_{__ phase_zone(), &__ input_graph(), LoopFinder::Config{}};
-+  const TurbolightLoopPlan* fast_ = nullptr;
-+  V<Word32> limit32_;
++  std::map<const Block*, ScheduledLoop> plans_;
++  std::map<const Block*, Schedule> schedule_;
++  const ScheduledLoop* fast_ = nullptr;
 +  V<Word32> current_;
 +  std::optional<Variable> induction_;
 +};

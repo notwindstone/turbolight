@@ -111,10 +111,12 @@ CPU, OS, and the interquartile range of process medians for multiple rounds.
 | `array-stride` | Sum every eighth element over the same span, **one eighth** as many loads. |
 | `array-interleave` | Sum adjacent pairs from a double-length input into one output stream. |
 | `array-backward` | Fill the output from `n - 1` to zero using a runtime start. |
+| `array-rows` | Fill 16,384 short rows at a runtime width to measure repeated inner-loop setup. |
 | `matrix-kernel` | Accumulate into an existing matrix using flat indexing in both languages. |
 | `trees-depth` | Separate processes at depths 8, 10, 11, 14, 15, 16, 17 and 18. |
 
-Array and matrix sizes match `arrays` and `matrix`. Module initialization
+Array and matrix sizes match `arrays` and `matrix` except for `array-rows`,
+whose widths are 4 (first), 16 (steady) and 8 (probe). Module initialization
 allocates the reusable buffers and fills input streams outside the call
 timer. The first call can still fault in output pages. Store-only loops
 return an element, then a separate `run(0, 0)` after the measured calls

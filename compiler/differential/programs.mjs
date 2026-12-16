@@ -253,6 +253,109 @@ const fixtures = [
     ],
   },
   {
+    name: "nested-split-guards",
+    marker: "trip-hoist=2 range-hoist=1",
+    source: `export function run(rows: number, width: number, capacity: number) {
+      const end = width - 0;
+      let total = 0;
+      for (let row = 0; row < rows; ++row) {
+        const values = new Float64Array(capacity - row);
+        total += values[0];
+        for (let repeat = 0; repeat < 3; ++repeat) {
+          for (let index = 0; index < end; ++index) {
+            values[index] = index + repeat;
+            total += values[index];
+          }
+        }
+      }
+      return observe(total);
+    }`,
+    batches: [
+      { calls: ["[3,4,6]", "[2,2.5,4]", "[0,8,-1]", "[2,0,2]"], nativePrefix: 4 },
+      ...independent(["[3,4,5]", "[2,8,7]", "[2,1,1]"]),
+    ],
+  },
+  {
+    name: "nested-floating-start",
+    marker: "typed-loop step=-1 bounds=1 affine=0 trip-hoist=1",
+    source: `const values = new Float64Array(16);
+    export function run(rows: number, initial: number, stop: number) {
+      const start = initial - 0;
+      const end = stop - 0;
+      let total = start - 1;
+      for (let row = 0; row < rows; ++row) {
+        for (let index = start; index >= end; --index) {
+          values[index] = index * row;
+          total += values[index];
+        }
+      }
+      return observe(total, values[0], values[5]);
+    }`,
+    batches: [
+      { calls: ["[3,7,0]", "[2,5,0.5]", "[3,-0,0]", "[0,4294967297,0]"], nativePrefix: 4 },
+      ...independent(["[2,3.5,0]", "[2,16,1]", "[2,3,-1]"]),
+    ],
+  },
+  {
+    name: "translated-backward",
+    marker: "typed-loop step=-2 bounds=1 affine=1",
+    source: `const values = new Float64Array(16);
+    export function run(limit: number, base: number) {
+      let total = 0;
+      for (let index = 7; index >= limit; index -= 2) {
+        values[base + index] = index;
+        total += values[base + index];
+      }
+      return observe(total, values[0], values[7], values[15]);
+    }`,
+    batches: [
+      { calls: ["[0,8]", "[1,-1]", "[8,2147483647]", "[2.5,1]"], nativePrefix: 4 },
+      ...independent(["[0,9]", "[0,-2]", "[0,2147483640]", "[0,2147483641]"]),
+    ],
+  },
+  {
+    name: "nested-rows",
+    marker: "trip-hoist=1 range-hoist=0",
+    source: `const output = new Float64Array(32);
+    export function run(rows: number, width: number, pitch: number) {
+      const end = width - 0;
+      let total = 0;
+      for (let row = 0; row < rows; ++row) {
+        for (let column = 0; column < end; ++column) {
+          const index = row * pitch + column;
+          output[index] = output[index] + 1;
+          total += output[index];
+        }
+      }
+      return observe(total, output[0], output[3], output[15], output[31]);
+    }`,
+    batches: [
+      { calls: ["[4,8,8]", "[3,3.5,2]", "[2,4,0]", "[0,4294967297,1]", "[4,-1,3]", "[2,0,-2147483648]"], nativePrefix: 6 },
+      ...["[2,4,29]", "[3,4,-1]", "[2,4,2147483647]", "[3,4,1.5]", '[2,"4",3]'].map(call =>
+        ({ calls: [call, "[0,0,0]"], nativePrefix: 0 })),
+    ],
+  },
+  {
+    name: "nested-changing-limit",
+    marker: "trip-hoist=0 range-hoist=0",
+    source: `const output = new Float64Array(16);
+    export function run(rows: number, width: number) {
+      let total = 0;
+      for (let row = 0; row < rows; ++row) {
+        const end = width - row;
+        for (let column = 0; column < end; ++column) {
+          output[column] = output[column] + 1;
+          total += output[column];
+        }
+      }
+      return observe(total, output[0], output[1], output[15]);
+    }`,
+    batches: [
+      { calls: ["[4,4]", "[5,2.5]", "[0,17]", "[3,16]"], nativePrefix: 4 },
+      ...independent(["[2,17]", '[2,"3"]', "[3,-0]"]),
+    ],
+  },
+  {
     name: "versioned-affine",
     marker: "affine=2",
     source: `const values = new Float64Array(16);

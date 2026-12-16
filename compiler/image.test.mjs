@@ -1524,6 +1524,60 @@ test("versioned loops keep fractional limits native and resume after earlier sto
     ["1", "1", "1", "1", "1", "0", "0"]);
 });
 
+test("nested loops share invariant trip and range guards without forcing zero-trip accesses", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    export function run(rows: number, width: number) {
+      const end = width - 0;
+      const output = new Float64Array(32);
+      let total = output[0];
+      for (let row = 0; row < rows; ++row) {
+        for (let column = 0; column < end; ++column) {
+          output[column] = row + column;
+          total += output[column];
+        }
+      }
+      return total;
+    }
+  `, "--module", "run", ["--explain"]);
+  assert.match(diagnostics, /typed-loop .*trip-hoist=1 range-hoist=1/);
+  const result = run("[0,4294967297]", "[2,2.5]", "[2,4]", "[2,33]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "0\n9\n16\nNaN\n");
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(match => match[1]),
+    ["1", "1", "1", "0"]);
+});
+
+test("matrix trip checks cross two enclosing loops but not row-dependent bounds", t => {
+  const source = fs.readFileSync(path.join(root, "benchmarks/matrix-kernel/fixture.ts"), "utf8");
+  const { run, diagnostics } = compileFixture(t, source, "--module", "run", ["--explain"]);
+  assert.match(diagnostics, /typed-loop .*affine=2 trip-hoist=2 range-hoist=0/);
+  const result = run("[2,0]", "[3,0]", "[0,0]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "11\n111\n508\n");
+});
+
+test("row-relative bounds stay local and fallback does not replay earlier rows", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    const output = new Float64Array(32);
+    export function run(rows: number, width: number, pitch: number) {
+      const end = width - 0;
+      let total = 0;
+      for (let row = 0; row < rows; ++row) {
+        for (let column = 0; column < end; ++column) {
+          const index = row * pitch + column;
+          output[index] = output[index] + 1;
+          total += output[index];
+        }
+      }
+      return total + output[0] + output[3] * 10 + output[31] * 100;
+    }
+  `, "--module", "run", ["--explain"]);
+  assert.match(diagnostics, /typed-loop .*affine=1 trip-hoist=1 range-hoist=0/);
+  const result = run("[2,4,28]", "[2,4,29]", "[0,0,0]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "119\nNaN\n222\n");
+});
+
 test("affine checks distinguish two indices into the same view after a store", t => {
   const { run, diagnostics } = compileFixture(t, `
     const values = new Float64Array(7);

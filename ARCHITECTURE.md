@@ -768,9 +768,32 @@ That loop can still deoptimize on an actual out-of-bounds access.
 distinct index/bound pairs, not dynamic executions. `affine` counts proven
 arithmetic operations. See [results and code size](benchmarks/optimization/RESULTS.md#affine-indices-and-descending-loops).
 
-**Next:** extend the proof across nested loops. An inner loop can already
-use an outer-loop value as an invariant, but guards run at each inner entry.
-Runtime induction steps and nonlinear expressions remain unsupported.
+**Nested guard placement.** Schedule two parts of the proof independently
+before copying the graph. The trip guard checks the start, limit and final
+update. The range guard adds the index and bounds checks. Walk enclosing
+loops from inside out, stopping at a missing forward preheader or a value
+whose definition does not dominate that preheader. Word32 constants can
+be recreated there. The range guard depends on the trip guard as well as
+the bounds and affine inputs, so it can move the same distance or less.
+`trip-hoist` and `range-hoist` count crossed loop levels in `--explain`.
+For example, `matrix-kernel` checks the dimension once before both outer
+loops but checks the two row offsets at the inner entry.
+
+Only non-trapping arithmetic on available SSA values moves. In particular,
+do not speculate conversions of tagged values, buffer loads, map checks or
+the peeled iteration. An enclosing loop can run zero times. Keep the actual
+fast/slow branch at the inner entry and clone only the inner loop. A failed
+check cannot restart completed rows. This is not general loop-invariant
+code motion; runtime induction steps and nonlinear indices remain unsupported.
+
+For independent translations `base + i`, the counter interval has exclusive
+upper bound `extent = limit` ascending or `start + 1` descending. Add the
+zero-extended Word32 base and extent in Word64. Require this exclusive end
+to be at most `2^31` and at most each applicable view length. A nonempty
+interval makes a negative base fail the unsigned test. All visited indices
+then fit nonnegative Int32, even when the last index is `INT32_MAX`. This
+conservative check can decline a valid negative offset. More complex affine
+expressions keep the two-endpoint proof. See [measurements](benchmarks/optimization/RESULTS.md#nested-loop-guards).
 
 | Technique | Purpose in Turboshaft |
 | --- | --- |

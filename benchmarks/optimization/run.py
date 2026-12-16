@@ -41,9 +41,9 @@ CONFIGS = {
 }
 KERNELS = ["array-alloc", "array-touch", "array-reuse", "array-fill", "array-sum", "array-copy",
            "array-scale", "array-add", "array-dot", "array-stride", "array-interleave",
-           "array-backward", "matrix-kernel"]
+           "array-backward", "array-rows", "matrix-kernel"]
 CHECKSUM = {"array-fill", "array-copy", "array-scale", "array-add", "array-interleave",
-            "array-backward", "matrix-kernel"}
+            "array-backward", "array-rows", "matrix-kernel"}
 DEPTHS = (8, 10, 11, 14, 15, 16, 17, 18)
 HERE = Path(__file__).resolve().parent
 # First call, steady call and separate allocation probe. Trees use depth,
@@ -58,6 +58,7 @@ SIZES = {
 for kernel in KERNELS:
     SIZES[kernel] = SIZES["matrix" if kernel == "matrix-kernel" else "arrays"]
     INLINE_COUNTS[kernel] = 0
+SIZES["array-rows"] = (4, 16, 8)
 MEASURE = """
 import {run} from "./module.mjs";
 const rows = [];

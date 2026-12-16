@@ -4,6 +4,41 @@ For the seven-round baseline at `9538dd4`, including typed-array kernels
 and a recursive depth sweep, see [Performance diagnostics](BASELINE.md).
 The historical experiments below use earlier compiler revisions.
 
+## Nested loop guards
+
+Controlled comparison on 16 December 2026 against `7e0c486`, Linux x64,
+AMD Ryzen 9 5950X, same pinned V8, Node.js 26.15.0, Bun 1.4.5 and Go 1.26.8.
+Use the same fixtures and runner with each compiler:
+
+```sh
+python3 benchmarks/optimization/run.py matrix matrix-kernel array-interleave array-backward array-add array-rows --rounds 7
+```
+
+Seven-process medians in milliseconds. First is the smaller Turbolight
+first call. Other columns show steady state; Go, Node and Bun come from
+the candidate run. Results and output checksums matched across engines.
+
+| Workload | First, before → after | Before | After | Go | Node | Bun |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| array-rows | 0.363 → 0.312 | 0.191 | 0.164 | 0.235 | 0.214 | 0.439 |
+| matrix-kernel | 0.015 → 0.016 | 0.181 | 0.154 | 0.269 | 0.360 | 0.654 |
+| matrix | 0.092 → 0.106 | 0.239 | 0.219 | 0.198 | 0.425 | 0.717 |
+| array-interleave | 0.158 → 0.152 | 0.113 | 0.099 | 0.234 | 0.202 | 0.191 |
+| array-backward | 0.132 → 0.130 | 0.080 | 0.079 | 0.128 | 0.293 | 0.271 |
+| array-add | 0.179 → 0.175 | 0.114 | 0.115 | 0.306 | 0.128 | 0.151 |
+
+In `array-rows`, x64 code now converts the width before the row loop,
+not after the first store of each row. Each row still checks its exclusive
+end against the view length and the Int32 ceiling. `matrix-kernel` moves
+trip checks across two loops, `matrix` across one. Steady-state times fell
+14%, 15% and 8% respectively, but both matrix first calls were slower.
+The x64 `run` instruction sizes changed from 2,752 to 2,848 bytes for
+`array-rows`, 3,600 to 3,572 for `matrix-kernel` and 4,808 to 4,728 for
+`matrix`. The changes combine guard placement and simpler range checks;
+the run does not isolate their individual contributions. The last three
+controls have no nested loops, so do not attribute their timing changes
+to hoisting.
+
 ## Affine indices and descending loops
 
 Controlled comparison on 16 December 2026 against `973acb2`, Linux x64,
