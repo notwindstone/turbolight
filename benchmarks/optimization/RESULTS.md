@@ -4,6 +4,28 @@ For the seven-round baseline at `9538dd4`, including typed-array kernels
 and a recursive depth sweep, see [Performance diagnostics](BASELINE.md).
 The historical experiments below use earlier compiler revisions.
 
+## Multiple private buffers (6.3f.5b)
+
+Seven rounds on 16 December 2026, Linux x64, Ryzen 9 5950X, V8 `085d36ab`,
+Node.js 26.15.0, Bun 1.4.5, Go 1.26.8. The runner included the saved
+`960e3c3` compiler. First (32,768 elements) and steady (262,144 elements)
+show prior → new process medians in ms. Other columns show steady ms.
+All outputs agreed. Zeroed forces clearing; managed disables private buffers.
+
+```sh
+python3 benchmarks/optimization/run.py array-private-pair arrays --private-buffers --rounds 7
+```
+
+| Workload | First | Steady | Zeroed | Managed | Go | Node | Bun |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| array-private-pair | 0.393 → 0.302 | 1.982 → 0.401 | 0.573 | 2.009 | 0.617 | 2.088 | 0.693 |
+| arrays | 0.179 → 0.196 | 0.300 → 0.293 | 0.374 | 1.337 | 0.773 | 1.440 | 0.542 |
+
+The pair resolved both targets before construction. Its full-sized call
+used 3 MiB of private spans, skipped both clears and showed no increase
+in tracked ArrayBuffer bytes. Median peak process RSS dropped from 108.9
+to 18.2 MiB. The single-buffer control was slower on the first call.
+
 ## Numeric private views (6.3f.5a)
 
 Seven rounds on 16 December 2026, Linux x64, Ryzen 9 5950X, V8 `085d36ab`,

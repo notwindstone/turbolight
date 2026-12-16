@@ -1781,6 +1781,117 @@ for (const View of [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16
   });
 }
 
+for (const profile of [[], ["--compat"]]) {
+  test(`private buffer pair shares capacity without overlapping ${profile}`, t => {
+    const source = fs.readFileSync(path.join(root, "benchmarks/array-private-pair/fixture.ts"), "utf8");
+    const { run, diagnostics } = privateFixture(t, source, profile);
+    assert.equal(diagnostics.match(/private-buffer zero=elided/g)?.length, 2);
+    const result = run("[7,2]", "[349524,0]", "[349525,0]", "[3,1]");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "266\n0\n0\n8\n");
+    assert.match(result.stderr, /peak_bytes=4194288 .*buffers=2 restarts=0 zeroed=0/);
+    assert.match(result.stderr, /array_buffer_before=0 array_buffer_after=4194300/);
+    assert.equal(result.stderr.match(/buffers=2/g)?.length, 3);
+  });
+}
+
+test("private buffer chain clears only the read-modify-write view", t => {
+  const { run, diagnostics } = privateFixture(t, `
+    export function run(n: number, delta: number) {
+      const Narrow = Uint8Array;
+      const Wide = Float64Array;
+      const source = new Narrow(n);
+      const scaled = new Wide(n);
+      const output = new Wide(n);
+      for (let index = 0; index < n; ++index) source[index] = index;
+      for (let index = 0; index < n; ++index) scaled[index] = source[index] * delta;
+      for (let index = 0; index < n; ++index) output[index] += scaled[index];
+      let total = 0;
+      for (let index = 0; index < n; ++index) total += output[index];
+      return total;
+    }
+  `);
+  assert.equal(diagnostics.match(/zero=elided/g)?.length, 2);
+  assert.equal(diagnostics.match(/zero=required/g)?.length, 1);
+  const result = run("[9,2]", "[9,-1]", "[9,0]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "72\n-36\n0\n");
+  assert.equal(result.stderr.match(/peak_bytes=153 .*buffers=3 restarts=0 zeroed=72/g)?.length, 3);
+});
+
+test("private buffer pair guards the second constructor before starting", t => {
+  const { run } = privateFixture(t, `
+    const Original = Float64Array;
+    let calls = 0;
+    globalThis.Float64Array = function(n: number) {
+      const values = new Original(n);
+      values[0] = ++calls;
+      return values;
+    } as any;
+    export function run(n: number) {
+      const Left = Float32Array;
+      const Right = Float64Array;
+      const left = new Left(n);
+      const right = new Right(n);
+      let total = 0;
+      for (let index = 0; index < n; ++index) total += left[index] + right[index];
+      return total;
+    }
+  `, ["--compat"]);
+  const result = run("[7]", "[7]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "1\n2\n");
+  assert.doesNotMatch(result.stderr, /buffers=/);
+});
+
+test("private buffer pair restarts without repeating target lookups", t => {
+  const { run } = privateFixture(t, `
+    const Original = Float64Array;
+    let calls = 0;
+    Object.defineProperty(globalThis, "Float64Array", {get() {
+      if (++calls > 2) throw Error("repeated lookup");
+      return Original;
+    }});
+    export function run(n: number, limit: number) {
+      const Left = Float64Array;
+      const Right = Float64Array;
+      const left = new Left(n);
+      const right = new Right(n);
+      for (let index = 0; index < limit; ++index) {
+        left[index] = index;
+        right[index] = index;
+      }
+      let total = 0;
+      for (let index = 0; index < n; ++index) total += left[index] + right[index];
+      return total;
+    }
+  `, ["--compat"]);
+  const result = run("[7,8]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "42\n");
+  assert.match(result.stderr, /buffers=0 restarts=1 zeroed=112/);
+});
+
+for (const [reason, setup] of [
+  ["interleaved lookup", "const left = new Float32Array(n); const right = new Float64Array(n);"],
+  ["independent lengths", "const View = Float64Array; const left = new View(n); const right = new View(m);"]
+]) {
+  test(`private buffer pair declines ${reason}`, t => {
+    const { diagnostics, run } = compileFixture(t, `
+      export function run(n: number, m: number) {
+        ${setup}
+        let total = 0;
+        for (let index = 0; index < n; ++index) total += left[index] + right[index];
+        return total;
+      }
+    `, "--module", "run", ["--explain", "--compat"]);
+    assert.doesNotMatch(diagnostics, /private-buffer zero=/);
+    const result = run("[5,5]", "[5,3]");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, reason === "independent lengths" ? "0\nNaN\n" : "0\n0\n");
+  });
+}
+
 test("buffer candidates reject returned views and interleaved calls", t => {
   const { diagnostics } = compileFixture(t, `
     export function run(n: number) {

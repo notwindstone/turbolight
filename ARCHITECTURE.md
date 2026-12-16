@@ -911,7 +911,22 @@ narrowing and Float32 rounding. Keep the restartable operation whitelist:
 integer stores from Word32 are supported, but general JS double-to-integer
 truncation can call a stub and stays managed.
 
-**Next steps.** Extend the storage proof to multiple buffers.
+**Multiple private buffers (6.3f.5b).** A restartable entry may contain
+up to eight uncaught constructions with the same SSA length. Require every
+target to be available before the first construction and guard all targets
+before borrowing storage. A second global lookup between constructions is
+still a call and rejects the combined region. Do not hoist such lookups.
+Restart the entire suffix at the first constructor using the original inputs.
+
+Divide usable capacity by the sum of element widths before multiplying by
+the common length. Pack independent spans widest first: each preceding
+width is a multiple of the next, so even odd counts need no padding.
+Dispatch metadata and element accesses by view identity. Prove coverage
+separately, ignoring reads of disjoint spans but not reads of the view being
+initialized. The trace counts completed buffers, not groups; each restart
+counts once. This does not support shared backing stores or nested owners.
+
+**Next steps.** Evaluate deoptimization materialization for live views.
 Before SIMD, derive byte-range and cross-iteration dependencies (6.4a).
 
 | Technique | Purpose in Turboshaft |

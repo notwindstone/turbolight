@@ -64,7 +64,8 @@ function numericView(type) {
 const tree = fs.readFileSync(new URL("../../benchmarks/trees/fixture.ts", import.meta.url), "utf8");
 
 const fixtures = [
-  ...["arrays", "array-private-reverse", "array-private-partial", "array-mirror", "array-private-f32"].map(name => ({
+  ...["arrays", "array-private-reverse", "array-private-partial", "array-mirror", "array-private-f32",
+      "array-private-pair"].map(name => ({
     name: `initialization-${name}`,
     marker: `private-buffer zero=${name === "array-private-partial" ? "required" : "elided"}`,
     source: fs.readFileSync(new URL(`../../benchmarks/${name}/fixture.ts`, import.meta.url), "utf8"),
@@ -73,6 +74,25 @@ const fixtures = [
       ...independent(["[3.5,2]", '["4",1]', '[4,"2"]', "[null,1]", "[-0,1]", "[4,null]"]),
     ],
   })),
+  {
+    name: "private-independent-clearing",
+    marker: "private-buffer zero=required",
+    source: `export function run(n: number, limit: number) {
+      const Left = Int16Array;
+      const Right = Float64Array;
+      const left = new Left(n);
+      const right = new Right(n);
+      for (let index = 0; index < n; ++index) left[index] = index;
+      for (let index = 0; index < limit; ++index) right[index] = left[index] * 0.5;
+      let total = 0;
+      for (let index = 0; index < n; ++index) total += left[index] + right[index];
+      return total;
+    }`,
+    batches: [
+      { calls: ["[0,0]", "[33,33]", "[33,0]", "[33,3]", "[32771,32770]"], nativePrefix: 5 },
+      ...independent(["[2,3]", "[5,2.5]", '["4",2]', '[3,"2"]']),
+    ],
+  },
   ...["Int8", "Uint8", "Uint8Clamped", "Int16", "Uint16", "Int32", "Uint32"].map(type => ({
     name: `private-${type}`,
     marker: "private-buffer zero=elided",
