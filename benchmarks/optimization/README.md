@@ -4,7 +4,8 @@ Each test has a TypeScript module and a Go program. Both calculate the same
 result. The programs use the data structures of each language. For example,
 the array test uses a `Float64Array` in TypeScript and a `[]float64` slice in Go.
 
-See the [reference results](RESULTS.md) for measurements on Linux x64.
+See the [current performance report](../../PERFORMANCE.md) and
+[historical milestone results](RESULTS.md) for measurements on Linux x64.
 
 ## Run the suite
 

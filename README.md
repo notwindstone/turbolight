@@ -88,3 +88,5 @@ To repeat the [benchmark](benchmarks/optimization/), run
 `python3 benchmarks/optimization/run.py trees --rounds 7`.
 See the [results for all 13 workloads](benchmarks/optimization/RESULTS.md)
 for comparisons beyond binary trees.
+The current all-workload timing and peak-RSS report is in
+[`PERFORMANCE.md`](PERFORMANCE.md).
