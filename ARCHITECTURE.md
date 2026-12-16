@@ -967,6 +967,10 @@ the stride are `disjoint`. A possible collision between iterations is
 constant address also counts as carried. Different slopes, mixed widths
 at the same origin and unproven forms remain `unknown`.
 
+Descending integer loops use the same analysis with a negative step. The
+scalar planner rejects fractional steps and loops with only constant addresses
+before dependency analysis, so these loops produce no `typed-memory` entry.
+
 These are address relationships, not permission to reorder operations.
 They do not establish non-shared storage, handle effects or prove reduction
 legality. Before SIMD, runtime range checks must establish disjointness for
@@ -1682,6 +1686,10 @@ reduce the program and call sequence to a small standalone regression test
 that preserves the mismatch and the relevant optimization.
 
 ### Native performance comparison
+
+The consolidated timing and child-process peak-RSS report is in
+[`PERFORMANCE.md`](PERFORMANCE.md). Historical milestone tables remain in
+[`benchmarks/optimization/RESULTS.md`](benchmarks/optimization/RESULTS.md).
 
 Run `bash benchmarks/milestone1/compare_native.sh`
 to compare the same emitted module in three fresh processes per engine.

@@ -2099,6 +2099,48 @@ test("typed memory treats offset views of the same buffer as possible aliases", 
   assert.equal(result.stdout, "12\n7\n");
 });
 
+test("typed memory reports same-iteration dependencies for descending stores", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    const values = new Float64Array(64);
+    export function run(limit: number) {
+      for (let index = 63; index >= limit; index -= 2) values[index] = values[index] + 1;
+      return values[63] + values[61];
+    }
+  `, "--module", "run", ["--explain"]);
+  assert.match(diagnostics, /typed-memory storage=managed accesses=2 disjoint=0 same-iteration=2 carried=0 may-alias=0 unknown=0/);
+  const result = run("[0]", "[1.5]", "[64]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "2\n4\n4\n");
+});
+
+test("typed memory declines a loop with only constant addresses", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    const values = new Float64Array(4);
+    export function run(limit: number) {
+      for (let index = 0; index < limit; ++index) values[1] = values[1] + index;
+      return values[1];
+    }
+  `, "--module", "run", ["--explain"]);
+  assert.doesNotMatch(diagnostics, /typed-memory storage=managed/);
+  const result = run("[4]", "[0]", "[1.5]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "6\n6\n7\n");
+});
+
+test("typed memory declines floating index normalization", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    const values = new Float64Array(64);
+    export function run(limit: number) {
+      for (let index = 0; index < limit; index += 0.5) values[index] = values[index] + 1;
+      return values[0];
+    }
+  `, "--module", "run", ["--explain"]);
+  assert.doesNotMatch(diagnostics, /typed-memory storage=managed/);
+  const result = run("[4]", "[2.5]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "1\n2\n");
+});
+
 test("affine checks distinguish two indices into the same view after a store", t => {
   const { run, diagnostics } = compileFixture(t, `
     const values = new Float64Array(7);
