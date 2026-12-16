@@ -107,6 +107,7 @@ CPU, OS, and the interquartile range of process medians for multiple rounds.
 | `array-touch` | Also write one double every 4 KiB to include first-write costs. |
 | `array-reuse` | Run both `arrays` loops on the same preallocated buffer. |
 | `array-fill`, `array-copy`, `array-scale`, `array-add` | Write one output stream from the index, one input, one scaled input, or two inputs. |
+| `array-f32`, `array-mixed`, `array-clamp` | Scale Float32 into Float32, Int16 into Uint32, or Uint16 into Uint8Clamped, respectively. |
 | `array-sum`, `array-dot` | Ordered reduction of one input or the products of two inputs. |
 | `array-stride` | Sum every eighth element over the same span, **one eighth** as many loads. |
 | `array-interleave` | Sum adjacent pairs from a double-length input into one output stream. |

@@ -35,11 +35,52 @@ function arithmetic(seed, depth) {
   };
 }
 
+function numericView(type) {
+  return {
+    name: `numeric-view-${type}`,
+    marker: "typed-loop step=1 bounds=3",
+    source: `const input = new Float64Array([
+      -1.75, -0, 0.5, 1.5, 2.5, 254.5, 255.5, 65535.75,
+      2147483648, 4294967295, 4294967297, 16777217, 1e-45, 1e40, NaN, Infinity
+    ]);
+    const stored = new ${type}Array(16);
+    const widened = new Float64Array(16);
+    export function run(limit: number, scale: number) {
+      for (let index = 0; index < limit; ++index) {
+        stored[index] = input[index] * scale;
+        widened[index] = stored[index] * 0.5;
+      }
+      return observe(${Array.from({ length: 16 }, (_, index) => `widened[${index}]`).join(", ")});
+    }`,
+    batches: [
+      { calls: ["[16,1]", "[16,-1]", "[16,0]", "[7.5,0.25]", "[0,-0]"], nativePrefix: 5 },
+      ...independent(["[17,1]", '[16,"2"]', '["3",1]']),
+    ],
+  };
+}
+
 // Keep the recursive group independent of observation and prevent the
 // wrapper from inlining it.
 const tree = fs.readFileSync(new URL("../../benchmarks/trees/fixture.ts", import.meta.url), "utf8");
 
 const fixtures = [
+  ...["Int8", "Uint8", "Uint8Clamped", "Int16", "Uint16", "Int32", "Uint32", "Float32", "Float64"].map(numericView),
+  {
+    name: "mixed-view-overlap",
+    marker: "typed-loop step=1 bounds=2",
+    source: `const buffer = new ArrayBuffer(32);
+    const bytes = new Uint8Array(buffer, 1, 16);
+    const words = new Uint16Array(buffer, 2, 8);
+    export function run(limit: number, seed: number) {
+      bytes[0] = seed;
+      for (let index = 0; index < limit; ++index) words[index] = bytes[index] * 257;
+      return observe(bytes[1], bytes[3], bytes[7], words[0], words[3], words[7]);
+    }`,
+    batches: [
+      { calls: ["[8,129]", "[4.5,7]", "[8,255]", "[0,0]"], nativePrefix: 4 },
+      { calls: ["[9,15]", "[0,0]"], nativePrefix: 0 },
+    ],
+  },
   {
     name: "private-numeric-composition",
     flags: ["--no-inline"],

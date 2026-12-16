@@ -735,6 +735,15 @@ assumes a TypeScript prediction is true. It declines calls, other exits,
 unrecognized checks and operations outside a restricted set. Existing
 map and buffer validity guards remain in place.
 
+**Numeric views (6.3e).** A loop can mix signed and unsigned 8-, 16- and
+32-bit integers, Uint8Clamped, Float32 and Float64. Check each index against
+its view's length in elements, not the backing store's byte length. Keep
+V8's element operations, conversions and memory order in both loop copies.
+This preserves unsigned widening, integer wrapping, Float32 store rounding
+and dependencies through overlapping views. The pass admits selects and
+round-to-nearest-even for clamping; it does not narrow JS arithmetic or
+admit Float16 or BigInt views. See [measurements](benchmarks/optimization/RESULTS.md#numeric-views).
+
 At the loop entry, possibly **after** TurboFan has peeled an iteration,
 require exact nonnegative Int32 start and limit with non-deoptimizing
 round-trip checks for Float64 inputs. For ascending direct accesses require
@@ -794,6 +803,12 @@ interval makes a negative base fail the unsigned test. All visited indices
 then fit nonnegative Int32, even when the last index is `INT32_MAX`. This
 conservative check can decline a valid negative offset. More complex affine
 expressions keep the two-endpoint proof. See [measurements](benchmarks/optimization/RESULTS.md#nested-loop-guards).
+
+**Next steps.** After scalar versioning (6.3b), affine and descending
+indices (6.3c), nested guards (6.3d) and numeric views (6.3e), investigate
+private typed-array allocation and initialization (6.3f). Prove that no
+read can observe uninitialized bytes, including on fallback. Before SIMD,
+derive byte-range and cross-iteration dependencies (6.4a).
 
 | Technique | Purpose in Turboshaft |
 | --- | --- |

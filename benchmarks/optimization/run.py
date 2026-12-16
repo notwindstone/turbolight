@@ -41,9 +41,9 @@ CONFIGS = {
 }
 KERNELS = ["array-alloc", "array-touch", "array-reuse", "array-fill", "array-sum", "array-copy",
            "array-scale", "array-add", "array-dot", "array-stride", "array-interleave",
-           "array-backward", "array-rows", "matrix-kernel"]
+           "array-backward", "array-rows", "array-f32", "array-mixed", "array-clamp", "matrix-kernel"]
 CHECKSUM = {"array-fill", "array-copy", "array-scale", "array-add", "array-interleave",
-            "array-backward", "array-rows", "matrix-kernel"}
+            "array-backward", "array-rows", "array-f32", "array-mixed", "array-clamp", "matrix-kernel"}
 DEPTHS = (8, 10, 11, 14, 15, 16, 17, 18)
 HERE = Path(__file__).resolve().parent
 # First call, steady call and separate allocation probe. Trees use depth,

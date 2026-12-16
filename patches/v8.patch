@@ -9090,10 +9090,10 @@ index 00000000..0dcf0e16
 +#endif  // V8_COMPILER_TURBOLIGHT_LAYOUT_H_
 diff --git a/src/compiler/turbolight-loops.h b/src/compiler/turbolight-loops.h
 new file mode 100644
-index 00000000..4d68c556
+index 00000000..70d358fd
 --- /dev/null
 +++ b/src/compiler/turbolight-loops.h
-@@ -0,0 +1,483 @@
+@@ -0,0 +1,504 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_LOOPS_H_
 +#define V8_COMPILER_TURBOLIGHT_LOOPS_H_
 +
@@ -9123,6 +9123,23 @@ index 00000000..4d68c556
 +  std::vector<OpIndex> terms;
 +  std::vector<std::pair<OpIndex, OpIndex>> bounds;
 +  std::vector<OpIndex> proven_checks;
++
++  static bool SupportsElement(ExternalArrayType type) {
++    switch (type) {
++      case kExternalInt8Array:
++      case kExternalUint8Array:
++      case kExternalUint8ClampedArray:
++      case kExternalInt16Array:
++      case kExternalUint16Array:
++      case kExternalInt32Array:
++      case kExternalUint32Array:
++      case kExternalFloat32Array:
++      case kExternalFloat64Array:
++        return true;
++      default:
++        return false;
++    }
++  }
 +
 +  bool IsTerm(OpIndex value) const {
 +    return value == counter ||
@@ -9231,11 +9248,15 @@ index 00000000..4d68c556
 +          case Opcode::kJSStackCheck:
 +          case Opcode::kConstant:
 +          case Opcode::kComparison:
++          case Opcode::kSelect:
 +          case Opcode::kChange:
 +          case Opcode::kFloatBinop:
 +          case Opcode::kWordBinop:
 +          case Opcode::kBranch:
 +          case Opcode::kGoto:
++            break;
++          case Opcode::kFloatUnary:
++            if (op.Cast<FloatUnaryOp>().kind != FloatUnaryOp::Kind::kRoundTiesEven) return false;
 +            break;
 +          case Opcode::kChangeOrDeopt:
 +            if (block != body || !Index(graph, id).valid()) return false;
@@ -9284,7 +9305,7 @@ index 00000000..4d68c556
 +            auto type = op.Is<LoadTypedElementOp>()
 +                            ? op.Cast<LoadTypedElementOp>().array_type
 +                            : op.Cast<StoreTypedElementOp>().array_type;
-+            if (type != kExternalFloat64Array || block != body ||
++            if (!SupportsElement(type) || block != body ||
 +                !Index(graph, op.input(3)).valid() || !invariant(op.input(0)) ||
 +                !invariant(op.input(1)) || !invariant(op.input(2))) return false;
 +            ++accesses;

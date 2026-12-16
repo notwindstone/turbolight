@@ -4,6 +4,36 @@ For the seven-round baseline at `9538dd4`, including typed-array kernels
 and a recursive depth sweep, see [Performance diagnostics](BASELINE.md).
 The historical experiments below use earlier compiler revisions.
 
+## Numeric views
+
+Controlled comparison against `d05beff` on 16 December 2026, Linux x64,
+AMD Ryzen 9 5950X, pinned V8 `085d36ab`, Node.js 26.15.0, Bun 1.4.5 and
+Go 1.26.8. Run the same fixtures and runner with each compiler:
+
+```sh
+python3 benchmarks/optimization/run.py array-f32 array-mixed array-clamp array-scale matrix-kernel --rounds 7
+```
+
+Seven-process medians in milliseconds. First is the smaller Turbolight
+first call. Other columns show steady state; Go, Node and Bun are from
+the candidate run. Results and output checksums matched across engines.
+
+| Workload | First, before → after | Before | After | Go | Node | Bun |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| array-f32 | 0.086 → 0.073 | 0.186 | 0.091 | 0.206 | 0.169 | 0.166 |
+| array-mixed | 0.030 → 0.021 | 0.253 | 0.169 | 0.201 | 0.271 | 0.244 |
+| array-clamp | 0.043 → 0.031 | 0.367 | 0.263 | 0.512 | 0.324 | 0.292 |
+| array-scale | 0.137 → 0.133 | 0.071 | 0.078 | 0.198 | 0.138 | 0.135 |
+| matrix-kernel | 0.015 → 0.016 | 0.155 | 0.159 | 0.279 | 0.370 | 0.648 |
+
+The first three kernels now version their loops with two bounds guards.
+Steady-state time fell 51%, 33% and 28%, respectively. The second loop
+copy increased x64 `run` instruction sizes from 2,328 to 2,760 bytes,
+2,536 to 3,004 and 2,460 to 3,020. The fast paths retain Float32 widening
+and narrowing, signed Int16 loads and ties-to-even rounding for clamping.
+The two already-versioned Float64 controls measured 10% and 3% slower;
+this comparison alone does not establish a cause.
+
 ## Nested loop guards
 
 Controlled comparison on 16 December 2026 against `7e0c486`, Linux x64,
