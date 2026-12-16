@@ -4,6 +4,44 @@ For the seven-round baseline at `9538dd4`, including typed-array kernels
 and a recursive depth sweep, see [Performance diagnostics](BASELINE.md).
 The historical experiments below use earlier compiler revisions.
 
+## Checked integer indices
+
+Controlled comparison on 16 December 2026, Linux x64, AMD Ryzen 9 5950X.
+The control was `ccee07d`; the candidate added checked index specialization
+to the AOT host on the same V8 pin. Both runs used Node.js 26.15.0, Bun
+1.4.5 and Go 1.26.8. Each used the [same runner and inputs](README.md):
+
+```sh
+python3 benchmarks/optimization/run.py arrays array-reuse array-fill matrix matrix-kernel array-sum array-add --rounds 7
+```
+
+Milliseconds, seven-process medians. First shows Turbolight's smaller first
+call before and after the change. Remaining times are steady state; the
+other engines are from the candidate run. Savings use unrounded times.
+
+| Workload | First, before → after | Before | After | Time saved | Go | Node | Bun |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| arrays | 0.286 → 0.228 | 1.586 | 1.288 | 19% | 0.389 | 1.239 | 0.473 |
+| array-reuse | 0.189 → 0.167 | 0.593 | 0.324 | 45% | 0.325 | 0.308 | 0.375 |
+| array-fill | 0.160 → 0.140 | 0.288 | 0.143 | 51% | 0.125 | 0.117 | 0.188 |
+| matrix | 0.111 → 0.103 | 0.607 | 0.336 | 45% | 0.197 | 0.411 | 0.732 |
+| matrix-kernel | 0.028 → 0.019 | 0.507 | 0.280 | 45% | 0.272 | 0.377 | 0.669 |
+| array-sum | 0.038 → 0.024 | 0.299 | 0.179 | 40% | 0.177 | 0.395 | 0.179 |
+| array-add | 0.166 → 0.160 | 0.312 | 0.225 | 28% | 0.295 | 0.124 | 0.141 |
+
+`matrix` no longer converts each floating-point index to an integer and
+back to check exactness. Its entry shrank from 4,900 to 3,776 instruction
+bytes. The inner loop still checks overflow and bounds and converts its
+counter to compare with the numeric limit. `arrays` shrank from 1,700 to
+1,488 bytes. Default builds took 1.26–1.42 seconds before and 1.25–1.36
+seconds after (one build per workload, not a compilation speed estimate).
+
+Reuse and ordered sum are now close to Go, but fresh arrays still take
+over three times as long. This change does not address backing storage or
+first writes. `array-add` still trails Node and Bun; all results are scalar.
+
+## Historical baseline
+
 On 14 December 2026, the suite ran on an AMD Ryzen 9 5950X with Linux x64.
 It used Turbolight at `a32cba1`, Go 1.26.8 (`GOAMD64=v1`), Node.js 26.15.0
 and Bun 1.4.5. See the [method and inputs](README.md) to repeat the tests.

@@ -233,6 +233,26 @@ const fixtures = [
     })),
   },
   {
+    name: "typed-indices",
+    marker: "typed-index counters=3",
+    source: `export function run(limit: number, stride: number) {
+      const values = new Float64Array(16);
+      let updates = 0;
+      for (let row = 0; row < limit; ++row) {
+        for (let col = 0; col < 4; col += 2) {
+          values[0] += 1;
+          const index = row * stride + col;
+          values[index] += ++updates;
+        }
+      }
+      let sum = 0;
+      for (let pos = 15; pos >= 0; --pos) sum = sum * 2 + values[pos];
+      return observe(sum, updates, values[0], values[2]);
+    }`,
+    batches: independent(["[4,4]", "[2.5,3]", "[0,1]", "[3,0]", "[3,-0]", "[3,0.5]",
+      "[3,-2]", "[3,2147483647]", "[3,4294967296]", '[3,"2"]', '["2",3]', "[5,4]"], 4),
+  },
+  {
     name: "typed-arrays",
     source: `export function run(i: number, x: number) {
       const a = new Float64Array([1, 2, 3]);

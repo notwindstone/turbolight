@@ -1502,6 +1502,24 @@ test("typed-array element accesses and extended numeric ops stay native and hand
   assert.equal(result.stdout, expected);
 });
 
+test("checked index overflow resumes after the completed store", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    export function run(limit: number) {
+      const values = new Int32Array(3);
+      let index = 2147483646;
+      for (; index < limit; ++index) {
+        values[index - 2147483646] += 1;
+      }
+      return index + 10 * values[0] + 100 * values[1] + 1000 * values[2];
+    }
+  `, "--module", "run", ["--explain"]);
+  assert.match(diagnostics, /typed-index counters=1 arithmetic=1/);
+  const result = run("[2147483647]", "[2147483649]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "2147483657\n2147484759\n");
+  assert.deepEqual(result.stderr.match(/call_ns=\d+ native=\d/g)?.map(line => line.at(-1)), ["1", "0"]);
+});
+
 test("typed-array guards deoptimize cleanly on OOB, detached buffers, wrong receiver and string key", t => {
   const { run } = compileFixture(t, `
     export function readAt(a: Float64Array, i: number) { return a[i]; }

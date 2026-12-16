@@ -718,7 +718,26 @@ traversal costs remain measurable.
 
 ### Loop analysis and native fallback
 
-Start with a loop that computes `out[i] = a[i] + b[i]` on fixed-length
+**Implemented: checked integer indices.** After inlining and before
+TurboFan's loop variable optimizer and typer, the AOT host walks backward
+from bounds-checked typed element loads and stores through speculative
+numeric addition, subtraction and multiplication. A two-input loop phi
+with an Int32 constant start and a direct increment, decrement or constant
+integer step is a candidate. Updates with exception projections are skipped.
+The forward walk specializes only arithmetic on paths from those counters
+to the checked indices. `--explain` reports `typed-index counters=...`
+and the number of derived arithmetic operations, not eliminated checks.
+
+V8's speculative small-integer operators retain the effect and control
+position of the update. Representation selection must prove the narrowing
+or insert checks. Overflow and unexpected operands can therefore deoptimize
+at the original computation, without replaying preceding stores. This can
+retire the native entry even when a wider index calculation would succeed.
+Loop limits need not be integers. Neither profile assumes a fixed backing
+store or removes the existing typed-array guards. See the [measurements](benchmarks/optimization/RESULTS.md#checked-integer-indices).
+
+**Next: native loop versioning.** Start with a loop that computes
+`out[i] = a[i] + b[i]` on fixed-length
 `Float64Array` views of ordinary, non-resizable buffers. Exclude calls that
 can run JS or invalidate the views. Keep the original loop for unsupported
 cases. Extend the analysis in this order.

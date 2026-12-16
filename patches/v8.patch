@@ -2979,21 +2979,22 @@ index dac06ff4..9e15426c 100644
                     IndirectHandle<String>::equal_to>
        created_strings_;
 diff --git a/src/compiler/pipeline.cc b/src/compiler/pipeline.cc
-index 9c2d3510..d9525e3f 100644
+index 9c2d3510..d16ef695 100644
 --- a/src/compiler/pipeline.cc
 +++ b/src/compiler/pipeline.cc
-@@ -3,6 +3,10 @@
+@@ -3,6 +3,11 @@
  // found in the LICENSE file.
  
  #include "src/compiler/pipeline.h"
 +#include "src/compiler/turbolight-hints.h"
 +#ifdef TURBOLIGHT_HOST
 +#include "src/compiler/turbolight-aot.h"
++#include "src/compiler/turbolight-indices.h"
 +#endif
  
  #include <algorithm>
  #include <array>
-@@ -55,6 +59,8 @@
+@@ -55,6 +60,8 @@
  #include "src/compiler/js-generic-lowering.h"
  #include "src/compiler/js-heap-broker.h"
  #include "src/compiler/js-inlining-heuristic.h"
@@ -3002,7 +3003,7 @@ index 9c2d3510..d9525e3f 100644
  #include "src/compiler/js-intrinsic-lowering.h"
  #include "src/compiler/js-native-context-specialization.h"
  #include "src/compiler/js-typed-lowering.h"
-@@ -489,7 +495,8 @@ TurbofanPipelineStatistics* CreatePipelineStatistics(
+@@ -489,7 +496,8 @@ TurbofanPipelineStatistics* CreatePipelineStatistics(
  [[nodiscard]] bool GenerateCodeFromTurboshaftGraph(
      Linkage* linkage, turboshaft::Pipeline& turboshaft_pipeline,
      PipelineImpl* turbofan_pipeline = nullptr,
@@ -3012,7 +3013,7 @@ index 9c2d3510..d9525e3f 100644
    turboshaft::PipelineData* turboshaft_data = turboshaft_pipeline.data();
    turboshaft_data->InitializeCodegenComponent(osr_helper);
    turboshaft::Pipeline::ClearComponentsOnFailureScope clear_on_failure(
-@@ -505,6 +512,17 @@ TurbofanPipelineStatistics* CreatePipelineStatistics(
+@@ -505,6 +513,17 @@ TurbofanPipelineStatistics* CreatePipelineStatistics(
            linkage->GetIncomingDescriptor())) {
      return false;
    }
@@ -3030,7 +3031,7 @@ index 9c2d3510..d9525e3f 100644
    if (!turboshaft_pipeline.AssembleCode(linkage)) {
      return false;
    }
-@@ -769,7 +787,12 @@ PipelineCompilationJob::Status PipelineCompilationJob::PrepareJobImpl(
+@@ -769,7 +788,12 @@ PipelineCompilationJob::Status PipelineCompilationJob::PrepareJobImpl(
    }
    // TODO(victorgomes): We can remove this compilation option. This should
    // always be true.
@@ -3044,7 +3045,7 @@ index 9c2d3510..d9525e3f 100644
    if (v8_flags.turbo_loop_peeling) {
      compilation_info()->set_loop_peeling();
    }
-@@ -1047,17 +1070,77 @@ struct InliningPhase {
+@@ -1047,17 +1071,77 @@ struct InliningPhase {
  
      JSIntrinsicLowering intrinsic_lowering(&graph_reducer, data->jsgraph(),
                                             data->broker());
@@ -3122,7 +3123,19 @@ index 9c2d3510..d9525e3f 100644
      info->set_inlined_bytecode_size(inlining.total_inlined_bytecode_size());
  
  #if V8_ENABLE_WEBASSEMBLY
-@@ -3340,12 +3423,13 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
+@@ -1151,6 +1235,11 @@ struct TyperPhase {
+   DECL_PIPELINE_PHASE_CONSTANTS(Typer)
+ 
+   void Run(TFPipelineData* data, Zone* temp_zone, Typer* typer) {
++#ifdef TURBOLIGHT_HOST
++    if (TurbolightSites::current) {
++      SpecializeTurbolightIndices(data->jsgraph(), temp_zone);
++    }
++#endif
+     NodeVector roots(temp_zone);
+     data->jsgraph()->GetCachedNodes(&roots);
+ 
+@@ -3340,12 +3429,13 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
  namespace {
  
  template <typename Finalizer>
@@ -3138,7 +3151,7 @@ index 9c2d3510..d9525e3f 100644
    using ReturnType = std::invoke_result_t<Finalizer, turboshaft::Pipeline&,
                                            turboshaft::PipelineData&>;
    // Construct a pipeline for scheduling and code generation.
-@@ -3397,7 +3481,7 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
+@@ -3397,7 +3487,7 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
    }
  
    if (!GenerateCodeFromTurboshaftGraph(&linkage, turboshaft_pipeline, nullptr,
@@ -3147,7 +3160,7 @@ index 9c2d3510..d9525e3f 100644
      return ReturnType{};
    }
  
-@@ -3407,6 +3491,128 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
+@@ -3407,6 +3497,128 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
  
  }  // namespace
  
@@ -3276,7 +3289,7 @@ index 9c2d3510..d9525e3f 100644
  // static
  MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
      OptimizedCompilationInfo* info, Isolate* isolate,
-@@ -3415,7 +3621,7 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
+@@ -3415,7 +3627,7 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
  #if V8_ENABLE_WEBASSEMBLY
    DCHECK(!info->IsWasm() && !info->IsWasmBuiltin());
  #endif
@@ -3285,7 +3298,7 @@ index 9c2d3510..d9525e3f 100644
        info, isolate, call_descriptor, graph, options, schedule,
        [](turboshaft::Pipeline& turboshaft_pipeline, turboshaft::PipelineData&) {
          return turboshaft_pipeline.FinalizeCode();
-@@ -3430,7 +3636,7 @@ wasm::WasmCompilationResult Pipeline::GenerateWasmCodeForTesting(
+@@ -3430,7 +3642,7 @@ wasm::WasmCompilationResult Pipeline::GenerateWasmCodeForTesting(
      Schedule* schedule) {
    DCHECK(info->IsWasm());
    options.is_wasm = true;
@@ -7313,6 +7326,151 @@ index 00000000..f9b467cb
 +}  // namespace v8
 +
 +#endif  // V8_COMPILER_TURBOLIGHT_HINTS_H_
+diff --git a/src/compiler/turbolight-indices.h b/src/compiler/turbolight-indices.h
+new file mode 100644
+index 00000000..4aec38a6
+--- /dev/null
++++ b/src/compiler/turbolight-indices.h
+@@ -0,0 +1,139 @@
++#ifndef V8_COMPILER_TURBOLIGHT_INDICES_H_
++#define V8_COMPILER_TURBOLIGHT_INDICES_H_
++
++#include <cstdlib>
++#include <iostream>
++
++#include "src/compiler/all-nodes.h"
++#include "src/compiler/js-graph.h"
++#include "src/compiler/node-matchers.h"
++#include "src/compiler/node-properties.h"
++#include "src/compiler/simplified-operator.h"
++#include "src/compiler/turbofan-graph.h"
++#include "src/numbers/conversions-inl.h"
++
++namespace v8::internal::compiler {
++
++inline bool TurbolightIndexConstant(Node* node) {
++  NumberMatcher value(node);
++  return value.HasResolvedValue() && IsInt32Double(value.ResolvedValue());
++}
++
++inline bool SpecializeTurbolightCounter(JSGraph* jsgraph, Node* phi) {
++  if (phi->op()->ValueInputCount() != 2 ||
++      NodeProperties::GetControlInput(phi)->opcode() != IrOpcode::kLoop ||
++      !TurbolightIndexConstant(phi->InputAt(0))) return false;
++  Node* update = phi->InputAt(1);
++  if (update->InputCount() == 0 || update->InputAt(0) != phi) return false;
++  Node* stride;
++  switch (update->opcode()) {
++    case IrOpcode::kJSIncrement:
++    case IrOpcode::kJSDecrement:
++      stride = jsgraph->OneConstant();
++      break;
++    case IrOpcode::kJSAdd:
++    case IrOpcode::kJSSubtract:
++    case IrOpcode::kSpeculativeNumberAdd:
++    case IrOpcode::kSpeculativeNumberSubtract:
++      stride = update->InputAt(1);
++      if (!TurbolightIndexConstant(stride)) return false;
++      break;
++    default:
++      return false;
++  }
++  if (NodeProperties::IsExceptionalCall(update)) return false;
++  bool add = update->opcode() == IrOpcode::kJSIncrement ||
++             update->opcode() == IrOpcode::kJSAdd ||
++             update->opcode() == IrOpcode::kSpeculativeNumberAdd;
++  constexpr auto hint = NumberOperationHint::kSignedSmall;
++  auto* simplified = jsgraph->simplified();
++  const Operator* op = add ? simplified->SpeculativeSmallIntegerAdd(hint)
++                           : simplified->SpeculativeSmallIntegerSubtract(hint);
++  Node* control = NodeProperties::GetControlInput(update);
++  Node* step = jsgraph->graph()->NewNode(
++      op, phi, stride, NodeProperties::GetEffectInput(update), control);
++  NodeProperties::ReplaceUses(update, step, step, control);
++  update->Kill();
++  return true;
++}
++
++inline void SpecializeTurbolightIndices(JSGraph* jsgraph, Zone* zone) {
++  TFGraph* graph = jsgraph->graph();
++  AllNodes nodes(zone, graph);
++  NodeVector pending(zone);
++  for (Node* access : nodes.reachable) {
++    if (access->opcode() != IrOpcode::kLoadTypedElement &&
++        access->opcode() != IrOpcode::kStoreTypedElement) continue;
++    Node* index = access->InputAt(3);
++    if (index->opcode() == IrOpcode::kCheckBounds) {
++      pending.push_back(index->InputAt(0));
++    }
++  }
++  if (pending.empty()) return;
++
++  auto* simplified = jsgraph->simplified();
++  constexpr auto hint = NumberOperationHint::kSignedSmall;
++  BitVector demand(static_cast<int>(graph->NodeCount()), zone);
++  NodeVector indices(zone);
++  while (!pending.empty()) {
++    Node* node = pending.back();
++    pending.pop_back();
++    if (demand.Contains(node->id())) continue;
++    demand.Add(node->id());
++    switch (node->opcode()) {
++      case IrOpcode::kSpeculativeNumberAdd:
++      case IrOpcode::kSpeculativeNumberSubtract:
++      case IrOpcode::kSpeculativeNumberMultiply:
++        pending.push_back(node->InputAt(0));
++        pending.push_back(node->InputAt(1));
++        break;
++      case IrOpcode::kPhi:
++        indices.push_back(node);
++        break;
++      default:
++        break;
++    }
++  }
++
++  for (Node* phi : indices) {
++    if (SpecializeTurbolightCounter(jsgraph, phi)) pending.push_back(phi);
++  }
++  if (pending.empty()) return;
++  size_t counters = pending.size();
++  size_t arithmetic = 0;
++  while (!pending.empty()) {
++    Node* index = pending.back();
++    pending.pop_back();
++    for (Edge edge : index->use_edges()) {
++      Node* user = edge.from();
++      if (!NodeProperties::IsValueEdge(edge) || !nodes.IsLive(user) ||
++          !demand.Contains(user->id())) continue;
++      const Operator* op;
++      switch (user->opcode()) {
++        case IrOpcode::kSpeculativeNumberAdd:
++          op = simplified->SpeculativeSmallIntegerAdd(hint);
++          break;
++        case IrOpcode::kSpeculativeNumberSubtract:
++          op = simplified->SpeculativeSmallIntegerSubtract(hint);
++          break;
++        case IrOpcode::kSpeculativeNumberMultiply:
++          op = simplified->SpeculativeNumberMultiply(hint);
++          break;
++        default:
++          continue;
++      }
++      demand.Remove(user->id());
++      NodeProperties::ChangeOp(user, op);
++      pending.push_back(user);
++      ++arithmetic;
++    }
++  }
++  if (std::getenv("TURBOLIGHT_EXPLAIN")) {
++    std::cerr << "typed-index counters=" << counters
++              << " arithmetic=" << arithmetic << std::endl;
++  }
++}
++
++}
++
++#endif
 diff --git a/src/compiler/turbolight-install.cc b/src/compiler/turbolight-install.cc
 new file mode 100644
 index 00000000..c3dee22a
