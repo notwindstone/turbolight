@@ -719,14 +719,41 @@ position of the update. Representation selection must prove the narrowing
 or insert checks. Overflow and unexpected operands can therefore deoptimize
 at the original computation, without replaying preceding stores. This can
 retire the native entry even when a wider index calculation would succeed.
-Loop limits need not be integers. Neither profile assumes a fixed backing
-store or removes the existing typed-array guards. See the [measurements](benchmarks/optimization/RESULTS.md#checked-integer-indices).
+Loop limits need not be integers. This first pass retains the existing
+typed-array guards. See the [measurements](benchmarks/optimization/RESULTS.md#checked-integer-indices).
 
-**Next: native loop versioning.** Start with a loop that computes
-`out[i] = a[i] + b[i]` on fixed-length
-`Float64Array` views of ordinary, non-resizable buffers. Exclude calls that
-can run JS or invalidate the views. Keep the original loop for unsupported
-cases. Extend the analysis in this order.
+**Implemented: native scalar loop versioning.** After graph construction,
+before Turboshaft machine lowering and unrolling, the AOT host looks for
+small two-block loops with a single backedge. The header compares a
+nonnegative Word32 induction variable converted to Float64 against an
+invariant Float64 limit. Its start and positive step are integer constants.
+The body uses the counter directly for Float64 typed element accesses.
+The buffer, base, external pointer and checked bounds must already be
+loop-invariant SSA values. The pass neither reads new array metadata nor
+assumes a TypeScript prediction is true. It declines calls, other exits,
+unrecognized checks and operations outside a restricted set. Existing
+map and buffer validity guards remain in place.
+
+At the loop entry, possibly **after** TurboFan has peeled an iteration,
+convert the limit without deoptimizing and check that it round-trips
+through signed Int32. Require `0 <= limit <= INT32_MAX - (step - 1)` and
+`limit <= bound` for each distinct unsigned upper bound. On every body
+iteration, `0 <= i < limit` therefore implies both `i < bound` and
+`i + step <= INT32_MAX`, including the last update. A limit of negative
+zero compares like zero. No floating-point accumulator is narrowed.
+
+Turboshaft's `CloneSubGraph` builds two native paths with a common exit.
+The fast copy uses an integer comparison and plain Word32 addition and
+omits only the proven bounds deoptimizations. Both copies retain stack
+checks, frame states and the original order of loads, stores and arithmetic,
+including overlapping views. A failed guard enters the original loop at
+its current counter and accumulator, not the beginning of the function.
+That loop can still deoptimize on an actual out-of-bounds access.
+`--explain` reports `typed-loop step=1 bounds=3` for `array-add`; it counts
+distinct guarded limits, not dynamic executions. See [results and code size](benchmarks/optimization/RESULTS.md#native-scalar-loop-versioning).
+
+**Next:** extend the proof to affine indices, descending loops and nested
+loops. Keep unsupported cases on the original path.
 
 | Technique | Purpose in Turboshaft |
 | --- | --- |

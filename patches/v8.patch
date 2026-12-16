@@ -2979,7 +2979,7 @@ index dac06ff4..9e15426c 100644
                     IndirectHandle<String>::equal_to>
        created_strings_;
 diff --git a/src/compiler/pipeline.cc b/src/compiler/pipeline.cc
-index 9c2d3510..d16ef695 100644
+index 9c2d3510..6b7fcca8 100644
 --- a/src/compiler/pipeline.cc
 +++ b/src/compiler/pipeline.cc
 @@ -3,6 +3,11 @@
@@ -3003,7 +3003,17 @@ index 9c2d3510..d16ef695 100644
  #include "src/compiler/js-intrinsic-lowering.h"
  #include "src/compiler/js-native-context-specialization.h"
  #include "src/compiler/js-typed-lowering.h"
-@@ -489,7 +496,8 @@ TurbofanPipelineStatistics* CreatePipelineStatistics(
+@@ -88,6 +95,9 @@
+ #include "src/compiler/turboshaft/loop-unrolling-phase.h"
+ #include "src/compiler/turboshaft/phase.h"
+ #include "src/compiler/turboshaft/pipelines.h"
++#ifdef TURBOLIGHT_HOST
++#include "src/compiler/turbolight-loops.h"
++#endif
+ #include "src/compiler/turboshaft/simplify-tf-loops.h"
+ #include "src/compiler/turboshaft/tracing.h"
+ #include "src/compiler/turboshaft/zone-with-name.h"
+@@ -489,7 +499,8 @@ TurbofanPipelineStatistics* CreatePipelineStatistics(
  [[nodiscard]] bool GenerateCodeFromTurboshaftGraph(
      Linkage* linkage, turboshaft::Pipeline& turboshaft_pipeline,
      PipelineImpl* turbofan_pipeline = nullptr,
@@ -3013,7 +3023,7 @@ index 9c2d3510..d16ef695 100644
    turboshaft::PipelineData* turboshaft_data = turboshaft_pipeline.data();
    turboshaft_data->InitializeCodegenComponent(osr_helper);
    turboshaft::Pipeline::ClearComponentsOnFailureScope clear_on_failure(
-@@ -505,6 +513,17 @@ TurbofanPipelineStatistics* CreatePipelineStatistics(
+@@ -505,6 +516,17 @@ TurbofanPipelineStatistics* CreatePipelineStatistics(
            linkage->GetIncomingDescriptor())) {
      return false;
    }
@@ -3031,7 +3041,7 @@ index 9c2d3510..d16ef695 100644
    if (!turboshaft_pipeline.AssembleCode(linkage)) {
      return false;
    }
-@@ -769,7 +788,12 @@ PipelineCompilationJob::Status PipelineCompilationJob::PrepareJobImpl(
+@@ -769,7 +791,12 @@ PipelineCompilationJob::Status PipelineCompilationJob::PrepareJobImpl(
    }
    // TODO(victorgomes): We can remove this compilation option. This should
    // always be true.
@@ -3045,7 +3055,20 @@ index 9c2d3510..d16ef695 100644
    if (v8_flags.turbo_loop_peeling) {
      compilation_info()->set_loop_peeling();
    }
-@@ -1047,17 +1071,77 @@ struct InliningPhase {
+@@ -877,6 +904,12 @@ PipelineCompilationJob::Status PipelineCompilationJob::ExecuteJobImpl(
+       }
+     }
+ 
++#ifdef TURBOLIGHT_HOST
++    if (TurbolightSites::current &&
++        !turboshaft_pipeline.Run<turboshaft::TurbolightLoopsPhase>()) {
++      return FAILED;
++    }
++#endif
+     if (!turboshaft_pipeline.OptimizeTurboshaftGraph(state_->linkage)) {
+       return FAILED;
+     }
+@@ -1047,17 +1080,77 @@ struct InliningPhase {
  
      JSIntrinsicLowering intrinsic_lowering(&graph_reducer, data->jsgraph(),
                                             data->broker());
@@ -3123,7 +3146,7 @@ index 9c2d3510..d16ef695 100644
      info->set_inlined_bytecode_size(inlining.total_inlined_bytecode_size());
  
  #if V8_ENABLE_WEBASSEMBLY
-@@ -1151,6 +1235,11 @@ struct TyperPhase {
+@@ -1151,6 +1244,11 @@ struct TyperPhase {
    DECL_PIPELINE_PHASE_CONSTANTS(Typer)
  
    void Run(TFPipelineData* data, Zone* temp_zone, Typer* typer) {
@@ -3135,7 +3158,7 @@ index 9c2d3510..d16ef695 100644
      NodeVector roots(temp_zone);
      data->jsgraph()->GetCachedNodes(&roots);
  
-@@ -3340,12 +3429,13 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
+@@ -3340,12 +3438,13 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
  namespace {
  
  template <typename Finalizer>
@@ -3151,7 +3174,7 @@ index 9c2d3510..d16ef695 100644
    using ReturnType = std::invoke_result_t<Finalizer, turboshaft::Pipeline&,
                                            turboshaft::PipelineData&>;
    // Construct a pipeline for scheduling and code generation.
-@@ -3397,7 +3487,7 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
+@@ -3397,7 +3496,7 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
    }
  
    if (!GenerateCodeFromTurboshaftGraph(&linkage, turboshaft_pipeline, nullptr,
@@ -3160,7 +3183,7 @@ index 9c2d3510..d16ef695 100644
      return ReturnType{};
    }
  
-@@ -3407,6 +3497,128 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
+@@ -3407,6 +3506,128 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
  
  }  // namespace
  
@@ -3289,7 +3312,7 @@ index 9c2d3510..d16ef695 100644
  // static
  MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
      OptimizedCompilationInfo* info, Isolate* isolate,
-@@ -3415,7 +3627,7 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
+@@ -3415,7 +3636,7 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
  #if V8_ENABLE_WEBASSEMBLY
    DCHECK(!info->IsWasm() && !info->IsWasmBuiltin());
  #endif
@@ -3298,7 +3321,7 @@ index 9c2d3510..d16ef695 100644
        info, isolate, call_descriptor, graph, options, schedule,
        [](turboshaft::Pipeline& turboshaft_pipeline, turboshaft::PipelineData&) {
          return turboshaft_pipeline.FinalizeCode();
-@@ -3430,7 +3642,7 @@ wasm::WasmCompilationResult Pipeline::GenerateWasmCodeForTesting(
+@@ -3430,7 +3651,7 @@ wasm::WasmCompilationResult Pipeline::GenerateWasmCodeForTesting(
      Schedule* schedule) {
    DCHECK(info->IsWasm());
    options.is_wasm = true;
@@ -9065,6 +9088,231 @@ index 00000000..0dcf0e16
 +
 +}  // namespace v8::internal::compiler
 +#endif  // V8_COMPILER_TURBOLIGHT_LAYOUT_H_
+diff --git a/src/compiler/turbolight-loops.h b/src/compiler/turbolight-loops.h
+new file mode 100644
+index 00000000..ef8773fc
+--- /dev/null
++++ b/src/compiler/turbolight-loops.h
+@@ -0,0 +1,219 @@
++#ifndef V8_COMPILER_TURBOLIGHT_LOOPS_H_
++#define V8_COMPILER_TURBOLIGHT_LOOPS_H_
++
++#include <algorithm>
++#include <cstdlib>
++#include <iostream>
++#include <vector>
++
++#include "src/compiler/turboshaft/copying-phase.h"
++#include "src/compiler/turboshaft/loop-finder.h"
++#include "src/compiler/turboshaft/phase.h"
++
++namespace v8::internal::compiler::turboshaft {
++
++struct TurbolightLoopPlan {
++  static constexpr int kMaxLoopSize = 128;
++  OpIndex counter;
++  OpIndex update;
++  OpIndex comparison;
++  OpIndex limit;
++  uint32_t step = 0;
++  std::vector<OpIndex> bounds;
++  std::vector<OpIndex> proven_checks;
++
++  bool Analyze(const Graph& graph, const Block* header, const Block* body) {
++    if (header->PredecessorCount() != 2 ||
++        header->OpCountUpperBound() + body->OpCountUpperBound() > kMaxLoopSize) {
++      return false;
++    }
++    auto* branch = header->LastOperation(graph).TryCast<BranchOp>();
++    auto* back = body->LastOperation(graph).TryCast<GotoOp>();
++    if (!branch || branch->if_true != body || !back || !back->is_backedge ||
++        back->destination != header || body->PredecessorCount() != 1) return false;
++    auto invariant = [&](OpIndex value) {
++      return !header->Contains(value) && !body->Contains(value);
++    };
++    comparison = branch->condition();
++    auto* test = graph.Get(comparison).TryCast<ComparisonOp>();
++    if (!test || !header->Contains(comparison) ||
++        test->kind != ComparisonOp::Kind::kSignedLessThan ||
++        test->rep != RegisterRepresentation::Float64()) return false;
++    limit = test->right();
++    if (!invariant(limit)) return false;
++    auto* cast = graph.Get(test->left()).TryCast<ChangeOp>();
++    if (!cast || cast->kind != ChangeOp::Kind::kSignedToFloat ||
++        cast->from != RegisterRepresentation::Word32()) return false;
++    counter = cast->input();
++    auto* phi = graph.Get(counter).TryCast<PhiOp>();
++    if (!phi || !header->Contains(counter) || phi->input_count != 2 ||
++        phi->rep != RegisterRepresentation::Word32()) return false;
++    auto* start = graph.Get(phi->input(0)).TryCast<ConstantOp>();
++    if (!start || start->kind != ConstantOp::Kind::kWord32 ||
++        start->word32() > INT32_MAX) return false;
++    update = phi->back_edge();
++    auto* add = graph.Get(update).TryCast<WordBinopDeoptOnOverflowOp>();
++    if (!add || !body->Contains(update) ||
++        add->kind != WordBinopDeoptOnOverflowOp::Kind::kSignedAdd ||
++        add->rep != WordRepresentation::Word32()) return false;
++    auto is_index = [&](OpIndex value) {
++      auto* extend = graph.Get(value).TryCast<ChangeOp>();
++      return extend && extend->kind == ChangeOp::Kind::kZeroExtend &&
++             extend->input() == counter;
++    };
++    if (add->input(0) != counter) {
++      auto* narrow = graph.Get(add->input(0)).TryCast<ChangeOp>();
++      if (!narrow || narrow->kind != ChangeOp::Kind::kTruncate ||
++          !is_index(narrow->input())) return false;
++    }
++    auto* stride = graph.Get(add->input(1)).TryCast<ConstantOp>();
++    if (!stride || stride->kind != ConstantOp::Kind::kWord32) return false;
++    step = stride->word32();
++    if (!step || step > INT32_MAX) return false;
++
++    int accesses = 0;
++    for (const Block* block : {header, body}) {
++      for (OpIndex id : graph.OperationIndices(*block)) {
++        const Operation& op = graph.Get(id);
++        switch (op.opcode) {
++          case Opcode::kPhi:
++          case Opcode::kFrameState:
++          case Opcode::kJSStackCheck:
++          case Opcode::kConstant:
++          case Opcode::kComparison:
++          case Opcode::kChange:
++          case Opcode::kFloatBinop:
++          case Opcode::kWordBinop:
++          case Opcode::kBranch:
++          case Opcode::kGoto:
++            break;
++          case Opcode::kWordBinopDeoptOnOverflow:
++            if (id != update) return false;
++            break;
++          case Opcode::kDeoptimizeIf: {
++            const auto& check = op.Cast<DeoptimizeIfOp>();
++            auto* bound = graph.Get(check.condition()).TryCast<ComparisonOp>();
++            if (block != body || !check.negated || !bound ||
++                bound->kind != ComparisonOp::Kind::kUnsignedLessThan ||
++                bound->rep != RegisterRepresentation::Word64() ||
++                !is_index(bound->left()) || !invariant(bound->right())) return false;
++            if (std::find(bounds.begin(), bounds.end(), bound->right()) == bounds.end()) {
++              bounds.push_back(bound->right());
++            }
++            proven_checks.push_back(id);
++            break;
++          }
++          case Opcode::kLoadTypedElement:
++          case Opcode::kStoreTypedElement: {
++            auto type = op.Is<LoadTypedElementOp>()
++                            ? op.Cast<LoadTypedElementOp>().array_type
++                            : op.Cast<StoreTypedElementOp>().array_type;
++            if (type != kExternalFloat64Array || block != body ||
++                !is_index(op.input(3)) || !invariant(op.input(0)) ||
++                !invariant(op.input(1)) || !invariant(op.input(2))) return false;
++            ++accesses;
++            break;
++          }
++          default: return false;
++        }
++      }
++    }
++    return accesses > 0 && !bounds.empty();
++  }
++};
++
++#include "src/compiler/turboshaft/define-assembler-macros.inc"
++
++template <class Next>
++class TurbolightLoopReducer : public Next {
++ public:
++  TURBOSHAFT_REDUCER_BOILERPLATE(TurbolightLoop)
++
++  V<None> REDUCE_INPUT_GRAPH(Goto)(V<None> id, const GotoOp& jump) {
++    const Block* header = jump.destination;
++    if (jump.is_backedge || !header->IsLoop()) {
++      return Next::ReduceInputGraphGoto(id, jump);
++    }
++    auto info = finder_.GetLoopInfo(header);
++    TurbolightLoopPlan plan;
++    if (info.has_inner_loops || info.block_count != 2 ||
++        !__ CanCreateNVariables(2 * info.op_count) ||
++        !plan.Analyze(__ input_graph(), header, info.end)) {
++      return Next::ReduceInputGraphGoto(id, jump);
++    }
++    V<Float64> limit = __ MapToNewGraph(plan.limit);
++    limit32_ = __ TruncateWord64ToWord32(
++        __ TruncateFloat64ToInt64OverflowToMin(limit));
++    V<Word32> eligible = __ Float64Equal(__ ChangeInt32ToFloat64(limit32_), limit);
++    eligible = __ Word32BitwiseAnd(eligible, __ Uint32LessThanOrEqual(
++        limit32_, INT32_MAX - (plan.step - 1)));
++    auto wide = __ ChangeUint32ToUint64(limit32_);
++    for (OpIndex bound : plan.bounds) {
++      eligible = __ Word32BitwiseAnd(eligible, __ Uint64LessThanOrEqual(
++          wide, __ MapToNewGraph(bound)));
++    }
++    auto blocks = finder_.GetLoopBody(header);
++    IF (LIKELY(eligible)) {
++      fast_ = &plan;
++      __ CloneSubGraph(blocks, true);
++      fast_ = nullptr;
++    } ELSE {
++      __ CloneSubGraph(blocks, true);
++    }
++    if (std::getenv("TURBOLIGHT_EXPLAIN")) {
++      std::cerr << "typed-loop step=" << plan.step << " bounds="
++                << plan.bounds.size() << std::endl;
++    }
++    return {};
++  }
++
++  OpIndex REDUCE_INPUT_GRAPH(Comparison)(OpIndex id, const ComparisonOp& op) {
++    if (fast_ && id == fast_->comparison) {
++      return __ Int32LessThan(__ MapToNewGraph(fast_->counter), limit32_);
++    }
++    return Next::ReduceInputGraphComparison(id, op);
++  }
++
++  OpIndex REDUCE_INPUT_GRAPH(WordBinopDeoptOnOverflow)(
++      OpIndex id, const WordBinopDeoptOnOverflowOp& op) {
++    if (fast_ && id == fast_->update) {
++      return __ Word32Add(__ MapToNewGraph(fast_->counter), fast_->step);
++    }
++    return Next::ReduceInputGraphWordBinopDeoptOnOverflow(id, op);
++  }
++
++  V<None> REDUCE_INPUT_GRAPH(DeoptimizeIf)(OpIndex id, const DeoptimizeIfOp& op) {
++    if (fast_) {
++      const auto& checks = fast_->proven_checks;
++      if (std::find(checks.begin(), checks.end(), id) != checks.end()) return {};
++    }
++    return Next::ReduceInputGraphDeoptimizeIf(id, op);
++  }
++
++ private:
++  LoopFinder finder_{__ phase_zone(), &__ input_graph(), LoopFinder::Config{}};
++  const TurbolightLoopPlan* fast_ = nullptr;
++  V<Word32> limit32_;
++};
++
++#include "src/compiler/turboshaft/undef-assembler-macros.inc"
++
++struct TurbolightLoopsPhase {
++  DECL_TURBOSHAFT_PHASE_CONSTANTS_IMPL(TurbolightLoops, TurboshaftLoopOptimization,
++                                       "TurbolightLoops")
++  void Run(PipelineData* data, Zone* zone) {
++    const Graph& graph = data->graph();
++    for (const Block& header : graph.blocks()) {
++      if (!header.IsLoop()) continue;
++      const Block* body = header.LastPredecessor();
++      if (TurbolightLoopPlan().Analyze(graph, &header, body)) {
++        CopyingPhase<TurbolightLoopReducer>::Run(data, zone);
++        return;
++      }
++    }
++  }
++};
++
++}
++
++#endif
 diff --git a/src/compiler/turbolight-module.h b/src/compiler/turbolight-module.h
 new file mode 100644
 index 00000000..e0645e5d

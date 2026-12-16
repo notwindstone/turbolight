@@ -1502,6 +1502,48 @@ test("typed-array element accesses and extended numeric ops stay native and hand
   assert.equal(result.stdout, expected);
 });
 
+test("versioned loops keep fractional limits native and resume after earlier stores", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    const output = new Float64Array(8);
+    const input = new Float64Array(4);
+    export function run(limit: number, divisor: number) {
+      const end = limit / divisor;
+      let total = 0;
+      for (let index = 0; index < end; ++index) {
+        output[index] = output[index] + 1;
+        total += input[index];
+      }
+      return total + output[0] + output[3] * 10 + output[4] * 100;
+    }
+  `, "--module", "run", ["--explain"]);
+  assert.match(diagnostics, /typed-loop step=1 bounds=2/);
+  const result = run("[4,1]", "[5,2]", "[0,0]", "[-1,1]", "[4,1]", "[5,1]", "[0,1]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "11\n12\n12\n12\n23\nNaN\n134\n");
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(match => match[1]),
+    ["1", "1", "1", "1", "1", "0", "0"]);
+});
+
+test("versioned loop limits cannot wrap into a shorter integer trip count", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    const values = new Float64Array(4);
+    export function run(limit: number) {
+      let index = 0;
+      for (; index < limit; index += 1048576) {
+        values[index] = values[index] + 1;
+      }
+      return index + values[0];
+    }
+  `, "--module", "run", ["--explain"]);
+  assert.match(diagnostics, /typed-loop step=1048576 bounds=1/);
+  for (const limit of [2147483647, 2147483648, 4294967297]) {
+    const result = Math.ceil(limit / 1048576) * 1048576;
+    const calls = run("[4]", `[${limit}]`, "[0]");
+    assert.equal(calls.status, 0, calls.stderr);
+    assert.equal(calls.stdout, `1048577\n${result + 2}\n2\n`);
+  }
+});
+
 test("checked index overflow resumes after the completed store", t => {
   const { run, diagnostics } = compileFixture(t, `
     export function run(limit: number) {
@@ -1514,6 +1556,7 @@ test("checked index overflow resumes after the completed store", t => {
     }
   `, "--module", "run", ["--explain"]);
   assert.match(diagnostics, /typed-index counters=1 arithmetic=1/);
+  assert.doesNotMatch(diagnostics, /typed-loop/);
   const result = run("[2147483647]", "[2147483649]");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "2147483657\n2147484759\n");

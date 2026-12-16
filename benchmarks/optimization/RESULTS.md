@@ -4,6 +4,46 @@ For the seven-round baseline at `9538dd4`, including typed-array kernels
 and a recursive depth sweep, see [Performance diagnostics](BASELINE.md).
 The historical experiments below use earlier compiler revisions.
 
+## Native scalar loop versioning
+
+Controlled comparison on 16 December 2026 against `b11420a`, Linux x64,
+AMD Ryzen 9 5950X, same pinned V8, Node.js 26.15.0, Bun 1.4.5 and Go 1.26.8.
+Run on each build:
+
+```sh
+python3 benchmarks/optimization/run.py array-add array-fill array-sum array-dot array-stride array-reuse arrays matrix --rounds 7
+```
+
+Milliseconds, seven-process medians. First is the smaller first call on
+Turbolight. Other columns are steady state; Go, Node and Bun are from the
+candidate run. Each engine must match the results and output checksums.
+
+| Workload | First, before → after | Before | After | Go | Node | Bun |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| array-add | 0.163 → 0.178 | 0.256 | 0.111 | 0.306 | 0.135 | 0.208 |
+| array-fill | 0.141 → 0.128 | 0.136 | 0.093 | 0.123 | 0.116 | 0.186 |
+| array-sum | 0.025 → 0.024 | 0.180 | 0.178 | 0.177 | 0.408 | 0.181 |
+| array-dot | 0.033 → 0.029 | 0.188 | 0.179 | 0.194 | 0.959 | 0.186 |
+| array-stride | 0.012 → 0.013 | 0.029 | 0.031 | 0.032 | 0.040 | 0.036 |
+| array-reuse | 0.156 → 0.162 | 0.333 | 0.276 | 0.317 | 0.309 | 0.377 |
+| arrays | 0.230 → 0.216 | 1.282 | 1.241 | 0.529 | 1.279 | 0.446 |
+| matrix | 0.089 → 0.099 | 0.335 | 0.339 | 0.213 | 0.422 | 0.734 |
+
+`array-add` saved 57% of steady time, `array-fill` 32% and `array-reuse`
+17%. The first call did not consistently improve. Ordered sum barely
+changed; stride and matrix were slightly slower. Only a direct-index loop
+in `matrix` qualified, not its nested multiply. Fresh allocation and first
+writes remain separate costs.
+
+Disassembly of `array-add` shows the fast path unrolled four times with
+scalar loads, additions, stores and integer loop comparisons. There are no
+per-element bounds or overflow branches in that path. The original loop
+remains in the same function. The cost in entry instruction bytes was
+2,456 → 2,772 for `array-add`, 2,036 → 2,364 for `array-fill`, 928 → 1,308
+for `array-sum` and 1,528 → 2,224 for `array-reuse` (two versioned loops).
+The size cost for little gain on reductions warrants a profitability check
+before extending versioning to larger bodies.
+
 ## Reusable private regions
 
 Controlled comparison on 16 December 2026, Linux x64, AMD Ryzen 9 5950X.

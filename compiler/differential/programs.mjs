@@ -233,6 +233,44 @@ const fixtures = [
     })),
   },
   {
+    name: "versioned-overlap",
+    marker: "typed-loop step=1",
+    source: `const buffer = new ArrayBuffer(72);
+    const input = new Float64Array(buffer, 0, 8);
+    const output = new Float64Array(buffer, 8, 8);
+    export function run(limit: number, delta: number) {
+      input[0] = delta;
+      let total = 0;
+      for (let index = 0; index < limit; ++index) {
+        output[index] = input[index] + delta;
+        total += output[index];
+      }
+      return observe(total, output[0], output[3], output[7]);
+    }`,
+    batches: [
+      { calls: ["[8,1]", "[3.5,-2]", "[7,0.25]", "[0,1]", "[-1,-0]", "[1,2]"], nativePrefix: 6 },
+      ...independent(["[9,1]", "[8.1,-3]", '["4",1]', '[4,"2"]']),
+    ],
+  },
+  {
+    name: "versioned-stride",
+    marker: "typed-loop step=3",
+    source: `const values = new Float64Array(11);
+    export function run(limit: number, delta: number) {
+      let index = 1;
+      let total = 0;
+      for (; index < limit; index += 3) {
+        values[index] += delta;
+        total += values[index];
+      }
+      return observe(index, total, values[1], values[4], values[7], values[10]);
+    }`,
+    batches: [
+      { calls: ["[11,1]", "[12,2]", "[7.25,-3]", "[4,0.5]", "[1,0]"], nativePrefix: 5 },
+      ...independent(["[14,2]", "[13.1,-2]", "[0,-0]"]),
+    ],
+  },
+  {
     name: "typed-indices",
     marker: "typed-index counters=3",
     source: `export function run(limit: number, stride: number) {
