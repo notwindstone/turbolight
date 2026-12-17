@@ -11846,6 +11846,47 @@ index 383a92a9..3c79a2cb 100644
  
      // Store String.prototype's map again in case it has been changed by
      // experimental natives.
+diff --git a/src/logging/log.cc b/src/logging/log.cc
+index c26c83b2..7a73eb2a 100644
+--- a/src/logging/log.cc
++++ b/src/logging/log.cc
+@@ -2430,15 +2430,23 @@ bool V8FileLogger::SetUp(Isolate* isolate) {
+         std::make_unique<LowLevelLogger>(isolate, log_file_name.str().c_str());
+     CHECK(logger()->AddListener(ll_logger_.get()));
+   }
++#ifndef TURBOLIGHT_RUNTIME
++  // tlrun has no sampling profiler. Constructing even an idle Ticker
++  // pre-calibrates Abseil's cycle clock for signal-based sampling.
+   ticker_ = std::make_unique<Ticker>(isolate, v8_flags.prof_sampling_interval);
++#endif
+   if (v8_flags.log) UpdateIsLogging(true);
+   timer_.Start();
++#ifdef TURBOLIGHT_RUNTIME
++  CHECK(!v8_flags.prof_cpp);
++#else
+   if (v8_flags.prof_cpp) {
+     CHECK(v8_flags.log);
+     CHECK(is_logging());
+     profiler_ = std::make_unique<Profiler>(isolate);
+     profiler_->Engage();
+   }
++#endif
+   if (is_logging_) {
+     CHECK(logger()->AddListener(this));
+   }
+@@ -2533,10 +2541,12 @@ std::string V8FileLogger::file_name() const {
+ }
+ 
+ void V8FileLogger::StopProfilerThread() {
++#ifndef TURBOLIGHT_RUNTIME
+   if (profiler_ != nullptr) {
+     profiler_->Disengage();
+     profiler_.reset();
+   }
++#endif
+ }
+ 
+ FILE* V8FileLogger::TearDownAndGetLogFile() {
 diff --git a/src/objects/js-function.cc b/src/objects/js-function.cc
 index ccd150eb..bc553dca 100644
 --- a/src/objects/js-function.cc

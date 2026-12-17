@@ -18,6 +18,7 @@ NODE = ROOT / "tools/node-v26.15.0-linux-x64/bin/node"
 BUN = ROOT / "tools/bun-linux-x64/bun"
 RUNNER = ROOT / "v8/out/x64.release/runtime/dist/tlrun"
 PLAIN = RUNNER.parent.parent / "tlrun-plain"
+EXTRA_RUNNERS = {}
 D8 = ROOT / "v8/out/x64.release/d8"
 DRIVER = ROOT / "compiler/compile.mjs"
 INLINE_COUNTS = {"numeric": 0, "trees": 2, "arrays": 0, "maps": 0, "matrix": 0,
@@ -95,10 +96,15 @@ def build_scriptc(name, directory):
                 deploy_bytes=(directory / "scriptc-bench").stat().st_size)
 
 
+def deployment_bytes(runner):
+    files = ("snapshot_frozen.bin", "snapshot_blob.bin", "icudtl.dat")
+    return runner.stat().st_size + sum((runner.parent / f).stat().st_size for f in files)
+
+
 def build(name, directory, include_d8):
     source = ROOT / "benchmarks" / ("trees" if name == "trees-depth" else name)
     artifacts = {}
-    runtime = sum(p.stat().st_size for p in RUNNER.parent.iterdir() if p.is_file())
+    runtime = deployment_bytes(RUNNER)
     for label, flags in CONFIGS.items():
         if label == "no-unboxed" and name != "trees-depth":
             continue
@@ -143,8 +149,9 @@ def build(name, directory, include_d8):
 
 
 def command_for(directory, label, calls, probe=False):
-    if label in CONFIGS or label == "plain":
-        runner, image = (PLAIN, "default") if label == "plain" else (RUNNER, label)
+    if label in CONFIGS or label in EXTRA_RUNNERS:
+        runner = EXTRA_RUNNERS.get(label, RUNNER)
+        image = "default" if label in EXTRA_RUNNERS else label
         command = [runner, "--trace", directory / image / "app.tli", *map(json.dumps, calls)]
     elif label.startswith("Go"):
         command = [directory / label]
@@ -166,7 +173,11 @@ def invoke(name, directory, label, calls, probe=False):
     proc = execute(directory.parent / "measure", *command)
     stats = re.search(r"wall_ns=(\d+) peak_kib=(\d+) minor_faults=(\d+)", proc.stderr)
     record = dict(wall_ms=int(stats[1]) / 1e6, peak_kib=int(stats[2]), minor_faults=int(stats[3]))
-    if label in CONFIGS or label == "plain":
+    if label in CONFIGS or label in EXTRA_RUNNERS:
+        initialization = re.search(r"isolate_context_us=(\d+)", proc.stderr)
+        if not initialization:
+            raise RuntimeError(f"Missing isolate_context_us in trace for {name}/{label}")
+        record["isolate_context_us"] = int(initialization[1])
         expected = 0 if label in ("ordinary", "private") else INLINE_COUNTS.get(name, 1)
         times = [int(x) / 1e6 for x in re.findall(
             r"call_ns=(\d+) native=1 feedback=0 unchanged=1", proc.stderr)]
@@ -274,6 +285,8 @@ if __name__ == "__main__":
     parser.add_argument("--d8", action="store_true", help="Include the checkout's V8 shell")
     parser.add_argument("--compare-layout", action="store_true",
                         help="Also run the default image with runtime/tlrun-plain")
+    parser.add_argument("--previous-runner", type=Path,
+                        help="Also run the default image with a saved compatible tlrun and its runtime data")
     parser.add_argument("--previous-host", type=Path,
                         help="Also compile with a saved tlcompile compatible with this frontend and runtime")
     parser.add_argument("--private-buffers", action="store_true", help="Compare default with private buffers disabled")
@@ -308,10 +321,15 @@ if __name__ == "__main__":
                     digest.update(chunk)
             versions[f"{key}_host_sha256"] = digest.hexdigest()
     if args.compare_layout:
-        if not os.access(PLAIN, os.X_OK):
-            parser.error("Build runtime/tlrun-plain with scripts/build_runtime.py first")
-        for key, runner in [("plain", PLAIN), ("default", RUNNER)]:
-            versions[f"{key}_runner_sha256"] = hashlib.sha256(runner.read_bytes()).hexdigest()
+        EXTRA_RUNNERS["plain"] = PLAIN
+    if args.previous_runner:
+        EXTRA_RUNNERS["old-runner"] = args.previous_runner.resolve()
+    if EXTRA_RUNNERS:
+        for key, runner in {"default": RUNNER, **EXTRA_RUNNERS}.items():
+            if not runner.is_file() or not os.access(runner, os.X_OK):
+                parser.error(f"Missing executable for {key}: {runner}")
+            prefix = "previous" if key == "old-runner" else key
+            versions[f"{prefix}_runner_sha256"] = hashlib.sha256(runner.read_bytes()).hexdigest()
     if args.scriptc:
         versions["scriptc"] = execute("scriptc", "--version").stdout.strip()
     if args.d8:
@@ -330,12 +348,9 @@ if __name__ == "__main__":
             directory = base / name
             directory.mkdir()
             builds = build(name, directory, args.d8)
-            if args.compare_layout:
-                # The exact same image and runtime data files are used by both links.
-                default = builds["default"]
-                builds["plain"] = dict(image_bytes=default["image_bytes"],
-                                       deploy_bytes=default["deploy_bytes"] - RUNNER.stat().st_size
-                                       + PLAIN.stat().st_size)
+            for label, runner in EXTRA_RUNNERS.items():
+                size = builds["default"]["image_bytes"]
+                builds[label] = dict(image_bytes=size, deploy_bytes=deployment_bytes(runner) + size)
             skipped = {}
             if args.scriptc:
                 try:

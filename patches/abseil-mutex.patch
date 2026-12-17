@@ -1,0 +1,34 @@
+--- a/absl/synchronization/mutex.cc
++++ b/absl/synchronization/mutex.cc
+@@ -981,11 +981,15 @@
+ #ifdef ABSL_HAVE_PTHREAD_GETSCHEDPARAM
+   if ((flags & kMuIsFer) == 0) {
+     assert(s == Synch_GetPerThread());
+-    int64_t now_cycles = CycleClock::Now();
+-    if (s->next_priority_read_cycles < now_cycles) {
+-      // Every so often, update our idea of the thread's priority.
+-      // pthread_getschedparam() is 5% of the block/wakeup time;
+-      // CycleClock::Now() is 0.5%.
++    // This is the only production reader/writer of the deadline after
++    // zero-initialization. Keep the existing field and ABI, but use monotonic
++    // nanoseconds to avoid calibrating CycleClock while enqueueing a waiter.
++    constexpr int64_t kNsPerSecond = 1000000000;
++    timespec now;
++    const bool have_time = clock_gettime(CLOCK_MONOTONIC, &now) == 0;
++    const int64_t now_ns =
++        have_time ? now.tv_sec * kNsPerSecond + now.tv_nsec : 0;
++    if (!have_time || s->next_priority_read_cycles <= now_ns) {
+       int policy;
+       struct sched_param param;
+       const int err = pthread_getschedparam(pthread_self(), &policy, &param);
+@@ -993,8 +997,8 @@
+         ABSL_RAW_LOG(ERROR, "pthread_getschedparam failed: %d", err);
+       } else {
+         s->priority = param.sched_priority;
+-        s->next_priority_read_cycles =
+-            now_cycles + static_cast<int64_t>(CycleClock::Frequency());
++        // If the clock failed, retry on the next enqueue.
++        s->next_priority_read_cycles = have_time ? now_ns + kNsPerSecond : 0;
+       }
+     }
+   }

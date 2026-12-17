@@ -62,6 +62,7 @@ Other build failures and mismatched results stop the run.
 | private | Turbolight with `--no-inline`. Helpers can receive separate field values. |
 | default | Turbolight with its usual optimizations, including inlining |
 | plain | `--compare-layout` runs the default image with the unordered deployment executable. |
+| old-runner | `--previous-runner PATH` runs the same default image with a saved compatible `tlrun`. |
 | previous | `--previous-host PATH` adds a saved `tlcompile` with default options. |
 | managed-buffers | Added by `--private-buffers`: compile with `--no-private-buffers` to compare with the enabled default in the same run. |
 | zeroed-buffers | Also added by `--private-buffers`: use `--keep-buffer-zeroing` to isolate the benefit of omitting initialization. |
@@ -85,6 +86,24 @@ functions. The compiler can add private functions. The runner checks the private
 call diagnostics and the number of functions that TurboFan inlines.
 The initializer and entry must run in native code. The entry must retain
 its original bytecode and have no feedback vector.
+
+### Comparing runtime revisions
+
+Before changing the runtime, copy the entire `runtime/dist` directory
+to a fresh location. Build the new runtime and pass the saved executable
+to the runner. Both versions must accept the same application image and
+trace format. The JSON records binary hashes and each timed process's
+`isolate_context_us`. This interval covers creation of the isolate and
+context. The separate `startup_ms` includes the whole one-call process.
+
+```sh
+saved=$(mktemp -d)
+cp -r v8/out/x64.release/runtime/dist "$saved/"
+# Apply the runtime changes and rebuild.
+python3 scripts/build_runtime.py
+python3 benchmarks/optimization/run.py trees arrays maps matrix numeric \
+  --previous-runner "$saved/dist/tlrun" --rounds 7 --json /tmp/runtime.json
+```
 
 ### Comparing runtime layouts
 

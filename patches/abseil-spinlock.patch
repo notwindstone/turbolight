@@ -1,0 +1,64 @@
+--- a/absl/base/internal/spinlock.cc
++++ b/absl/base/internal/spinlock.cc
+@@ -13,6 +13,8 @@
+ // limitations under the License.
+ 
+ #include "absl/base/internal/spinlock.h"
++
++#include <time.h>
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -116,8 +118,6 @@
+ static constexpr int kProbeIterations = 4096;
+ static constexpr int kProbeReadings = 4;
+ 
+-static constexpr double kNanosecondsPerSecond = 1e9;
+-
+ // Spins up to `iterations` times until `kSpinLockHeld` clears, returning the
+ // last value read. Noinline so ProbeSpinLockLoop() times the same loop.
+ ABSL_ATTRIBUTE_NOINLINE uint32_t SpinLock::SpinLockLoop(
+@@ -140,29 +140,28 @@
+ 
+ // Minimum spin count on multi-CPU hosts, also used if calibration fails.
+ static constexpr int kMinSpinIterations = 500;
+-// Maximum spin count, which bounds the spin if CycleClock::Frequency() is
+-// wrong.
++// Bound the spin even if the clock resolution is poor.
+ static constexpr int kMaxSpinIterations = 12000;
+ 
+ int CalibrateSpinIterations(void (*absl_nonnull probe_fn)(int iterations),
+                             int64_t target_ns) {
+-  // Keep the fastest of a few readings to filter out preemption.
+-  int64_t min_cycles = 0;
++  // Time the probe directly in nanoseconds. Asking for CycleClock::Frequency()
++  // can sleep for several milliseconds on first contention on Linux x64.
++  int64_t min_ns = 0;
+   for (int reading = 0; reading < kProbeReadings; ++reading) {
+-    const int64_t start = CycleClock::Now();
++    timespec start, end;
++    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) return kMinSpinIterations;
+     probe_fn(kProbeIterations);
+-    const int64_t elapsed = CycleClock::Now() - start;
+-    if (elapsed > 0 && (min_cycles == 0 || elapsed < min_cycles)) {
+-      min_cycles = elapsed;
++    if (clock_gettime(CLOCK_MONOTONIC, &end) != 0) return kMinSpinIterations;
++    const int64_t elapsed_ns =
++        (end.tv_sec - start.tv_sec) * 1000000000LL + end.tv_nsec - start.tv_nsec;
++    if (elapsed_ns > 0 && (min_ns == 0 || elapsed_ns < min_ns)) {
++      min_ns = elapsed_ns;
+     }
+   }
+-  if (min_cycles <= 0) {
+-    // CycleClock failed to advance across all readings.
+-    return kMinSpinIterations;
+-  }
+-  const double iterations = target_ns / kNanosecondsPerSecond *
+-                            CycleClock::Frequency() * kProbeIterations /
+-                            static_cast<double>(min_cycles);
++  if (min_ns == 0) return kMinSpinIterations;
++  const double iterations =
++      static_cast<double>(target_ns) * kProbeIterations / min_ns;
+   return static_cast<int>(
+       std::clamp<double>(iterations, kMinSpinIterations, kMaxSpinIterations));
+ }

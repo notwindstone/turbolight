@@ -43,10 +43,28 @@ def compile_object(template, name, source=None, extra=()):
 
 
 overrides = {}
-for name in ("isolate", "compiler", "runtime-compiler", "runtime-test", "baseline", "stack-guard",
+for name in ("isolate", "log", "compiler", "runtime-compiler", "runtime-test", "baseline", "stack-guard",
              "code-serializer", "js-function", "deoptimizer", "regexp", "wasm-js"):
     obj = base + name + ".o"
     overrides[obj] = compile_object(obj, name)
+
+
+def override_abseil(component, source):
+    # Abseil is a separate DEPS checkout. Patch only the runner's private
+    # copies so d8, tlcompile and the snapshot generators use stock objects.
+    name = Path(source).stem
+    obj = f"obj/third_party/abseil-cpp/absl/{component}/{component}/{name}.o"
+    original = "../../third_party/abseil-cpp/absl/" + source
+    patch = f"../../../patches/abseil-{name}.patch"
+    private = f"runtime/{name}.cc"
+    edge(private, [original, patch],
+         ["patch", "--force", "--fuzz=0", "--reject-file=-", "-o", private, original, patch])
+    overrides[obj] = compile_object(obj, name, private)
+
+
+override_abseil("base", "base/internal/spinlock.cc")
+override_abseil("synchronization", "synchronization/mutex.cc")
+
 csa = "obj/v8_initializers/code-stub-assembler.o"
 generator = compile_object(csa, "code-stub-assembler")
 

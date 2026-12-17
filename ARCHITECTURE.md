@@ -1610,6 +1610,30 @@ The runner drains V8 microtasks for Promise results before printing the
 fulfilled value or reporting rejection. A still-pending Promise is an error.
 There is no host event loop, timer service or module resolver.
 
+### Isolate startup
+
+The deployment build omits the V8 file logger's sampling ticker and C++
+profiler. Constructing even an idle ticker calls Abseil's
+`NominalCPUFrequency()` before signal sampling can begin. On Linux x64
+without a kernel-provided TSC frequency, calibration can sleep for several
+milliseconds. The host retains the sampler's protection against repeated
+signal interruptions during calibration. The runner's own `--trace`
+measurements use a separate monotonic clock.
+
+Abseil can also request the frequency on first lock contention. The
+[deployment patch](patches/abseil-spinlock.patch) measures the existing
+spin probes directly with `CLOCK_MONOTONIC`. It keeps the fastest positive
+duration across four readings, the 500–12,000 iteration bounds and the
+minimum fallback on clock failure or no progress.
+
+The [mutex patch](patches/abseil-mutex.patch) uses the same clock for
+the one-second thread priority cache. Otherwise the first queued waiter
+can trigger frequency calibration during garbage collection. The existing
+per-thread deadline field holds monotonic nanoseconds in the runner.
+If the clock fails, the waiter queries its priority and retries the clock
+on the next enqueue. Scheduling policy and cycle-based wait counters
+are unchanged.
+
 ### Startup code layout
 
 LLD uses [runtime/tlrun.order](runtime/tlrun.order) to place functions
@@ -1816,6 +1840,13 @@ toolchains and build outputs are excluded. On a clean checkout of that V8
 revision, apply the patch once with `git -C v8 apply ../patches/v8.patch`.
 After syncing dependencies, use [the GN settings](scripts/args.gn) for
 `v8/out/x64.release`, generate the build with GN and build d8 with Ninja.
+The deployment build requires GNU `patch`. Abseil is a separate dependency
+pinned by V8's DEPS. The runtime build patches private copies of
+`spinlock.cc` and `mutex.cc` under `v8/out/x64.release/runtime/`. On a pin
+update, check both patches, verify that only the patched mutex code uses
+the priority deadline after initialization and rerun contention and startup
+tests.
+
 After engine edits, run `bash scripts/export_v8_patch.sh` and review the patch
 before committing. The export uses a temporary index and includes tracked
 changes to BUILD.gn and src plus new turbolight compiler sources.
