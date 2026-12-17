@@ -36,12 +36,18 @@ def compile_app(tool, directory):
     return elapsed, value
 
 
+TOOLS = ["Turbolight", "Go", "scriptc"]
+
+
+def rotated(items, index):
+    offset = index % len(items)
+    return items[offset:] + items[:offset]
+
+
 def trees(rounds):
-    tools = ["Turbolight", "Go", "scriptc"]
-    samples = {tool: {"cold": [], "warm": []} for tool in tools}
+    samples = {tool: {"cold": [], "warm": []} for tool in TOOLS}
     for i in range(rounds):
-        offset = i % len(tools)
-        for tool in tools[offset:] + tools[:offset]:
+        for tool in rotated(TOOLS, i):
             with TemporaryDirectory() as temp:
                 directory = Path(temp)
                 for suffix in ("ts", "go"):
@@ -60,32 +66,49 @@ def trees(rounds):
     return samples
 
 
+def write_module(directory, tool, n):
+    indices = range(1, n + 1)
+    calls = [f"  total += f{j}(delta);" for j in indices]
+    if tool == "Go":
+        suffix = "go"
+        helpers = [f"func f{j}(x float64) float64 {{ return x * {j} }}" for j in indices]
+        source = ["package main", *helpers, "func run(start int, delta float64) float64 {",
+                  "  total := float64(start)", *calls, "  return total", "}"]
+    else:
+        suffix = "ts"
+        helpers = [f"export function f{j}(x: number) {{ return x * {j}; }}" for j in indices]
+        source = [*helpers, "export function run(total: number, delta: number) {",
+                  *calls, "  return total;", "}"]
+    (directory / f"fixture.{suffix}").write_text("\n".join(source) + "\n")
+    if tool != "Turbolight":
+        shutil.copy(HERE / f"driver.{suffix}", directory)
+
+
 def scaling(rounds):
     sizes = [1, 32, 128, 512]
-    samples = {n: [] for n in sizes}
+    samples = {tool: {n: [] for n in sizes} for tool in TOOLS}
     for i in range(rounds):
-        offset = i % len(sizes)
-        for n in sizes[offset:] + sizes[:offset]:
-            with TemporaryDirectory() as temp:
-                directory = Path(temp)
-                helpers = [f"export function f{j}(x: number) {{ return x * {j}; }}"
-                           for j in range(1, n + 1)]
-                calls = [f"  total += f{j}(delta);" for j in range(1, n + 1)]
-                source = [*helpers, "export function run(total: number, delta: number) {",
-                          *calls, "  return total;", "}"]
-                (directory / "fixture.ts").write_text("\n".join(source) + "\n")
-                elapsed, value = compile_app("Turbolight", directory)
-                ir = json.loads((directory / "image/module.ir.json").read_text())
-                if len(ir["nativeEntries"]) != n + 1 or value != 2 + n * (n + 1) / 8:
-                    raise ValueError(f"Unexpected image or result for {n} helpers")
-                samples[n].append(elapsed)
-                print(i + 1, n, "helpers", round(elapsed, 2), flush=True)
+        for n in rotated(sizes, i):
+            for tool in rotated(TOOLS, i + sizes.index(n)):
+                with TemporaryDirectory() as temp:
+                    directory = Path(temp)
+                    write_module(directory, tool, n)
+                    elapsed, value = compile_app(tool, directory)
+                    if value != 2 + n * (n + 1) / 8:
+                        raise ValueError(f"{tool} returned {value} for {n} helpers")
+                    if tool == "Turbolight":
+                        ir = json.loads((directory / "image/module.ir.json").read_text())
+                        if len(ir["nativeEntries"]) != n + 1:
+                            raise ValueError(f"Unexpected image for {n} helpers")
+                    samples[tool][n].append(elapsed)
+                    print(i + 1, n, "helpers", tool, round(elapsed, 2), flush=True)
     return samples
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=7)
+    parser.add_argument("--scaling-only", action="store_true", help="Skip the tree builds")
     parser.add_argument("--json", type=Path, required=True)
     args = parser.parse_args()
     if args.rounds < 1:
@@ -96,9 +119,11 @@ if __name__ == "__main__":
                    os=platform.platform(), node=execute(NODE, "-v").stdout.strip(),
                    go=execute("go", "version").stdout.strip(),
                    scriptc=execute("scriptc", "--version").stdout.strip())
-    results["trees_ms"] = trees(args.rounds)
+    if not args.scaling_only:
+        results["trees_ms"] = trees(args.rounds)
     results["scaling_ms"] = scaling(args.rounds)
-    for tool, modes in results["trees_ms"].items():
+    for tool, modes in results.get("trees_ms", {}).items():
         print(tool, {mode: median(times) for mode, times in modes.items()})
-    print("Turbolight by helper count", {n: median(t) for n, t in results["scaling_ms"].items()})
+    for tool, sizes in results["scaling_ms"].items():
+        print(tool, "by helper count", {n: median(t) for n, t in sizes.items()})
     args.json.write_text(json.dumps(results, indent=2) + "\n")

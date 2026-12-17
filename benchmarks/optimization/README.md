@@ -47,9 +47,17 @@ python3 benchmarks/optimization/build_times.py --rounds 7 --json /tmp/turbolight
 
 Each round builds the tree application twice per compiler, first with
 fresh user caches and then with the same caches and the output removed.
-The script also builds generated Turbolight modules with 1 to 512 helpers.
-It validates each artifact outside the timed interval. The JSON contains
-individual samples in milliseconds under `trees_ms` and `scaling_ms`.
+
+The [scaling experiment](../../PERFORMANCE.md#how-build-time-changes-with-module-size)
+builds generated modules with 1, 32, 128 and 512 helpers. Turbolight and
+scriptc share the TypeScript source. Go uses equivalent functions. Each
+build starts with fresh user caches. Add `--scaling-only` to skip the tree
+builds.
+
+The script validates every artifact outside the timed interval. The JSON
+groups individual timings in milliseconds by compiler under `trees_ms`
+and `scaling_ms`. For example, `scaling_ms["Go"]["128"]` contains all
+Go build times for 128 helpers.
 
 ## Workloads
 

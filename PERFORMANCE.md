@@ -190,25 +190,46 @@ tool order and checked that every build returned `16.75` for `run(2, 0.25)`.
 
 ### How build time changes with module size
 
-The median rose from **1.45 s** for one helper to **2.23 s** for 512.
-The small difference between one and 32 helpers falls within the observed
-run-to-run variation. The table shows the minimum and maximum across
-seven builds alongside the median.
+With fresh user caches, **scriptc built fastest at every size**. Going
+from one helper to 512 raised its median from 189 to 578 ms. Turbolight
+went from 1.27 to 1.95 seconds. Go changed the least in percentage
+terms, from 3.97 to 4.13 seconds. The table shows median times in
+milliseconds across seven rounds.
 
-![Turbolight build time for generated modules with 1, 32, 128 and 512 helpers.](docs/scaling.svg)
+![Median cold build times in milliseconds for Turbolight, Go and scriptc at four helper counts.](docs/scaling.svg)
 
-| Helpers | Median (ms) | Range (ms) |
-| ---: | ---: | ---: |
-| 1 | 1446.2 | 1364.9–1740.6 |
-| 32 | 1438.9 | 1332.3–1681.7 |
-| 128 | 1531.7 | 1374.5–1788.1 |
-| 512 | 2229.7 | 2002.7–2737.6 |
+| Helpers | Turbolight | Go | scriptc |
+| ---: | ---: | ---: | ---: |
+| 1 | 1274.2 | 3974.7 | 189.1 |
+| 32 | 1268.9 | 4097.2 | 213.7 |
+| 128 | 1434.0 | 4099.6 | 260.2 |
+| 512 | 1947.2 | 4126.3 | 577.5 |
 
-Each generated module has one entry function that calls every helper.
-Each helper multiplies its input by a different constant. We timed seven
-fresh builds per size, rotating size order, and checked the number of
-native entries and the computed sum. This isolates growth in one simple
-module. Applications with complex types or control flow may scale differently.
+<details>
+<summary>Minimum and maximum build times across seven rounds (ms)</summary>
+
+| Helper count | Turbolight | Go | scriptc |
+| ---: | ---: | ---: | ---: |
+| 1 | 1183.8–1419.0 | 3882.0–4081.2 | 180.3–258.0 |
+| 32 | 1248.4–1328.5 | 3935.3–4213.0 | 202.7–217.5 |
+| 128 | 1339.0–1525.8 | 3865.1–4361.8 | 246.8–413.5 |
+| 512 | 1907.9–2034.8 | 3945.4–4269.2 | 541.2–606.0 |
+
+</details>
+
+We ran all three compilers in the same experiment, rotating both size
+and compiler order. Each build started with fresh user caches. Go's
+time includes building standard library dependencies. A small change
+in total time can hide a larger change in the cost of compiling the
+generated functions.
+
+Turbolight and scriptc compiled identical TypeScript. The Go version
+uses the same arithmetic with `float64`. One entry function calls every
+helper and sums the results. Each helper multiplies its input by a
+different constant. We verified all 84 outputs and checked Turbolight's
+native entry count. Compilers can inline or eliminate functions, so the
+helper count describes the source. Complex types and control flow may
+scale differently.
 
 ## Diagnostic workloads
 
@@ -412,8 +433,9 @@ For **`array-private-update`** we ran all engines together for seven rounds
 on 17 December using a local Turbolight build at `70f5a7d` with pre-existing
 changes to the V8 patch.
 
-For the build experiments on **17 December**, the checkout was
-`a3d011b` with local V8 patch changes. We used the installed `tlcompile`
+On **17 December** we measured tree builds at `a3d011b` and the three-way
+scaling experiment at `9492654` with the updated benchmark script. Both
+checkouts had local V8 patch changes and used the same installed `tlcompile`
 binary with SHA-256 `bac730bd3f0a8e44db0c467762e579820d88e36a2b0b33b7d94c5a3319e67a88`.
 The checkout revision alone does not identify that binary.
 

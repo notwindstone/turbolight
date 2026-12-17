@@ -1,23 +1,51 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 250" width="900" height="250" font-family="DejaVu Sans, sans-serif">
-  <title>Turbolight build by helper count</title>
-  <rect x="0" y="0" width="900" height="250" rx="4" fill="#f5f8fa" />
-  <text x="18" y="33" fill="#122d42" font-size="20" text-anchor="start" font-weight="bold">Turbolight build by helper count</text>
-  <rect x="533" y="19" width="16" height="16" rx="4" fill="#527698" />
-  <text x="557" y="33" fill="#122d42" font-size="15" text-anchor="start" font-weight="normal">Median (ms)</text>
-  <text x="18" y="74" fill="#122d42" font-size="16" text-anchor="start" font-weight="bold">1</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 490" width="900" height="490" font-family="DejaVu Sans, sans-serif">
+  <title>Cold build time (ms)</title>
+  <rect x="0" y="0" width="900" height="490" rx="4" fill="#f5f8fa" />
+  <text x="18" y="33" fill="#122d42" font-size="20" text-anchor="start" font-weight="bold">Cold build time (ms)</text>
+  <rect x="355" y="19" width="16" height="16" rx="4" fill="#527698" />
+  <text x="379" y="33" fill="#122d42" font-size="15" text-anchor="start" font-weight="normal">Turbolight</text>
+  <rect x="533" y="19" width="16" height="16" rx="4" fill="#006960" />
+  <text x="557" y="33" fill="#122d42" font-size="15" text-anchor="start" font-weight="normal">Go</text>
+  <rect x="711" y="19" width="16" height="16" rx="4" fill="#a45519" />
+  <text x="735" y="33" fill="#122d42" font-size="15" text-anchor="start" font-weight="normal">scriptc</text>
+  <text x="18" y="104" fill="#122d42" font-size="16" text-anchor="start" font-weight="bold">1 helper</text>
   <rect x="153" y="58" width="627" height="22" rx="4" fill="#e1eaf0" />
-  <rect x="153" y="58" width="406.68" height="22" rx="4" fill="#527698" />
-  <text x="873" y="75" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">1446.2</text>
-  <text x="18" y="120" fill="#122d42" font-size="16" text-anchor="start" font-weight="bold">32</text>
-  <rect x="153" y="104" width="627" height="22" rx="4" fill="#e1eaf0" />
-  <rect x="153" y="104" width="404.62" height="22" rx="4" fill="#527698" />
-  <text x="873" y="121" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">1438.9</text>
-  <text x="18" y="166" fill="#122d42" font-size="16" text-anchor="start" font-weight="bold">128</text>
-  <rect x="153" y="150" width="627" height="22" rx="4" fill="#e1eaf0" />
-  <rect x="153" y="150" width="430.72" height="22" rx="4" fill="#527698" />
-  <text x="873" y="167" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">1531.7</text>
-  <text x="18" y="212" fill="#122d42" font-size="16" text-anchor="start" font-weight="bold">512</text>
-  <rect x="153" y="196" width="627" height="22" rx="4" fill="#e1eaf0" />
-  <rect x="153" y="196" width="627.0" height="22" rx="4" fill="#527698" />
-  <text x="873" y="213" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">2229.7</text>
+  <rect x="153" y="58" width="193.62" height="22" rx="4" fill="#527698" />
+  <text x="873" y="75" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">1274.2</text>
+  <rect x="153" y="88" width="627" height="22" rx="4" fill="#e1eaf0" />
+  <rect x="153" y="88" width="603.96" height="22" rx="4" fill="#006960" />
+  <text x="873" y="105" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">3974.7</text>
+  <rect x="153" y="118" width="627" height="22" rx="4" fill="#e1eaf0" />
+  <rect x="153" y="118" width="28.73" height="22" rx="4" fill="#a45519" />
+  <text x="873" y="135" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">189.1</text>
+  <text x="18" y="210" fill="#122d42" font-size="16" text-anchor="start" font-weight="bold">32 helpers</text>
+  <rect x="153" y="164" width="627" height="22" rx="4" fill="#e1eaf0" />
+  <rect x="153" y="164" width="192.81" height="22" rx="4" fill="#527698" />
+  <text x="873" y="181" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">1268.9</text>
+  <rect x="153" y="194" width="627" height="22" rx="4" fill="#e1eaf0" />
+  <rect x="153" y="194" width="622.58" height="22" rx="4" fill="#006960" />
+  <text x="873" y="211" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">4097.2</text>
+  <rect x="153" y="224" width="627" height="22" rx="4" fill="#e1eaf0" />
+  <rect x="153" y="224" width="32.47" height="22" rx="4" fill="#a45519" />
+  <text x="873" y="241" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">213.7</text>
+  <text x="18" y="316" fill="#122d42" font-size="16" text-anchor="start" font-weight="bold">128 helpers</text>
+  <rect x="153" y="270" width="627" height="22" rx="4" fill="#e1eaf0" />
+  <rect x="153" y="270" width="217.9" height="22" rx="4" fill="#527698" />
+  <text x="873" y="287" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">1434.0</text>
+  <rect x="153" y="300" width="627" height="22" rx="4" fill="#e1eaf0" />
+  <rect x="153" y="300" width="622.94" height="22" rx="4" fill="#006960" />
+  <text x="873" y="317" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">4099.6</text>
+  <rect x="153" y="330" width="627" height="22" rx="4" fill="#e1eaf0" />
+  <rect x="153" y="330" width="39.54" height="22" rx="4" fill="#a45519" />
+  <text x="873" y="347" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">260.2</text>
+  <text x="18" y="422" fill="#122d42" font-size="16" text-anchor="start" font-weight="bold">512 helpers</text>
+  <rect x="153" y="376" width="627" height="22" rx="4" fill="#e1eaf0" />
+  <rect x="153" y="376" width="295.88" height="22" rx="4" fill="#527698" />
+  <text x="873" y="393" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">1947.2</text>
+  <rect x="153" y="406" width="627" height="22" rx="4" fill="#e1eaf0" />
+  <rect x="153" y="406" width="627.0" height="22" rx="4" fill="#006960" />
+  <text x="873" y="423" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">4126.3</text>
+  <rect x="153" y="436" width="627" height="22" rx="4" fill="#e1eaf0" />
+  <rect x="153" y="436" width="87.75" height="22" rx="4" fill="#a45519" />
+  <text x="873" y="453" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">577.5</text>
 </svg>

@@ -60,13 +60,13 @@ def trees(table):
 
 def build_bars(name, table, title):
     header, *rows = table
-    colors = ["#527698", "#006960"]
+    colors = ["#527698", "#006960", "#a45519"]
     maximum = max(float(v) for row in rows for v in row[1:])
     step = 30 * (len(header) - 1) + 16
     chart = Chart(title, 66 + len(rows) * step)
     chart.label(18, 33, title, 20, True)
     for i, label in enumerate(header[1:]):
-        x = 533 + 178 * i
+        x = 711 - 178 * (len(header) - 2 - i)
         chart.box(x, 19, 16, 16, colors[i])
         chart.label(x + 24, 33, label, 15)
     for i, (label, *values) in enumerate(rows):
@@ -117,7 +117,9 @@ if __name__ == "__main__":
     builds, = tables("PERFORMANCE.md", "Compiler")
     scale, = tables("PERFORMANCE.md", "Helpers")
     build_bars("builds", builds, "Tree application build")
-    build_bars("scaling", [row[:2] for row in scale], "Turbolight build by helper count")
+    for row in scale[1:]:
+        row[0] += " helper" if row[0] == "1" else " helpers"
+    build_bars("scaling", scale, "Cold build time (ms)")
     data = iter(tables("PERFORMANCE.md", "Workload"))
     for name in ("standard", "buffers", "kernels", "depth"):
         time, rss = next(data), next(data)
