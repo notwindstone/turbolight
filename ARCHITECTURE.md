@@ -820,6 +820,26 @@ iteration with its own element access and interrupt check. Both residual
 loops qualify for scalar versioning. The empty and nonempty paths have
 separate returns, and the latter boxes the sum after the loop.
 
+**Allocation and first touch.** Both [`array-alloc`](benchmarks/array-alloc/fixture.ts)
+and [`array-touch`](benchmarks/array-touch/fixture.ts) publish a fresh
+2 MiB `Float64Array` in a module variable, so the buffer escapes.
+`array-alloc` reads only the length and last element. `array-touch` also
+writes one double every 4 KiB. In the [December measurements](PERFORMANCE.md#array-allocation-and-reuse),
+Node.js 26.15.0 took 6 µs per call without those writes and 1,016 µs
+with them. Turbolight took 396 µs and 995 µs respectively.
+
+Node's median process-wide minor page fault count rose from 4,027 to
+19,899. The difference of 15,872 matches 512 pages per array across
+24 warm-up and seven measured calls. This is consistent with Linux
+deferring the cost of providing writable pages until the first write.
+The 6 µs measurement says little about the cost of filling the array.
+
+When evaluating changes to the managed backing-store allocator, run
+both tests and compare minor faults alongside timings. Check where each
+allocator initializes memory before attributing the gap to eager zeroing.
+Any deferred initialization must still let JavaScript read zeros from
+every unwritten element, including through the published reference.
+
 **Buffer use diagnostics (6.3f.2a).** With `--explain`, inspect generic
 single-argument constructs whose target and new target are the same SSA
 value. `buffer-candidate view=...` identifies the normal call result in

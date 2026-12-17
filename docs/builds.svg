@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 294" width="900" height="294" font-family="DejaVu Sans, sans-serif">
+  <title>Tree application build</title>
+  <rect x="0" y="0" width="900" height="294" rx="4" fill="#f5f8fa" />
+  <text x="18" y="33" fill="#122d42" font-size="20" text-anchor="start" font-weight="bold">Tree application build</text>
+  <rect x="533" y="19" width="16" height="16" rx="4" fill="#527698" />
+  <text x="557" y="33" fill="#122d42" font-size="15" text-anchor="start" font-weight="normal">Cold (ms)</text>
+  <rect x="711" y="19" width="16" height="16" rx="4" fill="#006960" />
+  <text x="735" y="33" fill="#122d42" font-size="15" text-anchor="start" font-weight="normal">Warm (ms)</text>
+  <text x="18" y="89" fill="#122d42" font-size="16" text-anchor="start" font-weight="bold">Turbolight</text>
+  <rect x="153" y="58" width="627" height="22" rx="4" fill="#e1eaf0" />
+  <rect x="153" y="58" width="195.98" height="22" rx="4" fill="#527698" />
+  <text x="873" y="75" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">1358.4</text>
+  <rect x="153" y="88" width="627" height="22" rx="4" fill="#e1eaf0" />
+  <rect x="153" y="88" width="196.31" height="22" rx="4" fill="#006960" />
+  <text x="873" y="105" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">1360.7</text>
+  <text x="18" y="165" fill="#122d42" font-size="16" text-anchor="start" font-weight="bold">Go</text>
+  <rect x="153" y="134" width="627" height="22" rx="4" fill="#e1eaf0" />
+  <rect x="153" y="134" width="627.0" height="22" rx="4" fill="#527698" />
+  <text x="873" y="151" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">4345.9</text>
+  <rect x="153" y="164" width="627" height="22" rx="4" fill="#e1eaf0" />
+  <rect x="153" y="164" width="20.16" height="22" rx="4" fill="#006960" />
+  <text x="873" y="181" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">139.7</text>
+  <text x="18" y="241" fill="#122d42" font-size="16" text-anchor="start" font-weight="bold">scriptc</text>
+  <rect x="153" y="210" width="627" height="22" rx="4" fill="#e1eaf0" />
+  <rect x="153" y="210" width="35.16" height="22" rx="4" fill="#527698" />
+  <text x="873" y="227" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">243.7</text>
+  <rect x="153" y="240" width="627" height="22" rx="4" fill="#e1eaf0" />
+  <rect x="153" y="240" width="9.16" height="22" rx="4" fill="#006960" />
+  <text x="873" y="257" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">63.5</text>
+</svg>

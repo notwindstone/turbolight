@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 250" width="900" height="250" font-family="DejaVu Sans, sans-serif">
+  <title>Turbolight build by helper count</title>
+  <rect x="0" y="0" width="900" height="250" rx="4" fill="#f5f8fa" />
+  <text x="18" y="33" fill="#122d42" font-size="20" text-anchor="start" font-weight="bold">Turbolight build by helper count</text>
+  <rect x="533" y="19" width="16" height="16" rx="4" fill="#527698" />
+  <text x="557" y="33" fill="#122d42" font-size="15" text-anchor="start" font-weight="normal">Median (ms)</text>
+  <text x="18" y="74" fill="#122d42" font-size="16" text-anchor="start" font-weight="bold">1</text>
+  <rect x="153" y="58" width="627" height="22" rx="4" fill="#e1eaf0" />
+  <rect x="153" y="58" width="406.68" height="22" rx="4" fill="#527698" />
+  <text x="873" y="75" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">1446.2</text>
+  <text x="18" y="120" fill="#122d42" font-size="16" text-anchor="start" font-weight="bold">32</text>
+  <rect x="153" y="104" width="627" height="22" rx="4" fill="#e1eaf0" />
+  <rect x="153" y="104" width="404.62" height="22" rx="4" fill="#527698" />
+  <text x="873" y="121" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">1438.9</text>
+  <text x="18" y="166" fill="#122d42" font-size="16" text-anchor="start" font-weight="bold">128</text>
+  <rect x="153" y="150" width="627" height="22" rx="4" fill="#e1eaf0" />
+  <rect x="153" y="150" width="430.72" height="22" rx="4" fill="#527698" />
+  <text x="873" y="167" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">1531.7</text>
+  <text x="18" y="212" fill="#122d42" font-size="16" text-anchor="start" font-weight="bold">512</text>
+  <rect x="153" y="196" width="627" height="22" rx="4" fill="#e1eaf0" />
+  <rect x="153" y="196" width="627.0" height="22" rx="4" fill="#527698" />
+  <text x="873" y="213" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">2229.7</text>
+</svg>

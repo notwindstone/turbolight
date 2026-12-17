@@ -1,13 +1,15 @@
 # Performance
 
-How long does a call take after warm-up, and how much memory does the
-process use? We measured both across **13 standard workloads** and
-**34 diagnostics** on an AMD Ryzen 9 5950X in December 2026.
+We measured steady-state time and peak memory across **13 standard
+workloads** and **34 diagnostics** on an AMD Ryzen 9 5950X in December
+2026. For short-lived programs, see the separate launch and first-call
+measurements. For the cost of building an application, see the tree
+comparison and the module size experiment.
 
-[Standard workloads](#standard-workloads) · [Diagnostics](#diagnostic-workloads) · [Method](#measurement-protocol) · [Reproduce](#reproduce-the-report)
+[Steady state and memory](#standard-workloads) · [Startup and first call](#startup-and-first-call) · [Compilation](#compilation-time) · [Diagnostics](#diagnostic-workloads) · [Reproduce](#reproduce-the-report)
 
-These results predate [profile-guided runtime layout](benchmarks/optimization/RESULTS.md#profile-guided-runtime-layout).
-See the [tree example](README.md#performance) for first-call timings.
+The runtime measurements predate [profile-guided runtime layout](benchmarks/optimization/RESULTS.md#profile-guided-runtime-layout).
+We measured compilation separately on 17 December.
 
 ## Standard workloads
 
@@ -75,6 +77,138 @@ On `maps`, which inserts keys and reads them in reverse, scriptc took
 Turbolight's peak resident memory ranged from **15.0 to 29.8 MiB**.
 Go and scriptc used less on every standard workload. Node.js and Bun
 used more. These peaks include runtime initialization and warm-up.
+
+## Startup and first call
+
+A fast first call matters once the runtime is ready. For a short-lived
+command, the cost of starting and stopping the process can dominate.
+The tree example illustrates the difference. Turbolight ran the first
+depth-10 call in **0.046 ms**, while launching the runner, processing a
+depth-1 tree and exiting took **10.795 ms** in a separate test.
+
+### First call
+
+We timed the first invocation inside each fresh process, after loading
+the program. First calls use smaller inputs than steady-state calls.
+Compare engines across a row. Dividing first-call time by steady-state
+time would mix the effect of warming up with the change in input size.
+
+![First-call times for 13 workloads. Turbolight took 0.046 ms on trees and 6.879 ms on paths.](docs/first-call.svg)
+
+<details>
+<summary>First-call times (ms) and input sizes</summary>
+
+| Workload | Turbolight | Go | Node.js | Bun | scriptc |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| numeric | **1.413** | 1.421 | 2.440 | 3.391 | 1.416 |
+| arrays | 0.183 | 0.179 | 7.244 | 1.428 | **0.178** |
+| trees | **0.046** | 0.115 | 4.658 | 0.802 | 0.056 |
+| maps | 0.300 | 0.211 | 5.109 | 0.693 | **0.115** |
+| matrix | 0.102 | 0.025 | 4.678 | 1.434 | **0.015** |
+| publication | **3.532** | 20.029 | 13.232 | 10.898 | 4.502 |
+| mutation | 1.449 | **1.425** | 14.091 | 8.379 | 46.550 |
+| composition | **1.403** | 1.441 | 18.923 | 8.830 | 8.591 |
+| paths | **6.879** | 15.349 | 18.676 | 14.308 | 13.541 |
+| nested | **1.421** | 9.258 | 14.444 | 8.391 | 7.966 |
+| wide | 1.393 | 9.681 | 9.626 | 7.988 | **1.388** |
+| escape | 1.423 | 1.415 | 8.513 | 4.818 | **1.397** |
+| returns | **1.398** | 1.436 | 9.273 | 4.975 | 1.431 |
+
+The [runner](benchmarks/optimization/run.py) passes 0.01 as the second
+argument. The first argument changes with the workload.
+
+| Input | First call | Steady state |
+| --- | ---: | ---: |
+| arrays (elements) | 32,768 | 262,144 |
+| trees (depth) | 10 | 14 |
+| maps (keys) | 4,096 | 32,768 |
+| matrix (side length) | 24 | 64 |
+| All others (iterations) | 1,000,000 | 10,000,000 |
+
+</details>
+
+### Launch to exit
+
+For each round we launched a separate process to run `run(1, 0.25)`.
+The clock starts before `fork` and stops after `wait4`. This includes
+loading, initialization, one small call, output and shutdown. Turbolight
+also writes its runtime trace. These numbers describe the benchmark
+commands as invoked. Adding them to the first-call times would count
+a call twice.
+
+![Launch-to-exit times. Turbolight took about 10 to 12 ms and scriptc took about 1 ms.](docs/launch.svg)
+
+<details>
+<summary>Launch-to-exit times (ms)</summary>
+
+| Workload | Turbolight | Go | Node.js | Bun | scriptc |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| numeric | 11.773 | 1.830 | 40.461 | 10.552 | **0.876** |
+| arrays | 10.964 | 1.958 | 39.749 | 9.457 | **0.811** |
+| trees | 10.795 | 1.991 | 36.219 | 8.789 | **1.085** |
+| maps | 10.487 | 1.906 | 35.807 | 8.531 | **0.942** |
+| matrix | 10.164 | 1.896 | 34.287 | 8.712 | **0.791** |
+| publication | 10.966 | 1.889 | 38.853 | 9.045 | **1.024** |
+| mutation | 10.662 | 1.754 | 39.104 | 9.091 | **1.077** |
+| composition | 10.719 | 1.874 | 37.284 | 9.035 | **0.937** |
+| paths | 10.158 | 1.813 | 39.103 | 9.671 | **0.981** |
+| nested | 10.635 | 1.821 | 39.504 | 9.856 | **0.911** |
+| wide | 11.423 | 1.660 | 35.270 | 8.500 | **0.787** |
+| escape | 10.289 | 1.884 | 36.064 | 8.649 | **0.873** |
+| returns | 10.100 | 1.690 | 33.599 | 8.280 | **0.929** |
+
+</details>
+
+## Compilation time
+
+How long does it take to turn the [tree example](benchmarks/trees/fixture.ts)
+into a runnable artifact? Turbolight took about **1.36 seconds** on both
+builds. Go and scriptc both benefited from reusing their caches. Node.js
+and Bun execute the emitted JavaScript directly in this suite, so they
+have no separate application build to time.
+
+![Cold and warm tree builds. Go had the longest cold build. Turbolight had the longest warm build.](docs/builds.svg)
+
+| Compiler | Cold (ms) | Warm (ms) |
+| --- | ---: | ---: |
+| Turbolight | 1358.4 | 1360.7 |
+| Go | 4345.9 | 139.7 |
+| scriptc | 243.7 | 63.5 |
+
+Each of seven rounds used a fresh temporary home for each tool. The
+**cold build** started with empty user caches (`XDG_CACHE_HOME` and `GOCACHE`).
+For the **warm build** we deleted the output and rebuilt unchanged
+sources with the same caches. The OS file cache stayed in place. This
+measures an unchanged rebuild, so a tool may reuse all cached work.
+
+We timed each compiler command from launch through exit, including
+frontend work and writing the output. Turbolight produced an image for
+an installed runtime, with diagnostics disabled. Go and scriptc built
+executables including their benchmark drivers. Toolchain installation,
+building V8 and validating the outputs were outside the timer. We rotated
+tool order and checked that every build returned `16.75` for `run(2, 0.25)`.
+
+### How build time changes with module size
+
+The median rose from **1.45 s** for one helper to **2.23 s** for 512.
+The small difference between one and 32 helpers falls within the observed
+run-to-run variation. The table shows the minimum and maximum across
+seven builds alongside the median.
+
+![Turbolight build time for generated modules with 1, 32, 128 and 512 helpers.](docs/scaling.svg)
+
+| Helpers | Median (ms) | Range (ms) |
+| ---: | ---: | ---: |
+| 1 | 1446.2 | 1364.9–1740.6 |
+| 32 | 1438.9 | 1332.3–1681.7 |
+| 128 | 1531.7 | 1374.5–1788.1 |
+| 512 | 2229.7 | 2002.7–2737.6 |
+
+Each generated module has one entry function that calls every helper.
+Each helper multiplies its input by a different constant. We timed seven
+fresh builds per size, rotating size order, and checked the number of
+native entries and the computed sum. This isolates growth in one simple
+module. Applications with complex types or control flow may scale differently.
 
 ## Diagnostic workloads
 
@@ -230,10 +364,12 @@ compares compiler revisions at the same depths.
 
 ## Measurement protocol
 
+We report medians over seven rounds for both builds and runtime tests.
+
 - **Timing.** We ran one child process at a time, with a fresh process for
   each configuration in each round. After warm-up we took the median
   of seven calls, then the median across seven rounds. The JSON records
-  first-call times separately.
+  first-call and launch-to-exit times separately.
 - **Inputs.** Turbolight used its default optimizations. Node.js, Bun and
   Turbolight ran the same emitted JavaScript functions. scriptc compiled
   the original TypeScript with release defaults. Go used a separate
@@ -261,7 +397,7 @@ parts of memory use from RSS.
 | Component | Version or configuration |
 | --- | --- |
 | Machine | AMD Ryzen 9 5950X, four visible CPUs, Linux 7.0.0-44-generic |
-| Turbolight | `47c50cfff6684a5389d1e0eabd7eb41678e7d204` |
+| Turbolight (original runtime tests) | `47c50cfff6684a5389d1e0eabd7eb41678e7d204` |
 | V8 | `085d36ab1dac861a8212575aa8d5bc9b5598d4f8` |
 | Other engines | Go 1.26.8, Node.js 26.15.0, Bun 1.4.5, scriptc 0.6.0 |
 
@@ -276,12 +412,22 @@ For **`array-private-update`** we ran all engines together for seven rounds
 on 17 December using a local Turbolight build at `70f5a7d` with pre-existing
 changes to the V8 patch.
 
+For the build experiments on **17 December**, the checkout was
+`a3d011b` with local V8 patch changes. We used the installed `tlcompile`
+binary with SHA-256 `bac730bd3f0a8e44db0c467762e579820d88e36a2b0b33b7d94c5a3319e67a88`.
+The checkout revision alone does not identify that binary.
+
 ## Reproduce the report
 
 [Set up the suite and install scriptc](benchmarks/optimization/README.md#run-the-suite).
-Run the commands sequentially from the repository root.
+Run the commands sequentially from the repository root. The dedicated
+[build benchmark](benchmarks/optimization/build_times.py) measures cold
+and warm builds and the module size sweep. The runtime suite's single
+`build_ms` observation includes diagnostic flags for Turbolight and does
+not supply the compilation results above.
 
 ```sh
+python3 benchmarks/optimization/build_times.py --rounds 7 --json /tmp/turbolight-builds.json
 python3 benchmarks/optimization/run.py --scriptc --private-buffers --rounds 7 \
   --json /tmp/turbolight-performance-standard.json
 python3 benchmarks/optimization/run.py --diagnostics --scriptc --private-buffers --rounds 7 \

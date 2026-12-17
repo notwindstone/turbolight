@@ -58,6 +58,28 @@ def trees(table):
     chart.save("trees")
 
 
+def build_bars(name, table, title):
+    header, *rows = table
+    colors = ["#527698", "#006960"]
+    maximum = max(float(v) for row in rows for v in row[1:])
+    step = 30 * (len(header) - 1) + 16
+    chart = Chart(title, 66 + len(rows) * step)
+    chart.label(18, 33, title, 20, True)
+    for i, label in enumerate(header[1:]):
+        x = 533 + 178 * i
+        chart.box(x, 19, 16, 16, colors[i])
+        chart.label(x + 24, 33, label, 15)
+    for i, (label, *values) in enumerate(rows):
+        top = 58 + i * step
+        chart.label(18, top + 16 + 15 * (len(values) - 1), label, bold=True)
+        for j, value in enumerate(values):
+            y = top + 30 * j
+            chart.box(153, y, 627, 22, "#e1eaf0")
+            chart.box(153, y, round(627 * float(value) / maximum, 2), 22, colors[j])
+            chart.label(873, y + 17, value, anchor="end")
+    chart.save(name)
+
+
 def heatmap(name, table, metric):
     header, *rows = table
     chart = Chart(metric, 96 + 36 * len(rows))
@@ -92,6 +114,10 @@ def heatmap(name, table, metric):
 if __name__ == "__main__":
     tree_table, = tables("README.md", "Engine")
     trees(tree_table)
+    builds, = tables("PERFORMANCE.md", "Compiler")
+    scale, = tables("PERFORMANCE.md", "Helpers")
+    build_bars("builds", builds, "Tree application build")
+    build_bars("scaling", [row[:2] for row in scale], "Turbolight build by helper count")
     data = iter(tables("PERFORMANCE.md", "Workload"))
     for name in ("standard", "buffers", "kernels", "depth"):
         time, rss = next(data), next(data)
@@ -100,5 +126,7 @@ if __name__ == "__main__":
         heatmap(name + "-time", time, "Steady state (ms)")
         if name == "standard":
             heatmap(name + "-rss", rss, "Peak RSS (MiB)")
+            heatmap("first-call", next(data), "First call (ms)")
+            heatmap("launch", next(data), "Launch to exit (ms)")
     if next(data, None):
         raise ValueError("Unexpected workload table")

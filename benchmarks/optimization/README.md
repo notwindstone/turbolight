@@ -36,6 +36,21 @@ When scriptc reports `SC1090` (unsupported operation), the runner prints
 the diagnostic and records it in the fixture’s `skipped.scriptc` JSON field.
 Other build failures and mismatched results stop the run.
 
+## Application build times
+
+With scriptc on `PATH`, run the [compilation benchmark](../../PERFORMANCE.md#compilation-time)
+separately from the runtime suite.
+
+```sh
+python3 benchmarks/optimization/build_times.py --rounds 7 --json /tmp/turbolight-builds.json
+```
+
+Each round builds the tree application twice per compiler, first with
+fresh user caches and then with the same caches and the output removed.
+The script also builds generated Turbolight modules with 1 to 512 helpers.
+It validates each artifact outside the timed interval. The JSON contains
+individual samples in milliseconds under `trees_ms` and `scaling_ms`.
+
 ## Workloads
 
 | TypeScript | Go | What the test measures |
