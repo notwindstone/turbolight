@@ -71,8 +71,8 @@ scriptc one day after the other engines on the same machine.
 
 | Engine | First call, 2,047 nodes | Steady state, 32,767 nodes |
 | --- | ---: | ---: |
-| **Turbolight** | **0.046 ms** | **0.373 ms** |
-| scriptc 0.6.0 | 0.056 ms | 0.176 ms |
+| **Turbolight** | **0.046 ms** | 0.373 ms |
+| scriptc 0.6.0 | 0.056 ms | **0.176 ms** |
 | Bun 1.4.5 | 0.802 ms | 0.415 ms |
 | Node.js 26.15.0 | 4.658 ms | 0.645 ms |
 | [Go 1.26.8](benchmarks/trees/fixture.go) | 0.115 ms | 0.809 ms |
