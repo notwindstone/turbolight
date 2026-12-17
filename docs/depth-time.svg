@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 384" width="900" height="384" font-family="DejaVu Sans, sans-serif">
+  <title>Steady state (ms)</title>
+  <rect x="0" y="0" width="900" height="384" rx="4" fill="#f5f8fa" />
+  <text x="18" y="32" fill="#122d42" font-size="20" text-anchor="start" font-weight="bold">Steady state (ms)</text>
+  <text x="278" y="32" fill="#122d42" font-size="15" text-anchor="start" font-weight="normal">Relative to row minimum</text>
+  <rect x="482" y="17" width="18" height="18" rx="4" fill="#006960" />
+  <text x="505" y="32" fill="#122d42" font-size="14" text-anchor="start" font-weight="normal">Lowest</text>
+  <rect x="564" y="17" width="18" height="18" rx="4" fill="#a2ddd0" />
+  <text x="587" y="32" fill="#122d42" font-size="14" text-anchor="start" font-weight="normal">≤1.1×</text>
+  <rect x="646" y="17" width="18" height="18" rx="4" fill="#cce9e3" />
+  <text x="669" y="32" fill="#122d42" font-size="14" text-anchor="start" font-weight="normal">≤1.5×</text>
+  <rect x="728" y="17" width="18" height="18" rx="4" fill="#e0eaf0" />
+  <text x="751" y="32" fill="#122d42" font-size="14" text-anchor="start" font-weight="normal">≤2×</text>
+  <rect x="810" y="17" width="18" height="18" rx="4" fill="#fce2c4" />
+  <text x="833" y="32" fill="#122d42" font-size="14" text-anchor="start" font-weight="normal">&gt;2×</text>
+  <text x="297" y="71" fill="#122d42" font-size="16" text-anchor="middle" font-weight="bold">Turbolight</text>
+  <text x="427" y="71" fill="#122d42" font-size="16" text-anchor="middle" font-weight="bold">Go</text>
+  <text x="557" y="71" fill="#122d42" font-size="16" text-anchor="middle" font-weight="bold">Node.js</text>
+  <text x="687" y="71" fill="#122d42" font-size="16" text-anchor="middle" font-weight="bold">Bun</text>
+  <text x="817" y="71" fill="#122d42" font-size="16" text-anchor="middle" font-weight="bold">scriptc</text>
+  <text x="18" y="104" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">trees-8</text>
+  <rect x="238" y="82" width="118" height="32" rx="4" fill="#cce9e3" />
+  <text x="297" y="104" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.006</text>
+  <rect x="368" y="82" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="427" y="104" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.019</text>
+  <rect x="498" y="82" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="557" y="104" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.012</text>
+  <rect x="628" y="82" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="687" y="104" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.028</text>
+  <rect x="758" y="82" width="118" height="32" rx="4" fill="#006960" />
+  <text x="817" y="104" fill="white" font-size="16" text-anchor="middle" font-weight="bold">0.005</text>
+  <text x="18" y="140" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">trees-10</text>
+  <rect x="238" y="118" width="118" height="32" rx="4" fill="#cce9e3" />
+  <text x="297" y="140" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.022</text>
+  <rect x="368" y="118" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="427" y="140" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.074</text>
+  <rect x="498" y="118" width="118" height="32" rx="4" fill="#e0eaf0" />
+  <text x="557" y="140" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.032</text>
+  <rect x="628" y="118" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="687" y="140" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.046</text>
+  <rect x="758" y="118" width="118" height="32" rx="4" fill="#006960" />
+  <text x="817" y="140" fill="white" font-size="16" text-anchor="middle" font-weight="bold">0.018</text>
+  <text x="18" y="176" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">trees-11</text>
+  <rect x="238" y="154" width="118" height="32" rx="4" fill="#e0eaf0" />
+  <text x="297" y="176" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.045</text>
+  <rect x="368" y="154" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="427" y="176" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.143</text>
+  <rect x="498" y="154" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="557" y="176" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.064</text>
+  <rect x="628" y="154" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="687" y="176" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.081</text>
+  <rect x="758" y="154" width="118" height="32" rx="4" fill="#006960" />
+  <text x="817" y="176" fill="white" font-size="16" text-anchor="middle" font-weight="bold">0.024</text>
+  <text x="18" y="212" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">trees-14</text>
+  <rect x="238" y="190" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="297" y="212" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.365</text>
+  <rect x="368" y="190" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="427" y="212" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.800</text>
+  <rect x="498" y="190" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="557" y="212" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.578</text>
+  <rect x="628" y="190" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="687" y="212" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.389</text>
+  <rect x="758" y="190" width="118" height="32" rx="4" fill="#006960" />
+  <text x="817" y="212" fill="white" font-size="16" text-anchor="middle" font-weight="bold">0.173</text>
+  <text x="18" y="248" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">trees-15</text>
+  <rect x="238" y="226" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="297" y="248" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.742</text>
+  <rect x="368" y="226" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="427" y="248" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">1.716</text>
+  <rect x="498" y="226" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="557" y="248" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">1.187</text>
+  <rect x="628" y="226" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="687" y="248" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">1.151</text>
+  <rect x="758" y="226" width="118" height="32" rx="4" fill="#006960" />
+  <text x="817" y="248" fill="white" font-size="16" text-anchor="middle" font-weight="bold">0.363</text>
+  <text x="18" y="284" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">trees-16</text>
+  <rect x="238" y="262" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="297" y="284" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">1.483</text>
+  <rect x="368" y="262" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="427" y="284" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">3.663</text>
+  <rect x="498" y="262" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="557" y="284" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">2.651</text>
+  <rect x="628" y="262" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="687" y="284" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">3.062</text>
+  <rect x="758" y="262" width="118" height="32" rx="4" fill="#006960" />
+  <text x="817" y="284" fill="white" font-size="16" text-anchor="middle" font-weight="bold">0.702</text>
+  <text x="18" y="320" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">trees-17</text>
+  <rect x="238" y="298" width="118" height="32" rx="4" fill="#e0eaf0" />
+  <text x="297" y="320" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">2.949</text>
+  <rect x="368" y="298" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="427" y="320" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">9.940</text>
+  <rect x="498" y="298" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="557" y="320" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">6.498</text>
+  <rect x="628" y="298" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="687" y="320" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">6.762</text>
+  <rect x="758" y="298" width="118" height="32" rx="4" fill="#006960" />
+  <text x="817" y="320" fill="white" font-size="16" text-anchor="middle" font-weight="bold">1.484</text>
+  <text x="18" y="356" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">trees-18</text>
+  <rect x="238" y="334" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="297" y="356" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">12.904</text>
+  <rect x="368" y="334" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="427" y="356" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">19.207</text>
+  <rect x="498" y="334" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="557" y="356" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">11.180</text>
+  <rect x="628" y="334" width="118" height="32" rx="4" fill="#fce2c4" />
+  <text x="687" y="356" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">14.137</text>
+  <rect x="758" y="334" width="118" height="32" rx="4" fill="#006960" />
+  <text x="817" y="356" fill="white" font-size="16" text-anchor="middle" font-weight="bold">2.907</text>
+</svg>

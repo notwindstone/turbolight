@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 294" width="900" height="294" font-family="DejaVu Sans, sans-serif">
+  <title>Binary tree timings in milliseconds</title>
+  <rect x="0" y="0" width="900" height="294" rx="4" fill="#f5f8fa" />
+  <text x="18" y="98" fill="#122d42" font-size="16" text-anchor="start" font-weight="bold">Turbolight</text>
+  <text x="18" y="138" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">scriptc 0.6.0</text>
+  <text x="18" y="178" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">Bun 1.4.5</text>
+  <text x="18" y="218" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">Node.js 26.15.0</text>
+  <text x="18" y="258" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">Go 1.26.8</text>
+  <text x="178" y="32" fill="#122d42" font-size="20" text-anchor="start" font-weight="bold">First call</text>
+  <text x="178" y="56" fill="#122d42" font-size="14" text-anchor="start" font-weight="normal">2,047 nodes  ·  ms, lower is better</text>
+  <rect x="178" y="82" width="245" height="20" rx="4" fill="#e1eaf0" />
+  <rect x="178" y="82" width="2.42" height="20" rx="4" fill="#006960" />
+  <text x="496" y="98" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">0.046</text>
+  <rect x="178" y="122" width="245" height="20" rx="4" fill="#e1eaf0" />
+  <rect x="178" y="122" width="2.95" height="20" rx="4" fill="#527698" />
+  <text x="496" y="138" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">0.056</text>
+  <rect x="178" y="162" width="245" height="20" rx="4" fill="#e1eaf0" />
+  <rect x="178" y="162" width="42.18" height="20" rx="4" fill="#527698" />
+  <text x="496" y="178" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">0.802</text>
+  <rect x="178" y="202" width="245" height="20" rx="4" fill="#e1eaf0" />
+  <rect x="178" y="202" width="245.0" height="20" rx="4" fill="#527698" />
+  <text x="496" y="218" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">4.658</text>
+  <rect x="178" y="242" width="245" height="20" rx="4" fill="#e1eaf0" />
+  <rect x="178" y="242" width="6.05" height="20" rx="4" fill="#527698" />
+  <text x="496" y="258" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">0.115</text>
+  <text x="548" y="32" fill="#122d42" font-size="20" text-anchor="start" font-weight="bold">Steady state</text>
+  <text x="548" y="56" fill="#122d42" font-size="14" text-anchor="start" font-weight="normal">32,767 nodes  ·  ms, lower is better</text>
+  <rect x="548" y="82" width="245" height="20" rx="4" fill="#e1eaf0" />
+  <rect x="548" y="82" width="112.96" height="20" rx="4" fill="#006960" />
+  <text x="866" y="98" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">0.373</text>
+  <rect x="548" y="122" width="245" height="20" rx="4" fill="#e1eaf0" />
+  <rect x="548" y="122" width="53.3" height="20" rx="4" fill="#527698" />
+  <text x="866" y="138" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">0.176</text>
+  <rect x="548" y="162" width="245" height="20" rx="4" fill="#e1eaf0" />
+  <rect x="548" y="162" width="125.68" height="20" rx="4" fill="#527698" />
+  <text x="866" y="178" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">0.415</text>
+  <rect x="548" y="202" width="245" height="20" rx="4" fill="#e1eaf0" />
+  <rect x="548" y="202" width="195.33" height="20" rx="4" fill="#527698" />
+  <text x="866" y="218" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">0.645</text>
+  <rect x="548" y="242" width="245" height="20" rx="4" fill="#e1eaf0" />
+  <rect x="548" y="242" width="245.0" height="20" rx="4" fill="#527698" />
+  <text x="866" y="258" fill="#122d42" font-size="16" text-anchor="end" font-weight="normal">0.809</text>
+</svg>
