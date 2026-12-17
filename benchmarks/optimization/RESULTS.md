@@ -43,6 +43,70 @@ median within-pair change in steady time ranged from −1.92% to +0.37%.
 The interquartile ranges overlapped on all six workloads. We found no
 consistent change in steady-state throughput.
 
+## Descending SIMD and Float64 counters (6.4b.4)
+
+Five rounds on 17 December 2026, Linux x64, Ryzen 9 5950X, V8 `085d36ab`,
+Node.js 26.15.0, Bun 1.4.5 and Go 1.26.8. The previous host used the V8
+patch from `0ce6998` with the same frontend and runtime. First and steady
+show previous → new process medians in ms. The other engines show steady
+ms. Each workload used 32,768 elements initially and 262,144 after warmup,
+except `array-rows` with 16,384 rows of width 4 then 16. Results and
+checksums agreed.
+
+```sh
+python3 benchmarks/optimization/run.py array-backward array-private-reverse array-fill array-interleave array-rows \
+  --rounds 5 --previous-host "$PREVIOUS_HOST"
+```
+
+| Workload | First | Steady | Go | Node | Bun |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| array-backward | 0.130 → 0.151 | 0.075 → 0.064 | 0.128 | 0.293 | 0.278 |
+| array-private-reverse | 0.179 → 0.158 | 0.429 → 0.248 | 0.460 | 1.462 | 0.547 |
+| array-fill | 0.163 → 0.142 | 0.071 → 0.064 | 0.121 | 0.114 | 0.177 |
+| array-interleave | 0.184 → 0.176 | 0.104 → 0.098 | 0.216 | 0.195 | 0.194 |
+| array-rows | 0.316 → 0.358 | 0.162 → 0.171 | 0.227 | 0.214 | 0.431 |
+
+Both descending loops emitted `vaddpd` and `vmulpd`. Steady time fell
+15% on the managed loop and 42% on the private loop. Their images grew
+by 294 and 676 bytes respectively. The managed first call took 0.021 ms
+longer. The other three steady differences were smaller than the previous
+interquartile ranges. Interleaving and row offsets still use scalar code.
+
+### Retired instructions
+
+For each host, run the same `tlrun` under `perf stat -e instructions:u`
+with 24 and 88 copies of the steady input, delta 0.01, without tracing.
+Append the same checksum call to both runs where applicable. Subtract
+the shorter count from the longer one and divide by 64. This estimates
+user-space instructions per additional call, including argument handling
+and result printing. Medians of five paired samples follow.
+
+| Workload | Previous | New | Change |
+| --- | ---: | ---: | ---: |
+| array-backward | 1,906,917 | 1,448,183 | −24.1% |
+| array-private-reverse | 6,167,464 | 3,349,460 | −45.7% |
+| array-fill | 1,448,169 | 1,448,173 | <0.01% |
+| array-interleave | 2,627,689 | 2,627,707 | <0.01% |
+| array-rows | 3,692,766 | 3,692,689 | <0.01% |
+
+Across all 26 array and matrix kernels in `run.py`, the largest increase
+was 0.003% on `array-stride`. The two allocation probes varied more
+(−0.18% and −0.31%). Only the two descending kernels changed image size.
+The instruction counts give no evidence of a steady regression on
+`array-rows` despite its higher median time.
+
+For example, collect one pair of counts for a managed reverse image with
+the following Bash loop. Repeat for each image and compare the medians.
+
+```bash
+for n in 24 88; do
+  args=()
+  for ((i = 0; i < n; ++i)); do args+=('[262144,0.01]'); done
+  perf stat -e instructions:u -- v8/out/x64.release/runtime/dist/tlrun \
+    "$IMAGE" "${args[@]}" '[0,0]' >/dev/null
+done
+```
+
 ## Managed SIMD with range guards (6.4b.3)
 
 Seven rounds on 16 December 2026, Linux x64, Ryzen 9 5950X, V8 `085d36ab`,

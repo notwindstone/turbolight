@@ -1050,7 +1050,8 @@ share the same operation schedule and packed emitter. The planner verifies
 that each base and external pointer came from the corresponding view.
 After the scalar trip and range guards, a nonempty managed loop requires
 an off-heap base, a fixed, attached, unshared, mutable buffer and enough bytes in the
-view for `limit * element_width`. The checked limit is a nonnegative Int32.
+view for `extent * element_width`. The extent is the exclusive upper bound
+on the accessed indices, either `limit` ascending or `start + 1` descending.
 The byte count fits a 64-bit machine word.
 
 For each potentially aliasing pair involving a write, compare the actual
@@ -1068,7 +1069,28 @@ one scalar iteration for the original stack check and frame state. The
 managed path never restarts the loop from the beginning after a packed store.
 `--explain` reports `managed-loop lanes=2 simd=f64x2` and the view and
 range-check counts under `managed-ranges`. These entries describe generated
-code. Runtime guards can still choose scalar execution.
+code. Runtime guards can still choose scalar execution. The `operations=`
+count describes the group schedule before dead-code elimination. For
+example, a Float64 counter update used only on the scalar backedge can
+appear in the schedule and disappear from the packed machine code.
+
+**Descending groups and Float64 counters (6.4b.4).** The shared emitter
+keeps lanes in increasing address order. For a descending loop with
+`i >= limit`, use indices `[i - 1, i]` when `i > limit`, then subtract two.
+Compare the next counter as signed because the last private pair can
+leave it at −1. Managed loops reserve the last iteration by raising the
+inclusive lower bound by one. The range guards still cover the original
+trip count. Only independent, directly indexed unit-step accesses qualify.
+Affine offsets and strides retain their scalar range and dependency checks.
+
+A Float64 induction variable can supply both indices and values. Require
+exact nonnegative Int32 endpoints and check the sign bit of the start
+so a body observing `-0` runs scalar. Private loops check the highest index
+against the span length and all original bounds. `domain=guarded` marks
+dependencies proven under those checks. The unmodified scalar loop handles
+failed private guards. In managed loops the scalar counter and its integer
+index resume together at the first unprocessed iteration. Preserve the
+original Float64 start when no group ran, including on an empty trip.
 
 | Technique | Purpose in Turboshaft |
 | --- | --- |

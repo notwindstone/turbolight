@@ -1819,6 +1819,8 @@ test("private buffer descending full overwrite includes the peeled last element"
       return total;
     }
   `);
+  assert.match(diagnostics, /typed-memory storage=private .*domain=guarded/);
+  assert.match(diagnostics, /private-loop lanes=2 simd=f64x2/);
   assert.match(diagnostics, /zero=elided/);
   const result = run("[8,2]", "[7,-1]", "[1,2]", "[0,2]");
   assert.equal(result.status, 0, result.stderr);
@@ -2190,6 +2192,7 @@ for (const [label, stride, target, relation, expected] of [
       }
     `, "--module", "run", ["--explain"]);
     assert.ok(diagnostics.includes(`typed-memory storage=managed accesses=2 ${relation}`), diagnostics);
+    assert.doesNotMatch(diagnostics, /managed-loop lanes=/);
     const result = run("[6]");
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, `${expected}\n`);
@@ -2256,6 +2259,24 @@ for (const storage of ["ArrayBuffer", "SharedArrayBuffer"]) {
   });
 }
 
+for (const profile of [[], ["--compat"]]) {
+  test(`descending SIMD resumes at the first unprocessed counter ${profile}`, t => {
+    const { run, diagnostics } = compileFixture(t, `
+      const values = new Float64Array(64);
+      export function run(end: number) {
+        let i = 63;
+        for (; i >= end; --i) values[i] = values[i] + 1;
+        return i + values[63] * 10000 + values[62] * 1000 + values[1] * 100 + values[0] * 10;
+      }
+    `, "--module", "run", ["--explain", ...profile]);
+    assert.match(diagnostics, /typed-loop step=-1 bounds=1/);
+    assert.match(diagnostics, /managed-loop lanes=2 simd=f64x2/);
+    const result = run("[64]", "[63]", "[62]", "[1]", "[0]", "[0.5]", "[-1]", "[64]");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "63\n10062\n21061\n32100\n43209\n54310\n65418\n65483\n");
+  });
+}
+
 test("typed memory reports same-iteration dependencies for descending stores", t => {
   const { run, diagnostics } = compileFixture(t, `
     const values = new Float64Array(64);
@@ -2265,6 +2286,7 @@ test("typed memory reports same-iteration dependencies for descending stores", t
     }
   `, "--module", "run", ["--explain"]);
   assert.match(diagnostics, /typed-memory storage=managed accesses=2 disjoint=0 same-iteration=2 carried=0 may-alias=0 unknown=0/);
+  assert.doesNotMatch(diagnostics, /managed-loop lanes=/);
   const result = run("[0]", "[1.5]", "[64]");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "2\n4\n4\n");

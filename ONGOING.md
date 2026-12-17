@@ -1,5 +1,16 @@
 # Ongoing work
 
+## Unit-step typed-array SIMD
+
+**Status** — Complete. Gemini 4 Neon found no correctness blockers.
+All 232 tests and 1,201 differential cases passed. The [measurements](benchmarks/optimization/RESULTS.md#descending-simd-and-float64-counters-64b4)
+cover both reverse loops and instruction counts across 26 kernels.
+
+**Follow-up** — Keep affine SIMD separate. Start with contiguous translations
+such as `out[base + i]`. Reuse the scalar range proof and derive byte ranges
+per access before checking overlap. Interleaved loads need a different
+lane schedule. M2 remains the next planned milestone.
+
 ## M2 — Cross-module optimization
 
 **Status** — Planned. M1 shipped in `0bcdf66`. Gemini 4 Neon reviewed the M2

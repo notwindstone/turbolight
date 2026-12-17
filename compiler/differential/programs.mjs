@@ -232,6 +232,62 @@ const fixtures = [
   })),
   ...["Int8", "Uint8", "Uint8Clamped", "Int16", "Uint16", "Int32", "Uint32", "Float32", "Float64"].map(numericView),
   {
+    name: "private-reverse-mixed",
+    marker: "domain=guarded",
+    source: `export function run(n: number, start: number, end: number, scale: number) {
+      const Small = Float32Array;
+      const Large = Float64Array;
+      const a = new Small(n);
+      const b = new Large(n);
+      for (let i = start * 1; i >= end; --i) {
+        a[i] = i * scale;
+        b[i] = a[i] - i;
+      }
+      let total = 0;
+      for (let i = 0; i < n; ++i) total += b[i];
+      return total;
+    }`,
+    batches: [
+      { calls: ["[8,7,0,0.1]", "[7,6,0,-0.2]", "[9,7,2,1.3]", "[4,2,2,3]",
+                "[4,0,1,1]", "[5,4,0.5,2]"], nativePrefix: 6 },
+      ...independent(["[7,6.5,0,3]", "[7,7,0,2]", "[8,7,-1,2]", '[7,"6",0,2]']),
+    ],
+  },
+  {
+    name: "managed-reverse-overlap",
+    marker: "managed-ranges views=2 disjoint-checks=1",
+    source: `const bytes = new ArrayBuffer(2048);
+      const input = new Float64Array(bytes, 8, 64);
+      const shifted = new Float64Array(bytes, 0, 64);
+      const separate = new Float64Array(bytes, 1024, 64);
+      export function run(start: number, end: number, overlap: boolean) {
+        const out = overlap ? shifted : separate;
+        let i = start * 1;
+        for (; i >= end; --i) out[i] = input[i] + i + 1;
+        return observe(i, out[0], out[1], out[2], out[31], out[62], out[63]);
+      }`,
+    batches: [
+      { calls: ["[63,0,false]", "[62,2,false]", "[63,0,true]", "[31,1,true]",
+                "[2,2,false]", "[1,2,true]", "[7,0.5,true]"], nativePrefix: 7 },
+      ...independent(["[64,0,true]", "[3,-1,false]", "[7.5,0,false]", '["7",0,true]']),
+    ],
+  },
+  {
+    name: "managed-floating-start",
+    marker: "managed-loop lanes=2 simd=f64x2",
+    source: `const values = new Float64Array(64);
+      export function run(start: number, end: number) {
+        let i = start * 1;
+        for (; i < end; ++i) values[i] = 1 / i;
+        return observe(i, values[0], values[1], values[31], values[62], values[63]);
+      }`,
+    batches: [
+      { calls: ["[0,64]", "[-0,64]", "[-0,0]", "[1,64]", "[2,3]", "[3,3]",
+                "[4,7.25]"], nativePrefix: 7 },
+      ...independent(["[0.5,5]", "[-1,5]", "[60,65]", "[2147483648,1]", '[null,3]']),
+    ],
+  },
+  {
     name: "managed-mixed-ranges",
     marker: "managed-ranges views=2 disjoint-checks=1",
     source: `const bytes = new ArrayBuffer(2048);

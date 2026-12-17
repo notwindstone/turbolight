@@ -9,7 +9,10 @@ comparison and the module size experiment.
 [Steady state and memory](#standard-workloads) · [Startup and first call](#startup-and-first-call) · [Compilation](#compilation-time) · [Diagnostics](#diagnostic-workloads) · [Reproduce](#reproduce-the-report)
 
 The runtime measurements predate [profile-guided runtime layout](benchmarks/optimization/RESULTS.md#profile-guided-runtime-layout).
-We measured compilation separately on 17 December.
+We measured compilation separately on 17 December. For the later
+[descending SIMD measurements](benchmarks/optimization/RESULTS.md#descending-simd-and-float64-counters-64b4),
+see the comparison of first calls, steady-state times and retired instructions
+for `array-backward` and `array-private-reverse`.
 
 ## Standard workloads
 
