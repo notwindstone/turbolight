@@ -4,6 +4,8 @@ Turbolight is an ahead-of-time (AOT) compiler for strict-mode JavaScript. It use
 to guide speculative optimization in V8's TurboFan and Turboshaft pipelines. When a prediction fails,
 execution takes a generic path or deoptimizes into Ignition, V8's bytecode interpreter.
 
+Use [ONGOING.md](ONGOING.md) to record current tasks, their status, and next steps.
+
 ## Goals
 
 - Match the steady-state throughput of Go and other AOT-compiled languages with garbage collection.
