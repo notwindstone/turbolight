@@ -1610,6 +1610,39 @@ The runner drains V8 microtasks for Promise results before printing the
 fulfilled value or reporting rejection. A still-pending Promise is an error.
 There is no host event loop, timer service or module resolver.
 
+### Startup code layout
+
+LLD uses [runtime/tlrun.order](runtime/tlrun.order) to place functions
+sampled during initialization near each other in the Linux x64 runner.
+The aim is to touch fewer executable pages before the first result.
+The order file is a Ninja input to the `tlrun` link only. The compiler host,
+snapshot generators and application images keep their existing layouts.
+Normal builds need neither profiling access nor additional deployment files.
+
+To check the profile after a V8 or toolchain update, build the deployment
+and an unordered control from the same objects, then run the symbol check.
+
+```sh
+python3 scripts/build_runtime.py
+python3 scripts/build_runtime.py runtime/tlrun-plain
+python3 scripts/profile_runtime.py
+```
+
+LLD tolerates missing names so a local source change can still build.
+The check uses `nm` to flag stale or duplicate entries and counts the
+4 KiB pages that contain sampled function addresses in each executable.
+This count measures layout. Use the [benchmark runner](benchmarks/optimization/README.md#comparing-runtime-layouts)
+to measure actual resident memory and steady-state performance.
+
+To replace the profile, run `python3 scripts/profile_runtime.py --refresh`
+after building the control. This requires Linux `perf` access to minor faults
+and user CPU cycles. The script runs one iteration of the numeric fixture in
+fresh processes under both profiles. It records symbols in first-seen order
+from minor faults, then appends additional symbols from cycle samples.
+Only text symbols in the unordered executable qualify. Sampling varies
+between runs. Review the generated change, rebuild the deployment, repeat
+the check and benchmark, and run differential tests before adopting it.
+
 ## Checking the compiler frontend
 
 The [frontend](compiler/frontend.ts) and its [IR types](compiler/ir.ts)

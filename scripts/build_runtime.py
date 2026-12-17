@@ -70,9 +70,14 @@ def link(original, target, replace, extra=()):
     content = " ".join(inputs)
     if not rsp.exists() or rsp.read_text() != content:
         rsp.write_text(content)
+    dependencies = [str(rsp)]
     if target == "runtime/tlrun":
         args += ["-Wl,--error-limit=0", "-Wl,-Map=runtime/tlrun.map"]
-    edge(target, inputs + [str(rsp)], args)
+        # Only the deployed runner uses the offline Linux x64 startup profile.
+        order = "../../../runtime/tlrun.order"
+        args += [f"-Wl,--symbol-ordering-file={order}", "-Wl,--no-warn-symbol-ordering"]
+        dependencies.append(order)
+    edge(target, inputs + dependencies, args)
 
 
 # Embedded bytecode handlers are generated at build time. Use a separate
@@ -157,10 +162,15 @@ def host_object(obj):
 
 
 link("d8", "runtime/tlcompile", host_object)
-link("d8", "runtime/tlrun", deployment, [image, loader, disabled, stub, main])
+runtime_objects = [image, loader, disabled, stub, main]
+link("d8", "runtime/tlrun", deployment, runtime_objects)
+link("d8", "runtime/tlrun-plain", deployment, runtime_objects)
 # Only these files belong in the distribution directory.
 (dest / "dist").mkdir(exist_ok=True)
-for name in ("tlrun", "snapshot_blob.bin", "snapshot_frozen.bin", "icudtl.dat"):
+distribution = ("tlrun", "snapshot_blob.bin", "snapshot_frozen.bin", "icudtl.dat")
+for name in distribution:
     edge("runtime/dist/" + name, ["runtime/" + name],
          ["cp", "runtime/" + name, "runtime/dist/" + name])
+# Keep the profiling control out of normal builds and the distribution.
+lines.append("default runtime/tlcompile " + " ".join("runtime/dist/" + name for name in distribution))
 finish()

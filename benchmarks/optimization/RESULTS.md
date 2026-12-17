@@ -1,11 +1,47 @@
 # Reference results
 
 See the [current performance report](../../PERFORMANCE.md) for the comparison
-with scriptc. The historical runs below predate that comparison.
+with scriptc.
 
 For the seven-round baseline at `9538dd4`, including typed-array kernels
 and a recursive depth sweep, see [Performance diagnostics](BASELINE.md).
-The historical experiments below use earlier compiler revisions.
+
+## Profile-guided runtime layout
+
+17 December 2026, Linux x64, Ryzen 9 5950X, V8 `085d36ab`, Node.js
+26.15.0, Bun 1.4.5 and Go 1.26.8. The local release build at `5c01948`
+included pre-existing V8 patch changes. Linking the same objects without
+the [startup order](../../ARCHITECTURE.md#startup-code-layout) reproduced
+the previous executable byte for byte. The two binaries were the same size.
+
+[Reproduce the comparison](README.md#comparing-runtime-layouts) with
+`--compare-layout --rounds 7`. Arrows show unordered → ordered medians.
+RSS is peak MiB for the separate one-call startup process and for the
+timed batch. First and steady times are milliseconds. Go, Node and Bun
+show steady times. All calls agreed, including the array checksum.
+
+| Workload | Startup RSS | Batch RSS | First | Steady | Go | Node | Bun |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| trees | 15.39 → 13.94 | 15.68 → 14.00 | 0.041 → 0.042 | 0.348 → 0.360 | 0.872 | 0.551 | 0.357 |
+| arrays | 15.29 → 14.02 | 17.22 → 15.58 | 0.164 → 0.178 | 0.248 → 0.254 | 0.421 | 1.442 | 0.437 |
+| maps | 15.43 → 14.09 | 29.84 → 28.53 | 0.324 → 0.316 | 1.668 → 1.618 | 1.251 | 2.309 | 1.529 |
+| matrix | 15.15 → 14.03 | 18.39 → 16.93 | 0.085 → 0.089 | 0.221 → 0.228 | 0.194 | 0.428 | 0.706 |
+| array-copy | 17.30 → 15.96 | 19.27 → 18.08 | 0.159 → 0.139 | 0.072 → 0.070 | 0.228 | 0.122 | 0.132 |
+| numeric | 14.98 → 13.84 | 15.05 → 13.86 | 1.382 → 1.385 | 13.707 → 13.746 | 13.719 | 13.896 | 13.821 |
+
+In a separate startup test we alternated the two executables for 40 pairs
+after four warm-up pairs per input. Each process made one call without
+`--trace`. The inputs were a 1×1 matrix under both profiles, a 64×64 matrix
+and a depth-10 tree under the frozen profile. Median peak RSS fell by
+1.32–1.38 MiB. Wall-time interquartile ranges overlapped on every input.
+The profile was collected on the numeric fixture only.
+
+The seven-round steady medians moved in both directions. We repeated
+the timed batches for 40 pairs of processes per workload, alternating
+which runner went first and checking each result against Node. The
+median within-pair change in steady time ranged from −1.92% to +0.37%.
+The interquartile ranges overlapped on all six workloads. We found no
+consistent change in steady-state throughput.
 
 ## Managed SIMD with range guards (6.4b.3)
 

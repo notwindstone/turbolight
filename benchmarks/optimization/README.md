@@ -61,6 +61,7 @@ Other build failures and mismatched results stop the run.
 | ordinary | Turbolight with `--no-inline --no-scalar-calls` |
 | private | Turbolight with `--no-inline`. Helpers can receive separate field values. |
 | default | Turbolight with its usual optimizations, including inlining |
+| plain | `--compare-layout` runs the default image with the unordered deployment executable. |
 | previous | `--previous-host PATH` adds a saved `tlcompile` with default options. |
 | managed-buffers | Added by `--private-buffers`: compile with `--no-private-buffers` to compare with the enabled default in the same run. |
 | zeroed-buffers | Also added by `--private-buffers`: use `--keep-buffer-zeroing` to isolate the benefit of omitting initialization. |
@@ -84,6 +85,23 @@ functions. The compiler can add private functions. The runner checks the private
 call diagnostics and the number of functions that TurboFan inlines.
 The initializer and entry must run in native code. The entry must retain
 its original bytecode and have no feedback vector.
+
+### Comparing runtime layouts
+
+Build both executables from the same checkout before comparing them.
+The [startup order](../../ARCHITECTURE.md#startup-code-layout) applies only
+to the default runner. Both processes load the same `default/app.tli`.
+The JSON includes the SHA-256 digest of each executable, the peak RSS
+of the separate one-call process (`startup_peak_kib`) and the peak RSS
+of the timed batch (`peak_kib`). Compare runs on the same filesystem with
+both executables warmed. File caching can affect how many pages become resident.
+
+```sh
+python3 scripts/build_runtime.py
+python3 scripts/build_runtime.py runtime/tlrun-plain
+python3 benchmarks/optimization/run.py trees arrays maps matrix array-copy numeric \
+  --compare-layout --rounds 7 --json /tmp/layout.json
+```
 
 ## Timing
 

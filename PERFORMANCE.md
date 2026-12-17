@@ -4,6 +4,9 @@ This is the current reproducible performance report. Historical milestone
 comparisons and optimization-specific experiments remain in
 [`benchmarks/optimization/RESULTS.md`](benchmarks/optimization/RESULTS.md).
 
+The tables below predate [profile-guided runtime layout](benchmarks/optimization/RESULTS.md#profile-guided-runtime-layout).
+That comparison reports the effect of function ordering on peak RSS and timing.
+
 ## Environment
 
 We measured Turbolight, Go, Node and Bun on 16 December 2026 on Linux 7.0.0-44-generic, AMD Ryzen 9 5950X

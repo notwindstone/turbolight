@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 NODE = ROOT / "tools/node-v26.15.0-linux-x64/bin/node"
 BUN = ROOT / "tools/bun-linux-x64/bun"
 RUNNER = ROOT / "v8/out/x64.release/runtime/dist/tlrun"
+PLAIN = RUNNER.parent.parent / "tlrun-plain"
 D8 = ROOT / "v8/out/x64.release/d8"
 DRIVER = ROOT / "compiler/compile.mjs"
 INLINE_COUNTS = {"numeric": 0, "trees": 2, "arrays": 0, "maps": 0, "matrix": 0,
@@ -142,8 +143,9 @@ def build(name, directory, include_d8):
 
 
 def command_for(directory, label, calls, probe=False):
-    if label in CONFIGS:
-        command = [RUNNER, "--trace", directory / label / "app.tli", *map(json.dumps, calls)]
+    if label in CONFIGS or label == "plain":
+        runner, image = (PLAIN, "default") if label == "plain" else (RUNNER, label)
+        command = [runner, "--trace", directory / image / "app.tli", *map(json.dumps, calls)]
     elif label.startswith("Go"):
         command = [directory / label]
         if probe:
@@ -164,7 +166,7 @@ def invoke(name, directory, label, calls, probe=False):
     proc = execute(directory.parent / "measure", *command)
     stats = re.search(r"wall_ns=(\d+) peak_kib=(\d+) minor_faults=(\d+)", proc.stderr)
     record = dict(wall_ms=int(stats[1]) / 1e6, peak_kib=int(stats[2]), minor_faults=int(stats[3]))
-    if label in CONFIGS:
+    if label in CONFIGS or label == "plain":
         expected = 0 if label in ("ordinary", "private") else INLINE_COUNTS.get(name, 1)
         times = [int(x) / 1e6 for x in re.findall(
             r"call_ns=(\d+) native=1 feedback=0 unchanged=1", proc.stderr)]
@@ -237,7 +239,8 @@ def benchmark(name, directory, rounds, builds, depth=None):
         for label in labels[offset:] + labels[:offset]:
             start = checked(label, "startup", [(1, 0.25)])
             run = checked(label, "timed", calls)
-            run.update(startup_ms=start["wall_ms"], startup_minor_faults=start["minor_faults"],
+            run.update(startup_ms=start["wall_ms"], startup_peak_kib=start["peak_kib"],
+                       startup_minor_faults=start["minor_faults"],
                        first_ms=run["times_ms"][0],
                        steady_ms=median(run["times_ms"][measured]))
             samples[label].append(run)
@@ -248,7 +251,7 @@ def benchmark(name, directory, rounds, builds, depth=None):
             artifacts[label].update({k: stats[k] for k in ("mallocs", "heap_bytes", "young_bytes")
                                      if k in stats})
         summary = {k: median(row[k] for row in rows)
-                   for k in ("first_ms", "steady_ms", "startup_ms", "peak_kib", "minor_faults")}
+                   for k in ("first_ms", "steady_ms", "startup_ms", "startup_peak_kib", "peak_kib", "minor_faults")}
         if rounds > 1:
             low, _, high = quantiles([row["steady_ms"] for row in rows], method="inclusive")
             summary["steady_iqr_ms"] = high - low
@@ -269,6 +272,8 @@ if __name__ == "__main__":
     parser.add_argument("--diagnostics", action="store_true", help="Run kernels and the tree depth sweep")
     parser.add_argument("--scriptc", action="store_true", help="Compile the TypeScript fixtures with scriptc on PATH")
     parser.add_argument("--d8", action="store_true", help="Include the checkout's V8 shell")
+    parser.add_argument("--compare-layout", action="store_true",
+                        help="Also run the default image with runtime/tlrun-plain")
     parser.add_argument("--previous-host", type=Path,
                         help="Also compile with a saved tlcompile compatible with this frontend and runtime")
     parser.add_argument("--private-buffers", action="store_true", help="Compare default with private buffers disabled")
@@ -302,6 +307,11 @@ if __name__ == "__main__":
                 for chunk in iter(lambda: binary.read(1 << 20), b""):
                     digest.update(chunk)
             versions[f"{key}_host_sha256"] = digest.hexdigest()
+    if args.compare_layout:
+        if not os.access(PLAIN, os.X_OK):
+            parser.error("Build runtime/tlrun-plain with scripts/build_runtime.py first")
+        for key, runner in [("plain", PLAIN), ("default", RUNNER)]:
+            versions[f"{key}_runner_sha256"] = hashlib.sha256(runner.read_bytes()).hexdigest()
     if args.scriptc:
         versions["scriptc"] = execute("scriptc", "--version").stdout.strip()
     if args.d8:
@@ -320,6 +330,12 @@ if __name__ == "__main__":
             directory = base / name
             directory.mkdir()
             builds = build(name, directory, args.d8)
+            if args.compare_layout:
+                # The exact same image and runtime data files are used by both links.
+                default = builds["default"]
+                builds["plain"] = dict(image_bytes=default["image_bytes"],
+                                       deploy_bytes=default["deploy_bytes"] - RUNNER.stat().st_size
+                                       + PLAIN.stat().st_size)
             skipped = {}
             if args.scriptc:
                 try:
