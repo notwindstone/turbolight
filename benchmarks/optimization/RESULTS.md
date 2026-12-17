@@ -1,5 +1,8 @@
 # Reference results
 
+See the [current performance report](../../PERFORMANCE.md) for the comparison
+with scriptc. The historical runs below predate that comparison.
+
 For the seven-round baseline at `9538dd4`, including typed-array kernels
 and a recursive depth sweep, see [Performance diagnostics](BASELINE.md).
 The historical experiments below use earlier compiler revisions.

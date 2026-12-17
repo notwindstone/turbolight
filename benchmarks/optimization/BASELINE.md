@@ -1,5 +1,8 @@
 # Performance diagnostics at `9538dd4`
 
+See the [current performance report](../../PERFORMANCE.md) for the comparison
+with scriptc. The historical runs below predate that comparison.
+
 Controlled development measurements, 15 December 2026. Linux x64
 (`7.0.0-44-generic`), AMD Ryzen 9 5950X, four visible CPUs. The V8 checkout
 at `085d36ab1dac861a8212575aa8d5bc9b5598d4f8` matched `patches/v8.patch`.

@@ -66,14 +66,16 @@ The [long-term plan](ARCHITECTURE.md#heap-free-deployment-goal) includes smaller
 The [binary tree example](benchmarks/trees/fixture.ts) builds a tree and sums
 its values. Turbolight passes numbers in registers across recursive calls.
 Each node uses 16 bytes in a [reusable region](ARCHITECTURE.md#reusable-regions)
-for a double and two child offsets. The table shows the earlier stack-buffer baseline.
+for a double and two child offsets. We measured
+scriptc one day after the other engines on the same machine.
 
 | Engine | First call, 2,047 nodes | Steady state, 32,767 nodes |
 | --- | ---: | ---: |
-| **Turbolight** | **0.046 ms** | **0.360 ms** |
-| Bun 1.4.5 | 0.739 ms | 0.412 ms |
-| Node.js 26.15.0 | 0.653 ms | 0.697 ms |
-| [Go 1.26.8](benchmarks/trees/fixture.go) | 0.104 ms | 0.895 ms |
+| **Turbolight** | **0.046 ms** | **0.373 ms** |
+| scriptc 0.6.0 | 0.056 ms | 0.176 ms |
+| Bun 1.4.5 | 0.802 ms | 0.415 ms |
+| Node.js 26.15.0 | 4.658 ms | 0.645 ms |
+| [Go 1.26.8](benchmarks/trees/fixture.go) | 0.115 ms | 0.809 ms |
 
 The benchmark ran on an AMD Ryzen 9 5950X. Each process made one call at
 depth 10, then 24 warm-up calls and seven measured calls at depth 14.
@@ -84,9 +86,8 @@ In a [five-round depth sweep](benchmarks/optimization/RESULTS.md#reusable-privat
 reusable storage reduced depth-15 steady time from 1.562 to 0.760 ms.
 Depth 17 still fits. Depth 18 falls back and was slower than the previous build.
 
-To repeat the [benchmark](benchmarks/optimization/), run
-`python3 benchmarks/optimization/run.py trees --rounds 7`.
-See the [results for all 13 workloads](benchmarks/optimization/RESULTS.md)
-for comparisons beyond binary trees.
-The current all-workload timing and peak-RSS report is in
-[`PERFORMANCE.md`](PERFORMANCE.md).
+With [scriptc on PATH](benchmarks/optimization/README.md#run-the-suite), run
+`python3 benchmarks/optimization/run.py trees --scriptc --rounds 7`.
+See [the full report](PERFORMANCE.md) for all 13 workloads, diagnostics
+and peak RSS, and [historical results](benchmarks/optimization/RESULTS.md)
+for earlier compiler revisions.

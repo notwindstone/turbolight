@@ -23,6 +23,19 @@ command checks the three stages of dead-field elimination in one round.
 The runner uses the Node.js and Bun executables in `tools/`.
 It builds each program in a temporary directory.
 
+To include scriptc, install the compiler and put its executable on `PATH`.
+The [performance report](../../PERFORMANCE.md) uses the following version.
+
+```sh
+npm install --prefix /tmp/tl-scriptc scriptc@0.6.0
+export PATH="/tmp/tl-scriptc/node_modules/.bin:$PATH"
+python3 benchmarks/optimization/run.py trees --scriptc --rounds 7
+```
+
+When scriptc reports `SC1090` (unsupported operation), the runner prints
+the diagnostic and records it in the fixture’s `skipped.scriptc` JSON field.
+Other build failures and mismatched results stop the run.
+
 ## Workloads
 
 | TypeScript | Go | What the test measures |
@@ -53,6 +66,7 @@ It builds each program in a temporary directory.
 | zeroed-buffers | Also added by `--private-buffers`: use `--keep-buffer-zeroing` to isolate the benefit of omitting initialization. |
 | Go | Standard `go build` |
 | Go-noinline | `go build -gcflags=-l` disables inlining in the test package. |
+| scriptc | `--scriptc` builds [driver.ts](driver.ts) and the original TypeScript fixture as a native executable with default release settings. |
 | Node, Bun | Both engines execute the JavaScript from the ordinary build. |
 
 For a host-only comparison, save the previous `tlcompile` alongside its
@@ -191,7 +205,7 @@ validation, tracing, GC and shutdown. They are **not** per-loop counts.
   The Go build can use its existing cache. The test excludes the cost
   to build Turbolight itself.
 - **Package size** includes the Turbolight runtime directory and image,
-  the Go executable, or the JavaScript engine, module and driver.
+  the Go or scriptc executable, or the JavaScript engine, module and driver.
   It excludes shared system libraries.
 - **Allocations** use a separate process and one call. Go reports the
   changes in `Mallocs` and `TotalAlloc`. Turbolight reports bytes in the

@@ -1,4 +1,4 @@
-"""Compare Turbolight, Go, Node and Bun on equivalent workloads."""
+"""Compare Turbolight, Go, Node, Bun and optionally scriptc on equivalent workloads."""
 import argparse
 import hashlib
 import json
@@ -84,6 +84,16 @@ def execute(*command, cwd=ROOT):
     return process
 
 
+def build_scriptc(name, directory):
+    source = ROOT / "benchmarks" / ("trees" if name == "trees-depth" else name)
+    shutil.copy(HERE / "driver.ts", directory)
+    shutil.copy(source / "fixture.ts", directory)
+    start = perf_counter()
+    execute("scriptc", "build", "driver.ts", "-o", "scriptc-bench", cwd=directory)
+    return dict(build_ms=(perf_counter() - start) * 1000,
+                deploy_bytes=(directory / "scriptc-bench").stat().st_size)
+
+
 def build(name, directory, include_d8):
     source = ROOT / "benchmarks" / ("trees" if name == "trees-depth" else name)
     artifacts = {}
@@ -139,6 +149,8 @@ def command_for(directory, label, calls, probe=False):
         if probe:
             command.append("--alloc")
         command.extend(str(arg) for call in calls for arg in call)
+    elif label == "scriptc":
+        command = [directory / "scriptc-bench", *(str(arg) for call in calls for arg in call)]
     elif label == "d8":
         command = [D8, "--module", directory / "ordinary/measure.mjs", "--", json.dumps(calls)]
     else:
@@ -231,7 +243,7 @@ def benchmark(name, directory, rounds, builds, depth=None):
             samples[label].append(run)
     print("engine       first_ms steady_ms start_ms RSS_MiB build_ms pkg_MiB mallocs heap_B young_B")
     for label, rows in samples.items():
-        if label not in ("Node", "Bun", "d8"):
+        if label not in ("Node", "Bun", "d8", "scriptc"):
             stats = checked(label, "probe", [(probe, 0.01)])
             artifacts[label].update({k: stats[k] for k in ("mallocs", "heap_bytes", "young_bytes")
                                      if k in stats})
@@ -255,6 +267,7 @@ if __name__ == "__main__":
     choices = [*FIXTURES, *KERNELS, "trees-depth"]
     parser.add_argument("fixtures", nargs="*", help=", ".join(choices))
     parser.add_argument("--diagnostics", action="store_true", help="Run kernels and the tree depth sweep")
+    parser.add_argument("--scriptc", action="store_true", help="Compile the TypeScript fixtures with scriptc on PATH")
     parser.add_argument("--d8", action="store_true", help="Include the checkout's V8 shell")
     parser.add_argument("--previous-host", type=Path,
                         help="Also compile with a saved tlcompile compatible with this frontend and runtime")
@@ -289,6 +302,8 @@ if __name__ == "__main__":
                 for chunk in iter(lambda: binary.read(1 << 20), b""):
                     digest.update(chunk)
             versions[f"{key}_host_sha256"] = digest.hexdigest()
+    if args.scriptc:
+        versions["scriptc"] = execute("scriptc", "--version").stdout.strip()
     if args.d8:
         versions["d8"] = execute(D8, "--version").stdout.strip()
     cpu = next(line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
@@ -305,10 +320,22 @@ if __name__ == "__main__":
             directory = base / name
             directory.mkdir()
             builds = build(name, directory, args.d8)
+            skipped = {}
+            if args.scriptc:
+                try:
+                    builds["scriptc"] = build_scriptc(name, directory)
+                except RuntimeError as error:
+                    diagnostic = re.search(r"error SC1090: .*", str(error))
+                    if not diagnostic:
+                        raise
+                    skipped["scriptc"] = diagnostic[0]
+                    print(f"{name}: skipping scriptc ({diagnostic[0]})", flush=True)
             for depth in DEPTHS if name == "trees-depth" else (None,):
                 key = f"trees-{depth}" if depth else name
                 results["fixtures"][key] = benchmark("trees" if depth else name, directory,
                                                      args.rounds, builds, depth)
+                if skipped:
+                    results["fixtures"][key]["skipped"] = skipped
                 if args.json:
                     args.json.write_text(json.dumps(results, indent=2) + "\n")
                 if args.perf:
