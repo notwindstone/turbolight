@@ -1689,10 +1689,14 @@ the check and benchmark, and run differential tests before adopting it.
 
 ## Checking the compiler frontend
 
-The [frontend](compiler/frontend.ts) and its [IR types](compiler/ir.ts)
-use strict TypeScript. The pinned Node.js runtime strips types when it
-loads the compiler. This step does not check types. Run the separate type
-check from the repository root with the local toolchain.
+The frontend uses the Go-based TypeScript compiler through the
+`typescript/sync` and `typescript/ast` APIs. We pin TypeScript 7.1.1-rc
+because the native API is still changing. Bun installs the platform
+binary as an optional dependency. Keep optional dependencies enabled.
+
+Node strips types when loading the compiler itself. To check the
+[frontend](compiler/frontend.ts) and its [IR types](compiler/ir.ts),
+run these commands from the repository root.
 
 ```sh
 (
@@ -1703,9 +1707,18 @@ check from the repository root with the local toolchain.
 ```
 
 The [compiler configuration](compiler/tsconfig.json) applies to the
-frontend. The compiler checks application sources with the options in
-`compileUnit`. The two `.mjs` launchers preserve existing command lines.
-The compiler still emits JavaScript modules for V8.
+frontend. For each application, `compileUnit` creates a fresh native
+program with strict checks and library diagnostics enabled. It collects
+diagnostics and emits the selected file and source map in memory. All
+type and symbol queries use that same program. The frontend resolves
+declaration handles while the session is live and closes it even on errors.
+
+[Native queries](compiler/typescript.ts) cross a process boundary.
+The frontend batches identifier and operand queries and caches results
+only for the current module. It checks library provenance from the
+declaration's file metadata, avoiding a transfer of the entire library
+syntax tree. Generated JavaScript is parsed separately for
+[site binding](compiler/sites.ts). Source positions remain UTF-16 offsets.
 
 ## Running the current compiler
 

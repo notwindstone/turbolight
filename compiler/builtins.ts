@@ -1,4 +1,4 @@
-import ts from "typescript";
+import * as ts from "./typescript.ts";
 import type { BuiltinSummary } from "./ir.ts";
 
 // Conditional effects for future escape analysis. A TypeScript declaration
@@ -6,15 +6,13 @@ import type { BuiltinSummary } from "./ir.ts";
 const math = new Set(["abs", "ceil", "floor", "round", "sqrt", "trunc"]);
 
 export function builtinSummary(node: ts.CallExpression, program: ts.Program,
-                               checker: ts.TypeChecker): BuiltinSummary | undefined {
+                               checker: ts.Checker): BuiltinSummary | undefined {
   const access = node.expression;
   if (!ts.isPropertyAccessExpression(access) || access.questionDotToken ||
       node.questionDotToken || node.arguments.some(ts.isSpreadElement)) return;
   const root = access.expression;
   const name = access.name.text;
-  const fromLib = (declaration: ts.Node | undefined) => declaration &&
-    program.isSourceFileDefaultLibrary(declaration.getSourceFile());
-  if (ts.isIdentifier(root) && fromLib(checker.getSymbolAtLocation(root)?.valueDeclaration)) {
+  if (ts.isIdentifier(root) && ts.fromDefaultLibrary(program, checker.getSymbolAtLocation(root)?.valueDeclaration)) {
     if (root.text === "Math" && math.has(name)) {
       return {
         target: "Math." + name, requires: ["frozen-global", "number-argument"],
@@ -31,7 +29,7 @@ export function builtinSummary(node: ts.CallExpression, program: ts.Program,
   // An own property, a proxy or a subclass can change the method or its
   // effects. These summaries stay conditional even under frozen intrinsics.
   if (!checker.isArrayType(checker.getTypeAtLocation(root)) ||
-      !fromLib(checker.getResolvedSignature(node)?.declaration)) return;
+      !ts.fromDefaultLibrary(program, checker.getResolvedSignature(node)?.declaration)) return;
   if (name === "push") {
     return {
       target: "Array.prototype.push", requires: ["builtin-identity", "ordinary-writable-array"],

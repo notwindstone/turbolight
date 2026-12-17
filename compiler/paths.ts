@@ -1,11 +1,11 @@
-import ts from "typescript";
+import * as ts from "./typescript.ts";
 import { unwrap, type Numeric } from "./ast.ts";
 import { at, type FunctionIR, type ModuleIR, type Program } from "./ir.ts";
 import { aggregateInputOp, binaryOp, compoundAssignOp, LeafLimit, LeafOp, LeafProgramBuilder } from "./leaf-isa.ts";
 
 // Each distinct path gets one private argument. The caller must prove
 // ordinary data properties and check every number before calling this code.
-export function pathProgram(parameter: ts.Symbol, checker: ts.TypeChecker,
+export function pathProgram(parameter: ts.Symbol, checker: ts.ModuleQueries,
                             numeric: Numeric, ir: ModuleIR) {
   const paths: string[][] = [];
   const builder = new LeafProgramBuilder(false);

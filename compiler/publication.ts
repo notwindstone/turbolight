@@ -1,4 +1,4 @@
-import ts from "typescript";
+import * as ts from "./typescript.ts";
 import type { FunctionBody } from "./ast.ts";
 import type { UseInfo } from "./escape.ts";
 
@@ -19,11 +19,11 @@ export function conditionalPublication(fn: FunctionBody, literal: ts.ObjectLiter
   if (loop && !ts.isForStatement(loop) && !ts.isWhileStatement(loop)) return false;
   function unsupported(node: ts.Node): true | undefined {
     if (ts.isTypeNode(node)) return;
-    if (ts.isFunctionLike(node) || ts.isClassLike(node) || ts.isTryStatement(node) ||
+    if (ts.isFunctionLike(node) || ts.isClassLikeDeclaration(node) || ts.isTryStatement(node) ||
         (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.Using)) ||
         ts.isWithStatement(node) || (ts.isIterationStatement(node, false) && node !== loop))
       return true;
-    return ts.forEachChild(node, unsupported);
+    return node.forEachChild(unsupported);
   }
   if (unsupported(fn.body)) return false;
   let publishers = 0;

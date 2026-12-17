@@ -1,4 +1,4 @@
-import ts from "typescript";
+import * as ts from "./typescript.ts";
 import { unwrap, type FunctionId, type Numeric } from "./ast.ts";
 import type { UseInfo } from "./escape.ts";
 import { at, type AggregateLeaf, type ModuleIR, type NumericLeaf, type ObjectUse, type ObjectRecipe,
@@ -9,7 +9,7 @@ type Owner = ts.FunctionDeclaration | undefined;
 
 // The frontend describes an allocation site. Every dynamic evaluation gets
 // a fresh identity. Bytecode owns sequencing, control flow and frame states.
-export function createVirtualObjects(source: ts.SourceFile, checker: ts.TypeChecker,
+export function createVirtualObjects(source: ts.SourceFile, checker: ts.ModuleQueries,
                                      ir: ModuleIR, id: FunctionId, numeric: Numeric) {
   const { shapes, objects, values } = ir.virtualObjects;
   const expressions: ts.Expression[] = [];
@@ -20,7 +20,7 @@ export function createVirtualObjects(source: ts.SourceFile, checker: ts.TypeChec
   function typeOf(n: ts.Node): ValueType {
     if (numeric(n)) return "number";
     const type = checker.getTypeAtLocation(n);
-    const members = type.isUnion() ? type.types : [type];
+    const members = type.isUnionType() ? type.getTypes() : [type];
     for (const [kind, mask] of [["boolean", ts.TypeFlags.BooleanLike],
       ["string", ts.TypeFlags.StringLike], ["reference", ts.TypeFlags.Object | ts.TypeFlags.NonPrimitive]] as const) {
       if (members.every(t => t.flags & mask)) return kind;
@@ -32,7 +32,8 @@ export function createVirtualObjects(source: ts.SourceFile, checker: ts.TypeChec
     if (!ts.isIdentifier(n) || !owner) return -1;
     const symbol = ts.isShorthandPropertyAssignment(n.parent)
       ? checker.getShorthandAssignmentValueSymbol(n.parent) : checker.getSymbolAtLocation(n);
-    return owner.parameters.findIndex(p => p === symbol?.valueDeclaration);
+    const declaration = symbol?.valueDeclaration?.resolve();
+    return owner.parameters.findIndex(p => p === declaration);
   }
 
   function value(node: ts.Expression, owner: Owner): number {

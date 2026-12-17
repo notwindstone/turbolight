@@ -34,8 +34,9 @@ repeating work that already had observable effects.
 
 On **Linux x64**, [build the patched V8 shell](ARCHITECTURE.md#engine-checkout-and-patches)
 and [install the frontend dependencies](ARCHITECTURE.md#checking-the-compiler-frontend).
-The local toolchains under `tools/` and the V8 checkout are separate from
-this repository.
+The frontend pins TypeScript 7.1.1-rc. Keep optional dependencies enabled
+so Bun installs the native compiler for your platform. The toolchains
+under `tools/` and the V8 checkout are separate from this repository.
 
 From the repository root, build the runtime and compile the
 [tree example](benchmarks/trees/fixture.ts) into a new directory named `demo`.

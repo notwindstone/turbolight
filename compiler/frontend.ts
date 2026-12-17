@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
-import ts from "typescript";
+import metadata from "typescript/package.json" with { type: "json" };
+import * as ts from "./typescript.ts";
 import { createVirtualObjects } from "./virtual-objects.ts";
 import { analyzeEscapes } from "./escape.ts";
 import { builtinSummary } from "./builtins.ts";
@@ -77,58 +78,78 @@ const arrayMethods = new Set([
 
 function isNumber(type: ts.Type): boolean {
   return !!(type.flags & ts.TypeFlags.NumberLike) ||
-    (type.isUnion() && type.types.every(isNumber));
+    (type.isUnionType() && type.getTypes().every(isNumber));
 }
 
 function isString(type: ts.Type): boolean {
   return !!(type.flags & ts.TypeFlags.StringLike) ||
-    (type.isUnion() && type.types.every(isString));
+    (type.isUnionType() && type.getTypes().every(isString));
 }
 
 const options = {
   target: ts.ScriptTarget.ES2023,
   module: ts.ModuleKind.ESNext,
   strict: true,
+  skipLibCheck: false,
+  skipDefaultLibCheck: false,
   sourceMap: true,
   types: [],
-  newLine: ts.NewLineKind.LineFeed,
+  newLine: ts.NewLineKind.LF,
 };
 
 export function compileUnit(input: string): Unit {
-  const file = path.resolve(input);
-  const program = ts.createProgram([file], options);
-  const diagnostics = ts.getPreEmitDiagnostics(program);
-  if (diagnostics.length) {
-    throw new Error(ts.formatDiagnostics(diagnostics, ts.createCompilerHost(options)));
+  const api = new ts.API();
+  try {
+    const file = path.resolve(input);
+    return analyzeModule(api.createProgram([file], options), file);
+  } finally {
+    api.close();
   }
-  const checker = program.getTypeChecker();
+}
+
+function analyzeModule(program: ts.Program, file: string): Unit {
+  const diagnostics = ts.sortAndDeduplicateDiagnostics([
+    ...program.getConfigFileParsingDiagnostics(), ...program.getProgramDiagnostics(),
+    ...program.getGlobalDiagnostics(), ...program.getSyntacticDiagnostics(),
+    ...program.getBindDiagnostics(), ...program.getSemanticDiagnostics(),
+  ]);
+  if (diagnostics.length) throw new Error(ts.formatDiagnostics(diagnostics, program));
+  const checker = program.getProject().checker;
   const source = program.getSourceFile(file);
   if (!source) throw new Error("Missing TypeScript source: " + file);
   let javascript: string | undefined;
   let mapText: string | undefined;
-  const result = program.emit(source, (name, data) => {
-    if (name.endsWith(".js")) javascript = data;
-    if (name.endsWith(".js.map")) mapText = data;
-  });
+  const result = program.getJavaScriptEmit([file]);
+  if (result.diagnostics.length) throw new Error(ts.formatDiagnostics(result.diagnostics, program));
+  for (const [name, data] of result.outputFiles) {
+    if (name.endsWith(".js")) javascript = data.text;
+    if (name.endsWith(".js.map")) mapText = data.text;
+  }
   if (result.emitSkipped || !javascript || !mapText) throw new Error("Expected an emittable .ts file");
 
   const moduleId = createHash("sha256")
-    .update(JSON.stringify([ts.version, options, source.text])).digest("hex");
+    .update(JSON.stringify([metadata.version, options, source.text])).digest("hex");
   const ir: ModuleIR = {
-    version: 1, moduleId, typescript: ts.version, shapes: [], functions: [], builtinCalls: [],
+    version: 1, moduleId, typescript: metadata.version, shapes: [], functions: [], builtinCalls: [],
     virtualObjects: { version: 1, shapes: [], objects: [], values: [] },
     exports: [], moduleSites: [], moduleCalls: [], allocations: [],
   };
   const span = (node: ts.Node): Span => [node.getStart(source), node.end];
-  const type = (node: ts.Node) => checker.getTypeAtLocation(node);
+  const queries = ts.moduleQueries(source, checker);
+  const type = (node: ts.Node) => queries.getTypeAtLocation(node);
   const numeric = (node: ts.Node) => isNumber(type(node));
   const stringy = (node: ts.Node) => isString(type(node));
+  const fromLib = (symbol: ts.Symbol | undefined) =>
+    symbol?.declarations.some(d => ts.fromDefaultLibrary(program, d));
+  const sourcePath = source.path;
+  const localDeclaration = (symbol: ts.Symbol | undefined, kind?: ts.SyntaxKind) =>
+    symbol?.declarations.find(d => d.path === sourcePath && (kind === undefined || kind === d.kind))?.resolve();
   const structuralKey = (t: ts.Type): string | null => {
-    if (!(t.flags & ts.TypeFlags.Object) || t.isUnionOrIntersection()) return null;
+    if (!(t.flags & ts.TypeFlags.Object) || t.isUnionType() || t.isIntersectionType()) return null;
     if (t.getCallSignatures().length || t.getConstructSignatures().length) return null;
     if (checker.getIndexTypeOfType(t, ts.IndexKind.String) ||
         checker.getIndexTypeOfType(t, ts.IndexKind.Number)) return null;
-    if (t.symbol?.declarations?.some(d => program.isSourceFileDefaultLibrary(d.getSourceFile()))) {
+    if (fromLib(t.getSymbol())) {
       return null;
     }
     const props = t.getProperties();
@@ -143,9 +164,9 @@ export function compileUnit(input: string): Unit {
     return "struct:" + entries.join(",");
   };
   const singleTypeKey = (t: ts.Type): string | null => {
-    if (!(t.flags & ts.TypeFlags.Object) || t.isUnionOrIntersection()) return null;
-    const sym = t.aliasSymbol ?? t.symbol;
-    const decl = sym?.declarations?.find(d => d.getSourceFile() === source);
+    if (!(t.flags & ts.TypeFlags.Object) || t.isUnionType() || t.isIntersectionType()) return null;
+    const sym = t.getAliasSymbol() ?? t.getSymbol();
+    const decl = localDeclaration(sym);
     if (sym && decl && (ts.isInterfaceDeclaration(decl) || ts.isTypeAliasDeclaration(decl))) {
       return `${sym.name}@${decl.getStart(source)}`;
     }
@@ -153,9 +174,9 @@ export function compileUnit(input: string): Unit {
   };
   const typeKeys = (t: ts.Type): string[] | null => {
     const nonNull = checker.getNonNullableType(t);
-    if (nonNull.isUnion()) {
+    if (nonNull.isUnionType()) {
       const keys: string[] = [];
-      for (const arm of nonNull.types) {
+      for (const arm of nonNull.getTypes()) {
         const k = singleTypeKey(arm);
         if (!k) return null;
         if (!keys.includes(k)) keys.push(k);
@@ -173,20 +194,20 @@ export function compileUnit(input: string): Unit {
   const paramCalls = new Map<string, { paramIndex: number; anchor: number; span: Span }[]>();
   const callArgsByTarget = new Map<string, { caller: string; anchor: number; span: Span; args: (string | null)[] }[]>();
   const typedArray = (node: ts.Expression): TypedArrayName | null => {
-    const symbol = type(node).symbol;
+    const symbol = type(node).getSymbol();
     const name = symbol?.name as TypedArrayName | undefined;
     if (!name || !typedArrayNames.has(name)) return null;
-    if (!symbol.declarations?.some(d => program.isSourceFileDefaultLibrary(d.getSourceFile()))) {
+    if (!fromLib(symbol)) {
       return null;
     }
     return name;
   };
   const builtinContainer = (node: ts.Expression): string | null => {
     const t = checker.getNonNullableType(type(node));
-    const symbol = t.symbol;
+    const symbol = t.getSymbol();
     const name = symbol?.name;
     if (!name || !builtinContainerMethods.has(name)) return null;
-    if (!symbol.declarations?.some(d => program.isSourceFileDefaultLibrary(d.getSourceFile()))) {
+    if (!fromLib(symbol)) {
       return null;
     }
     return name;
@@ -194,7 +215,7 @@ export function compileUnit(input: string): Unit {
   const arrayKind = (node: ts.Expression): "ArrayNumber" | "ArrayAny" | null => {
     const t = checker.getNonNullableType(type(node));
     if (!checker.isArrayType(t)) return null;
-    if (!t.symbol?.declarations?.some(d => program.isSourceFileDefaultLibrary(d.getSourceFile()))) {
+    if (!fromLib(t.getSymbol())) {
       return null;
     }
     const [elem] = checker.getTypeArguments(t as ts.TypeReference);
@@ -207,8 +228,8 @@ export function compileUnit(input: string): Unit {
     if (ts.isInterfaceDeclaration(stmt)) {
       const fields = [];
       for (const m of stmt.members) {
-        if (ts.isPropertySignature(m) && ts.isIdentifier(m.name))
-          fields.push({ name: m.name.text, type: checker.typeToString(type(m)) });
+        if (ts.isPropertySignatureDeclaration(m) && ts.isIdentifier(m.name))
+          fields.push({ name: m.name.text, type: queries.typeToString(type(m)) });
       }
       ir.shapes.push({ name: stmt.name.text, span: span(stmt), fields });
     } else if (ts.isClassDeclaration(stmt) && stmt.name && !stmt.heritageClauses?.length) {
@@ -223,7 +244,7 @@ export function compileUnit(input: string): Unit {
             seen.add(name);
             // ES2022 class fields without a numeric initializer start as undefined (Tagged).
             const rep = m.initializer && numeric(m.initializer) ? "D" : "T";
-            fields.push({ name, type: checker.typeToString(type(m)), rep });
+            fields.push({ name, type: queries.typeToString(type(m)), rep });
           }
         }
       }
@@ -238,7 +259,7 @@ export function compileUnit(input: string): Unit {
             const name = p.name.text;
             if (!seen.has(name)) {
               seen.add(name);
-              fields.push({ name, type: checker.typeToString(type(p)), rep: "T" });
+              fields.push({ name, type: queries.typeToString(type(p)), rep: "T" });
             }
           }
         }
@@ -253,7 +274,7 @@ export function compileUnit(input: string): Unit {
                 seen.add(name);
                 fields.push({
                   name,
-                  type: checker.typeToString(type(s.expression.right)),
+                  type: queries.typeToString(type(s.expression.right)),
                   rep: numeric(s.expression.right) ? "D" : "T",
                 });
               }
@@ -276,16 +297,20 @@ export function compileUnit(input: string): Unit {
   }
 
   const id = (fn: ts.FunctionDeclaration) => moduleId + "@" + fn.getStart(source);
-  const objects = createVirtualObjects(source, checker, ir, id, numeric);
-  const moduleSymbol = checker.getSymbolAtLocation(source);
+  const objects = createVirtualObjects(source, queries, ir, id, numeric);
+  const moduleSymbol = queries.getSymbolAtLocation(source);
   if (moduleSymbol) {
     for (const symbol of checker.getExportsOfModule(moduleSymbol)) {
       const target = symbol.flags & ts.SymbolFlags.Alias
         ? checker.getAliasedSymbol(symbol) : symbol;
-      const decl = target.valueDeclaration;
-      if (decl?.parent === source && ts.isFunctionDeclaration(decl) && decl.body && decl.name &&
-          !symbol.declarations?.some(d => ts.isExportSpecifier(d) &&
-            (d.isTypeOnly || d.parent.parent.isTypeOnly))) {
+      const decl = target.valueDeclaration?.resolve();
+      const typeOnly = symbol.declarations.some(handle => {
+        if (handle.kind !== ts.SyntaxKind.ExportSpecifier) return false;
+        const d = handle.resolve();
+        return d && ts.isExportSpecifier(d) &&
+          (d.isTypeOnly || (ts.isExportDeclaration(d.parent.parent) && d.parent.parent.isTypeOnly));
+      });
+      if (!typeOnly && decl?.parent === source && ts.isFunctionDeclaration(decl) && decl.body && decl.name) {
         const fnId = id(decl);
         ir.exports.push({ name: symbol.name, id: fnId });
         exportedFnNames.set(fnId, symbol.name);
@@ -316,7 +341,7 @@ export function compileUnit(input: string): Unit {
 
     function access(node: ts.PropertyAccessExpression, kind: "load" | "store", value?: ts.Expression) {
       const receiver = node.expression;
-      const decl = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver)?.valueDeclaration;
+      const decl = ts.isIdentifier(receiver) && queries.getSymbolAtLocation(receiver)?.valueDeclaration?.resolve();
       let binding;
       if (decl && decl.getSourceFile() === source) {
         const owner = ts.findAncestor(decl, ts.isFunctionLike);
@@ -325,8 +350,8 @@ export function compileUnit(input: string): Unit {
       let builtinMethod: string | undefined;
       let builtinShape: string | undefined;
       const recvNonNull = checker.getNonNullableType(type(receiver));
-      const recvSym = recvNonNull.getConstructSignatures().length === 0 ? recvNonNull.symbol : undefined;
-      const recvDecl = recvSym?.declarations?.find(d => d.getSourceFile() === source && ts.isClassDeclaration(d));
+      const recvSym = recvNonNull.getConstructSignatures().length === 0 ? recvNonNull.getSymbol() : undefined;
+      const recvDecl = localDeclaration(recvSym, ts.SyntaxKind.ClassDeclaration);
       if (recvSym && recvDecl) {
         const clsShape = classShapes.get(`${recvSym.name}@${recvDecl.getStart(source)}`);
         if (clsShape) builtinShape = clsShape;
@@ -390,13 +415,13 @@ export function compileUnit(input: string): Unit {
         if (summary) ir.builtinCalls.push({ span: span(node), ...summary });
       }
       if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
-        const decl = checker.getSymbolAtLocation(node.expression)?.valueDeclaration;
+        const decl = queries.getSymbolAtLocation(node.expression)?.valueDeclaration?.resolve();
         if (decl && ts.isFunctionDeclaration(decl) && decl.body && decl.getSourceFile() === source) {
           const targetId = id(decl);
           calls.push({ target: targetId, span: span(node) });
           const argExports = node.arguments.map(arg => {
             if (!ts.isIdentifier(arg)) return null;
-            const ad = checker.getSymbolAtLocation(arg)?.valueDeclaration;
+            const ad = queries.getSymbolAtLocation(arg)?.valueDeclaration?.resolve();
             if (ad && ts.isFunctionDeclaration(ad) && ad.body && ad.getSourceFile() === source) {
               return exportedFnNames.get(id(ad)) ?? null;
             }
@@ -418,7 +443,7 @@ export function compileUnit(input: string): Unit {
         if (arr) {
           sites.push({ kind: "for-of", anchor: node.expression.getStart(source), span: span(node), arrayKind: arr });
         }
-        ts.forEachChild(node, walk);
+        node.forEachChild(walk);
         return;
       }
       if (ts.isForStatement(node)) {
@@ -429,13 +454,13 @@ export function compileUnit(input: string): Unit {
         return;
       }
       if (ts.isArrayLiteralExpression(node)) {
-        ts.forEachChild(node, walk);
+        node.forEachChild(walk);
         if (node.elements.length === 0) {
           const ctx = checker.getContextualType(node);
           if (ctx) {
             const t = checker.getNonNullableType(ctx);
             if (checker.isArrayType(t) &&
-                t.symbol?.declarations?.some(d => program.isSourceFileDefaultLibrary(d.getSourceFile()))) {
+                fromLib(t.getSymbol())) {
               const [elem] = checker.getTypeArguments(t as ts.TypeReference);
               if (elem && isNumber(elem)) {
                 sites.push({ kind: "empty-array", anchor: node.getStart(source), span: span(node), elementsKind: "Double" });
@@ -446,7 +471,7 @@ export function compileUnit(input: string): Unit {
         return;
       }
       if (ts.isObjectLiteralExpression(node)) {
-        ts.forEachChild(node, walk);
+        node.forEachChild(walk);
         const object = objects.declare(node, ts.isSourceFile(fn) ? undefined : fn);
         if (object?.fields.length) {
           const layout = objects.fields(object);
@@ -495,7 +520,7 @@ export function compileUnit(input: string): Unit {
         if (op) {
           sites.push({
             kind: "unary", anchor: node.getStart(source), op, span: span(node),
-            operand: checker.typeToString(type(node.operand)),
+            operand: queries.typeToString(type(node.operand)),
             prediction: numeric(node.operand) ? "Number" : null,
           });
         }
@@ -548,7 +573,7 @@ export function compileUnit(input: string): Unit {
             : null;
           sites.push({
             kind: op[0], anchor: node.left.end, op: op[1], span: span(node),
-            operands: [node.left, node.right].map(n => checker.typeToString(type(n))),
+            operands: [node.left, node.right].map(n => queries.typeToString(type(n))),
             prediction: pred,
           });
         } else if (compoundOp) {
@@ -557,20 +582,20 @@ export function compileUnit(input: string): Unit {
             : null;
           sites.push({
             kind: "binary", anchor: node.left.end, op: compoundOp, span: span(node),
-            operands: [node.left, node.right].map(n => checker.typeToString(type(n))),
+            operands: [node.left, node.right].map(n => queries.typeToString(type(n))),
             prediction: pred,
           });
         }
         return;
       }
-      ts.forEachChild(node, walk);
+      node.forEachChild(walk);
     }
     walk(ts.isSourceFile(fn) ? fn : fn.body);
   }
 
   function findFunctions(node: ts.Node) {
     if (hasBody(node)) analyze(node);
-    ts.forEachChild(node, findFunctions);
+    node.forEachChild(findFunctions);
   }
   analyze(source);
   findFunctions(source);
@@ -600,7 +625,7 @@ export function compileUnit(input: string): Unit {
       }
     }
   }
-  analyzeEscapes(source, checker, ir, id, numeric, objects);
+  analyzeEscapes(source, queries, ir, id, numeric, objects);
   // A local layout is only a candidate. At the access V8 still verifies
   // the actual producer and descriptor before lowering the load or store.
   const taggedKeys = new Set<string>();

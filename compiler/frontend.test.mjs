@@ -482,3 +482,36 @@ test("for..of on default-lib arrays emits for-of hints", t => {
   assert.ok(ops.includes("for-of:ArrayNumber"), ops.join(","));
   assert.ok(ops.includes("for-of:ArrayAny"), ops.join(","));
 });
+
+test("native checker resolves value aliases and excludes both forms of type-only export", t => {
+  const { ir, javascript } = compileUnit(source(t, `
+    function add(x: number) { return x + 1; }
+    export type { add as Hidden };
+    export { type add as AlsoHidden, add as run };
+  `));
+  assert.match(ir.typescript, /^7\./);
+  assert.deepEqual(ir.exports, [{ name: "run", id: ir.functions[0].id }]);
+  assert.doesNotMatch(javascript, /Hidden/);
+});
+
+test("native diagnostics check declarations and fresh programs see edits after failure", t => {
+  const input = source(t, `/// <reference path="./extra.d.ts" />
+    export function run(x: number) { return x + 1; }`);
+  const extra = path.join(path.dirname(input), "extra.d.ts");
+  fs.writeFileSync(extra, "interface Extra { x: number; x: string; }");
+  assert.throws(() => compileUnit(input), /TS(2300|2717)/);
+  fs.writeFileSync(extra, "interface Extra { x: number; }");
+  const { ir } = compileUnit(input);
+  assert.equal(ir.functions[0].sites[0].prediction, "Number");
+  assert.deepEqual(fs.readdirSync(path.dirname(input)).sort(), ["extra.d.ts", "test.ts"]);
+});
+
+test("batched operand queries preserve distinct types and lexical bindings", t => {
+  const { ir } = compileUnit(source(t, `
+    export function first(x: number) { return x + x; }
+    export function second(x: string) { return x + x; }
+    export function third(x: number) { const pair = { x }; return pair.x + x; }
+  `));
+  const adds = ir.functions.map(fn => fn.sites.find(s => s.kind === "binary"));
+  assert.deepEqual(adds.map(s => s.prediction), ["Number", "String", "Number"]);
+});

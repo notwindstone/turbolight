@@ -1,4 +1,4 @@
-import ts from "typescript";
+import * as ts from "./typescript.ts";
 import { hasBody, ownerOf, symbolOf, type FunctionBody, type FunctionId, type Numeric } from "./ast.ts";
 import { at, type FunctionIR, type ModuleIR, type Summary } from "./ir.ts";
 import { LeafLimit } from "./leaf-isa.ts";
@@ -55,7 +55,7 @@ function immutable(node: ts.Node): node is ts.VariableDeclaration & { name: ts.I
     !!(node.parent.flags & ts.NodeFlags.Const);
 }
 
-function indexModule(source: ts.SourceFile, checker: ts.TypeChecker,
+function indexModule(source: ts.SourceFile, checker: ts.ModuleQueries,
                      ir: ModuleIR, id: FunctionId): ModuleIndex {
   const functions = new Map(ir.functions.map(f => [f.id, f]));
   const declarations = new Map<FunctionBody, FunctionIR>();
@@ -81,13 +81,13 @@ function indexModule(source: ts.SourceFile, checker: ts.TypeChecker,
         else references.set(s, [node]);
       }
     }
-    ts.forEachChild(node, collect);
+    node.forEachChild(collect);
   }
   collect(source);
   return { declarations, references, calls, literals, dynamicScope };
 }
 
-function describeUses(source: ts.SourceFile, checker: ts.TypeChecker, index: ModuleIndex) {
+function describeUses(source: ts.SourceFile, checker: ts.ModuleQueries, index: ModuleIndex) {
   const all: UseInfo[] = [];
 
   function describe(root: ts.ParameterDeclaration | ts.ObjectLiteralExpression | ts.CallExpression,
@@ -153,7 +153,7 @@ function describeUses(source: ts.SourceFile, checker: ts.TypeChecker, index: Mod
             (ts.isTaggedTemplateExpression(parent) && parent.tag === access))
           info.effects.add("unknown-receiver");
       } else if (ts.isCallExpression(p) && p.arguments.includes(use)) {
-        const decl = ts.isIdentifier(p.expression) ? symbolOf(checker, p.expression)?.valueDeclaration : undefined;
+        const decl = ts.isIdentifier(p.expression) ? symbolOf(checker, p.expression)?.valueDeclaration?.resolve() : undefined;
         if (!hasBody(decl)) { info.effects.add("unknown-call"); return; }
         const target = index.declarations.get(decl);
         // An explicit TypeScript "this" parameter is erased in JS.
@@ -173,7 +173,7 @@ function describeUses(source: ts.SourceFile, checker: ts.TypeChecker, index: Mod
       else info.effects.add("unknown");
     }
 
-    if (ts.isParameter(root)) {
+    if (ts.isParameterDeclaration(root)) {
       if (ts.isIdentifier(root.name) && !root.dotDotDotToken && !root.initializer)
         binding(root.name);
       else info.effects.add("unknown");
@@ -188,7 +188,7 @@ function describeUses(source: ts.SourceFile, checker: ts.TypeChecker, index: Mod
     function scan(n: ts.Node) {
       if (ts.isIdentifier(n) && n.text === "arguments")
         for (const summary of summaries) summary.effects.add("arguments");
-      ts.forEachChild(n, scan);
+      n.forEachChild(scan);
     }
     for (const p of decl.parameters) scan(p);
     scan(decl.body);
@@ -257,10 +257,10 @@ function propagateSummaries(all: readonly UseInfo[], params: ReadonlyMap<Functio
 // different subset. Unresolved uses retain the entire public result.
 function collectDemands(resultUses: ReadonlyMap<ts.CallExpression, UseInfo>,
                         declarations: ReadonlyMap<FunctionBody, FunctionIR>,
-                        checker: ts.TypeChecker) {
+                        checker: ts.ModuleQueries) {
   const demands = new Map<FunctionIR, Map<string, Set<string> | null>>();
   for (const [call, info] of resultUses) {
-    const decl = symbolOf(checker, call.expression)?.valueDeclaration;
+    const decl = symbolOf(checker, call.expression)?.valueDeclaration?.resolve();
     const fn = ownerOf(call);
     if (!hasBody(decl) || !hasBody(fn)) continue;
     const target = declarations.get(decl), caller = declarations.get(fn);
@@ -279,7 +279,7 @@ function collectDemands(resultUses: ReadonlyMap<ts.CallExpression, UseInfo>,
   return demands;
 }
 
-export function collectEscapeFacts(source: ts.SourceFile, checker: ts.TypeChecker,
+export function collectEscapeFacts(source: ts.SourceFile, checker: ts.ModuleQueries,
                                    ir: ModuleIR, id: FunctionId): EscapeFacts {
   const index = indexModule(source, checker, ir, id);
   const { all, params, allocations, resultUses, consumers } = describeUses(source, checker, index);
@@ -298,7 +298,7 @@ export function collectEscapeFacts(source: ts.SourceFile, checker: ts.TypeChecke
 // Summaries describe uses of an object identity, not of values read from it.
 // Calls are conditional on the lexical target. Only a guarded edge can justify
 // changing generated code. Unsupported uses keep the original object.
-export function analyzeEscapes(source: ts.SourceFile, checker: ts.TypeChecker, ir: ModuleIR,
+export function analyzeEscapes(source: ts.SourceFile, checker: ts.ModuleQueries, ir: ModuleIR,
                                id: FunctionId, numeric: Numeric,
                                objects: ReturnType<typeof createVirtualObjects>) {
   const facts = collectEscapeFacts(source, checker, ir, id);

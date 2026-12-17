@@ -161,6 +161,27 @@ a call twice.
 
 ## Compilation time
 
+### Moving to TypeScript 7
+
+We compared the [native TypeScript frontend](ARCHITECTURE.md#checking-the-compiler-frontend)
+with the previous frontend at `c47b733`. The tree build took **67% less
+time**. The generated module with 512 helpers took **43% less time**.
+
+| Turbolight build | TypeScript 5.9.3 | TypeScript 7.1.1-rc |
+| --- | ---: | ---: |
+| Tree example | 1,253 ms | 412 ms |
+| 512 helpers | 2,005 ms | 1,145 ms |
+
+These are medians of seven fresh builds on 17 December. We alternated
+frontend order and used the same Node.js and V8 host binaries. We checked
+each image after timing. Both frontends produced identical JavaScript
+and source maps on all 39 standard and diagnostic modules.
+
+### Cold and warm builds
+
+The comparison with Go and scriptc here and in the size sweep below
+used **TypeScript 5.9.3** throughout.
+
 How long does it take to turn the [tree example](benchmarks/trees/fixture.ts)
 into a runnable artifact? Turbolight took about **1.36 seconds** on both
 builds. Go and scriptc both benefited from reusing their caches. Node.js

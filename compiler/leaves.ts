@@ -1,4 +1,4 @@
-import ts from "typescript";
+import * as ts from "./typescript.ts";
 import { hasBody, ownerOf, symbolOf, unwrap, type FunctionBody, type Numeric } from "./ast.ts";
 import type { EscapeFacts } from "./escape.ts";
 import { at, type Allocation, type FunctionIR, type ModuleIR, type Span, type VirtualObject } from "./ir.ts";
@@ -49,7 +49,7 @@ function compileArithmetic(root: ts.Expression, source: ts.SourceFile,
   return { body, program: body ? builder.finish() : undefined };
 }
 
-function compileLeaves(source: ts.SourceFile, checker: ts.TypeChecker, ir: ModuleIR,
+function compileLeaves(source: ts.SourceFile, checker: ts.ModuleQueries, ir: ModuleIR,
                        numeric: Numeric, objects: VirtualObjectTable, facts: EscapeFacts,
                        exported: ReadonlySet<string>) {
   for (const [decl, fn] of facts.declarations) {
@@ -149,7 +149,7 @@ function collectPathObjects(ir: ModuleIR, objects: VirtualObjectTable,
   return [...ids];
 }
 
-function classifyAllocations(source: ts.SourceFile, checker: ts.TypeChecker, ir: ModuleIR,
+function classifyAllocations(source: ts.SourceFile, checker: ts.ModuleQueries, ir: ModuleIR,
                              numeric: Numeric, objects: VirtualObjectTable, facts: EscapeFacts,
                              exported: ReadonlySet<string>, versioned: Set<FunctionBody>) {
   const span = (n: ts.Node): Span => [n.getStart(source), n.end];
@@ -220,12 +220,12 @@ function classifyAllocations(source: ts.SourceFile, checker: ts.TypeChecker, ir:
   });
 }
 
-function markDeferredResults(source: ts.SourceFile, checker: ts.TypeChecker,
+function markDeferredResults(source: ts.SourceFile, checker: ts.ModuleQueries,
                              facts: EscapeFacts, versioned: Set<FunctionBody>) {
   const span = (n: ts.Node): Span => [n.getStart(source), n.end];
   for (const [call, info] of facts.resultUses) {
     const fn = ownerOf(call);
-    const decl = symbolOf(checker, call.expression)?.valueDeclaration;
+    const decl = symbolOf(checker, call.expression)?.valueDeclaration?.resolve();
     if (!hasBody(fn) || !hasBody(decl) || versioned.has(fn)) continue;
     const target = facts.declarations.get(decl);
     const caller = facts.declarations.get(fn);
@@ -238,7 +238,7 @@ function markDeferredResults(source: ts.SourceFile, checker: ts.TypeChecker,
   }
 }
 
-export function lowerLeaves(source: ts.SourceFile, checker: ts.TypeChecker, ir: ModuleIR,
+export function lowerLeaves(source: ts.SourceFile, checker: ts.ModuleQueries, ir: ModuleIR,
                             numeric: Numeric, objects: VirtualObjectTable, facts: EscapeFacts) {
   const exported = new Set(ir.exports.map(e => e.id));
   const versioned = new Set<FunctionBody>();

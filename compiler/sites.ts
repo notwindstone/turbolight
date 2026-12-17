@@ -1,5 +1,5 @@
 import { SourceMap } from "node:module";
-import ts from "typescript";
+import * as ts from "./typescript.ts";
 import { at } from "./ir.ts";
 import type { AggregateLeaf, NumericLeaf, Site, Span, Unit, Writeback } from "./ir.ts";
 import { decodeConstant, LeafOp, WritebackReturnKind } from "./leaf-isa.ts";
@@ -61,7 +61,7 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
                                ends = new Map<string, number>(), synthetic = new Set<string>(), deferResults = false) {
   if (ir.version !== 1) throw new Error("Unsupported frontend IR version");
   const map = new SourceMap(sourceMap);
-  const js = ts.createSourceFile("module.mjs", javascript, ts.ScriptTarget.ESNext, true, ts.ScriptKind.JS);
+  const js = ts.parseJavaScript(javascript);
   function original(pos: number) {
     const { line, character } = js.getLineAndCharacterOfPosition(pos);
     const e = map.findEntry(line, character);
@@ -186,7 +186,7 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
         bind("allocation", node.getStart(js), position.getStart(js));
       }
     }
-    ts.forEachChild(node, child => visit(child, scope));
+    node.forEachChild(child => visit(child, scope));
   }
   visit(js, makeScope(javascript.length, ir.moduleSites ?? []));
   return result;
@@ -285,7 +285,7 @@ export function prepareSites(unit: Unit, names: string[], enabled: boolean, unbo
   const reserved = new Set(names);
   function reserve(node: ts.Node) {
     if (ts.isIdentifier(node) || ts.isStringLiteral(node)) reserved.add(node.text);
-    ts.forEachChild(node, reserve);
+    node.forEachChild(reserve);
   }
   let code = "";
   let serial = 0;
@@ -303,7 +303,7 @@ export function prepareSites(unit: Unit, names: string[], enabled: boolean, unbo
         a.reason = "entry-limit";
         continue;
       }
-      if (!entries.size) reserve(ts.createSourceFile("module.mjs", javascript, ts.ScriptTarget.ESNext));
+      if (!entries.size) reserve(ts.parseJavaScript(javascript));
       do { name = "__tl_scalar_" + serial++; } while (reserved.has(name));
       const params = a.fields.map((_, i) => "$" + i);
       code += `export function ${name}(${params.join(", ")}) { return ${a.body}; }\n`;

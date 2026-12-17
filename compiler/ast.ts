@@ -1,4 +1,4 @@
-import ts from "typescript";
+import * as ts from "./typescript.ts";
 
 export type FunctionBody = ts.FunctionDeclaration & { name: ts.Identifier; body: ts.Block };
 export type FunctionId = (fn: ts.FunctionDeclaration) => string;
@@ -17,7 +17,7 @@ export function ownerOf(node: ts.Node) {
   return ts.findAncestor(node, ts.isFunctionLike);
 }
 
-export function symbolOf(checker: ts.TypeChecker, node: ts.Node) {
+export function symbolOf(checker: ts.ModuleQueries, node: ts.Node) {
   return ts.isShorthandPropertyAssignment(node.parent)
     ? checker.getShorthandAssignmentValueSymbol(node.parent)
     : checker.getSymbolAtLocation(node);
