@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
+import { decode, encode } from "@jridgewell/sourcemap-codec";
 import metadata from "typescript/package.json" with { type: "json" };
 import * as ts from "./typescript.ts";
 import { createVirtualObjects } from "./virtual-objects.ts";
@@ -101,19 +103,26 @@ export function compileUnit(input: string): Unit {
   const api = new ts.API();
   try {
     const file = path.resolve(input);
-    return analyzeModule(api.createProgram([file], options), file);
+    const program = api.createProgram([file], options);
+    checkProgram(program);
+    const unit = analyzeModule(program, file);
+    checkRuntimeImports(api.createSourceFile("module.mjs", unit.javascript).sourceFile, file);
+    return unit;
   } finally {
     api.close();
   }
 }
 
-function analyzeModule(program: ts.Program, file: string): Unit {
+function checkProgram(program: ts.Program) {
   const diagnostics = ts.sortAndDeduplicateDiagnostics([
     ...program.getConfigFileParsingDiagnostics(), ...program.getProgramDiagnostics(),
     ...program.getGlobalDiagnostics(), ...program.getSyntacticDiagnostics(),
     ...program.getBindDiagnostics(), ...program.getSemanticDiagnostics(),
   ]);
   if (diagnostics.length) throw new Error(ts.formatDiagnostics(diagnostics, program));
+}
+
+function analyzeModule(program: ts.Program, file: string, identity?: string): Unit {
   const checker = program.getProject().checker;
   const source = program.getSourceFile(file);
   if (!source) throw new Error("Missing TypeScript source: " + file);
@@ -122,13 +131,13 @@ function analyzeModule(program: ts.Program, file: string): Unit {
   const result = program.getJavaScriptEmit([file]);
   if (result.diagnostics.length) throw new Error(ts.formatDiagnostics(result.diagnostics, program));
   for (const [name, data] of result.outputFiles) {
-    if (name.endsWith(".js")) javascript = data.text;
-    if (name.endsWith(".js.map")) mapText = data.text;
+    if (/\.m?js$/.test(name)) javascript = data.text;
+    if (/\.m?js\.map$/.test(name)) mapText = data.text;
   }
-  if (result.emitSkipped || !javascript || !mapText) throw new Error("Expected an emittable .ts file");
+  if (result.emitSkipped || !javascript || !mapText) throw new Error("Expected an emittable TypeScript or JavaScript module");
 
   const moduleId = createHash("sha256")
-    .update(JSON.stringify([metadata.version, options, source.text])).digest("hex");
+    .update(JSON.stringify([metadata.version, options, source.text, ...(identity ? [identity] : [])])).digest("hex");
   const ir: ModuleIR = {
     version: 1, moduleId, typescript: metadata.version, shapes: [], functions: [], builtinCalls: [],
     virtualObjects: { version: 1, shapes: [], objects: [], values: [] },
@@ -710,4 +719,107 @@ export function reachableExports(ir: ModuleIR, requested: string[]) {
     for (const call of functions.get(id)?.calls ?? []) pending.push(call.target);
   }
   return result;
+}
+
+// Inspect emitted code so erased type queries such as import("./t").T
+// never create a runtime dependency. A dynamic request can occur at any depth.
+function checkRuntimeImports(js: ts.SourceFile, file: string) {
+  function visit(node: ts.Node) {
+    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+      const { line, character } = js.getLineAndCharacterOfPosition(node.getStart(js));
+      throw new Error(`Dynamic import() is unsupported in ${file} (emitted JS ${line + 1}:${character + 1})`);
+    }
+    node.forEachChild(visit);
+  }
+  visit(js);
+}
+
+// Class specialization needs the prototype created by evaluating the module.
+// Allow only inert declarations in the final JavaScript. Constructor bodies,
+// method bodies and instance field initializers run later, on the application path.
+export function canPrepareClasses(javascript: string) {
+  return ts.parseJavaScript(javascript).statements.every(stmt => {
+    if (ts.isFunctionDeclaration(stmt)) return true;
+    if (!ts.isClassDeclaration(stmt) || stmt.heritageClauses?.length ||
+        stmt.modifiers?.some(ts.isDecorator)) return false;
+    return stmt.members.every(member =>
+      (ts.isConstructorDeclaration(member) || ts.isMethodDeclaration(member) ||
+       ts.isPropertyDeclaration(member)) &&
+      !member.modifiers?.some(m => ts.isDecorator(m) || m.kind === ts.SyntaxKind.StaticKeyword) &&
+      (ts.isConstructorDeclaration(member) || !ts.isComputedPropertyName(member.name)));
+  });
+}
+
+// Use TS's project resolution for source lookup, but only traverse requests
+// that survived emit. The graph index identifies an instance, independently
+// of source hashes. Reserve the index before following edges to close cycles.
+export function compileProgram(input: string) {
+  const api = new ts.API();
+  try {
+    const entry = fs.realpathSync(input);
+    const program = api.createProgram([entry], {
+      ...options, moduleResolution: ts.ModuleResolutionKind.Bundler,
+      // Even side-effect-only files get their own lexical environment.
+      moduleDetection: ts.ModuleDetectionKind.Force,
+      allowJs: true, rewriteRelativeImportExtensions: true,
+      // In-memory emit must not collide with JavaScript inputs.
+      rootDir: path.parse(entry).root, outDir: path.resolve(path.dirname(entry), ".turbolight-emit"),
+    });
+    checkProgram(program);
+    const files = [entry];
+    const ids = new Map([[entry, 0]]);
+    const modules: Unit[] = [];
+    let linked = false;
+    const name = (id: number) => id ? `module-${id}.mjs` : "module.mjs";
+    for (const file of files) {
+      const id = modules.length;
+      const unit = analyzeModule(program, file, path.relative(path.dirname(entry), file));
+      modules.push(unit);
+      const js = api.createSourceFile(name(id), unit.javascript).sourceFile;
+      checkRuntimeImports(js, file);
+      const mappings = decode(unit.sourceMap.mappings);
+      // Work backwards so each edit still uses the original JS coordinates.
+      for (const stmt of [...js.statements].reverse()) {
+        if (!ts.isImportDeclaration(stmt) && !ts.isExportDeclaration(stmt)) continue;
+        const spec = stmt.moduleSpecifier;
+        if (!spec || !ts.isStringLiteral(spec)) continue;
+        linked = true;
+        if (stmt.attributes) throw new Error("Import attributes are unsupported");
+        if (!/^\.{1,2}(?:\/|$)/.test(spec.text)) throw new Error(`Expected relative ESM import: ${spec.text}`);
+        // rewriteRelativeImportExtensions may have emitted a .js/.mjs
+        // specifier for a source request ending in .ts/.mts.
+        const resolve = (s: string) => program.getResolvedModule(file, s, ts.ModuleKind.ESNext);
+        const resolved = resolve(spec.text) ??
+          (/\.m?js$/.test(spec.text) ? resolve(spec.text.slice(0, -2) + "ts") : undefined);
+        const target = resolved?.resolvedFileName;
+        if (!target || /\.d\.m?ts$/.test(target) || !/\.m?[jt]s$/.test(target)) {
+          throw new Error(`No executable ESM source for ${spec.text} in ${file}`);
+        }
+        const canonical = fs.realpathSync(target);
+        let index = ids.get(canonical);
+        if (index === undefined) {
+          index = files.length;
+          if (index >= 65535) throw new Error("Too many modules");
+          files.push(target);
+          ids.set(canonical, index);
+        }
+        const replacement = JSON.stringify("./" + name(index));
+        const start = spec.getStart(js);
+        const { line, character } = js.getLineAndCharacterOfPosition(spec.end);
+        if (js.getLineAndCharacterOfPosition(start).line !== line)
+          throw new Error("Multiline module specifier is unsupported");
+        const delta = replacement.length - (spec.end - start);
+        for (const segment of mappings[line] ?? []) {
+          if (segment[0] >= character) segment[0] += delta;
+        }
+        unit.javascript = unit.javascript.slice(0, start) + replacement + unit.javascript.slice(spec.end);
+      }
+      unit.sourceMap.mappings = encode(mappings);
+      unit.sourceMap.file = name(id);
+      unit.javascript = unit.javascript.replace(/\/\/# sourceMappingURL=.*$/, "//# sourceMappingURL=" + name(id) + ".map");
+    }
+    return { modules, linked };
+  } finally {
+    api.close();
+  }
 }

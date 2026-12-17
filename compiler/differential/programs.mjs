@@ -64,6 +64,58 @@ function numericView(type) {
 const tree = fs.readFileSync(new URL("../../benchmarks/trees/fixture.ts", import.meta.url), "utf8");
 
 const fixtures = [
+  {
+    name: "esm-diamond",
+    files: {
+      "types.ts": 'throw Error("type-only dependency ran"); export type Count = number;',
+      "state.ts": `export let count = 0;
+        export let log = "S";
+        export default function bump(n: number) { count += n; }
+        export function record(s: string) { log += s; }`,
+      "left.ts": 'import { record } from "./state"; record("L"); export * from "./state";',
+      "right.js": 'import { record } from "./state.js"; record("R"); export {default as bump} from "./state.js";',
+      "lib/index.ts": 'export * from "../left"; export * from "../right.js";',
+      "side.ts": 'import {record} from "./state.ts"; record("!");',
+    },
+    source: `import type { Count } from "./types";
+      import * as ns from "./lib";
+      import { bump, count } from "./lib/index.js";
+      import inc from "./state";
+      import "./side";
+      export function run(n: Count) {
+        const before = count;
+        bump(n);
+        return observe(ns.log, before, ns.count, count, inc === bump, Object.keys(ns).join());
+      }`,
+    batches: [{ calls: ["[1]", "[4]", '["x"]', "[3]"], nativePrefix: 0 }],
+  },
+  {
+    name: "esm-cycle",
+    files: {
+      "odd.ts": `import { even } from "./input";
+        export function odd(n: number): boolean { return n !== 0 && even(n - 1); }`,
+    },
+    source: `import { odd } from "./odd";
+      export function even(n: number): boolean { return n === 0 || odd(n - 1); }
+      export function run(n: number) { return observe(even(n), odd(n)); }`,
+    batches: independent(["[0]", "[3]", "[12]"], 3),
+  },
+  {
+    name: "esm-live-call",
+    files: {
+      "op.ts": `export let calls = 0;
+        export function first(n: number) { calls++; return n + 1; }
+        export function second(n: number) { calls++; return n * 2; }
+        export let op = first;
+        export function swap(n: number) {
+          op = op === first ? second : first;
+          return n;
+        }`,
+    },
+    source: `import { op, calls, swap } from "./op";
+      export function run(n: number) { return observe(op(swap(n)), calls); }`,
+    batches: [{ calls: ["[2]", "[3]", '["4"]', "[5]"], nativePrefix: 0 }],
+  },
   ...["arrays", "array-private-reverse", "array-private-partial", "array-mirror", "array-private-f32",
       "array-private-pair", "array-private-publish"].map(name => ({
     name: `initialization-${name}`,

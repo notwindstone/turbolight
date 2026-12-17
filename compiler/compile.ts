@@ -4,9 +4,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { compileUnit, reachableExports } from "./frontend.ts";
-import { at } from "./ir.ts";
-import { encodeImage } from "./image.ts";
+import { canPrepareClasses, compileProgram, compileUnit, reachableExports } from "./frontend.ts";
+import { at, type Unit } from "./ir.ts";
+import { encodeGraph, encodeImage } from "./image.ts";
 import { prepareSites, encodeSites } from "./sites.ts";
 
 export interface CliOptions {
@@ -108,30 +108,96 @@ export function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv = proce
   };
 }
 
+const cacheFlags = ["--no-sparkplug", "--no-maglev", "--no-turbofan",
+  "--no-use-ic", "--no-concurrent-recompilation", "--regexp-interpret-all"];
+const nativeFlags = ["--no-enable-lazy-source-positions",
+  "--minimum-invocations-before-optimization=0", "--no-concurrent-recompilation"];
+
+// Run in the compiler host. Never evaluate an application module here.
+// Export slots include only local declarations, so aliases and re-exports
+// cannot cause duplicate installations or early reads of lexical bindings.
+const graphDriver = `
+  const [manifest, link, requested] = globalThis.arguments;
+  const paths = JSON.parse(read(manifest));
+  const sources = paths.map(([name, path]) => [name, read(path)]);
+  const result = Turbolight.compileGraph(sources, link === "1");
+  if (link === "0") {
+    result.forEach((cache, i) => writeFile(paths[i][1] + ".cache", cache));
+  } else {
+    const [exports, rows] = result;
+    const entries = new Set();
+    for (const name of JSON.parse(requested)) {
+      const fn = exports[name];
+      if (typeof fn !== "function" || entries.has(fn))
+        throw Error("Missing or duplicate hoisted entry " + name);
+      entries.add(fn);
+    }
+    const table = rows.map(([requests, initializer, functions], i) => {
+      const path = paths[i][1];
+      const emit = (fn, suffix) => Turbolight.emitAot(fn, path + suffix, path + ".sites");
+      emit(initializer, ".init");
+      const slots = [];
+      functions.forEach((fn, slot) => {
+        emit(fn, "." + slot);
+        entries.delete(fn);
+        slots.push(slot);
+      });
+      if (slots.length > 4096) throw Error("Too many native functions in " + path);
+      return {requests, slots};
+    });
+    if (entries.size) throw Error("Expected an exported function declaration");
+    writeFile(manifest, JSON.stringify(table));
+  }
+`;
+
+function buildGraph(config: CliOptions, units: Unit[], dir: string, env: NodeJS.ProcessEnv) {
+  const manifest = path.join(dir, "graph.json");
+  const paths = units.map(unit => {
+    const name = unit.sourceMap.file;
+    const script = path.join(dir, name);
+    // Tagged scalar siblings would change namespace and star exports.
+    const { sites, calls } = prepareSites(unit, [], false);
+    fs.writeFileSync(script, unit.javascript);
+    fs.writeFileSync(script + ".map", JSON.stringify(unit.sourceMap));
+    fs.writeFileSync(script + ".sites", encodeSites(unit.javascript, sites, calls));
+    fs.writeFileSync(script.replace(/\.mjs$/, ".ir.json"),
+      JSON.stringify({ ...unit.ir, frozenIntrinsics: config.frozen, generatedSites: sites }, null, 2));
+    return [name, script] as const;
+  });
+  fs.writeFileSync(manifest, JSON.stringify(paths));
+  for (const link of [false, true]) {
+    const flags = link ? [...nativeFlags, ...(config.inline ? [] : ["--no-turbo-inlining"])] : cacheFlags;
+    execFileSync(config.host, [...flags, "-e", graphDriver, "--", manifest,
+      link ? "1" : "0", JSON.stringify(config.names)], { stdio: "inherit", env });
+  }
+  const table: { requests: number[]; slots: number[] }[] = JSON.parse(fs.readFileSync(manifest, "utf8"));
+  const records = paths.map(([name, script], i) => {
+    const { requests, slots } = at(table, i);
+    function consume(suffix: string) {
+      const bytes = fs.readFileSync(script + suffix);
+      fs.unlinkSync(script + suffix);
+      return bytes;
+    }
+    fs.unlinkSync(script + ".sites");
+    return { name, source: at(units, i).javascript, bytecode: consume(".cache"),
+      requests, initializer: consume(".init"),
+      bodies: slots.map(slot => ({ slot, code: consume("." + slot) })) };
+  });
+  fs.writeFileSync(path.join(dir, "app.tli"), encodeGraph(records, at(config.names, 0), config.frozen));
+}
+
 export function buildImage(config: CliOptions) {
   const { input, factory, json, output, direct, frozen, explain, inline, scalarCalls, unboxed, fieldPruning, host } = config;
-  const unit = compileUnit(input);
-  const { sourceMap, ir } = unit;
-  const names = direct ? reachableExports(ir, config.names) : [...config.names];
-  const { sites, calls } = prepareSites(unit, names, direct && scalarCalls, unboxed, fieldPruning);
-  const { javascript } = unit;
-  if (names.length > 4096) throw new Error("Too many native functions");
+  const program = direct ? compileProgram(input) : { modules: [compileUnit(input)], linked: false };
   const dir = path.resolve(output);
   let createdDir = false;
   try {
     fs.mkdirSync(dir);
     createdDir = true;
-    const script = path.join(dir, "module.mjs");
-    const bindings = path.join(dir, "module.sites");
-    const native = path.join(dir, "entry.aot");
-    fs.writeFileSync(script, javascript);
-    fs.writeFileSync(script + ".map", JSON.stringify(sourceMap));
     // Keep the harness separate so all engines execute the exact emitted module.
     fs.writeFileSync(path.join(dir, "load.mjs"),
       'import * as app from "./module.mjs";\nglobalThis.app = app;\n');
-    fs.writeFileSync(path.join(dir, "module.ir.json"), JSON.stringify({ ...ir, frozenIntrinsics: frozen, nativeEntries: names, generatedSites: sites, generatedScalarCalls: calls }, null, 2) + "\n");
-    fs.writeFileSync(bindings, encodeSites(javascript, sites, calls));
-    const env: NodeJS.ProcessEnv = { ...process.env, TURBOLIGHT_SITES_FILE: bindings };
+    const env: NodeJS.ProcessEnv = { ...process.env };
     delete env.TURBOLIGHT_HINTS_FILE;
     if (config.privateBuffers) env.TURBOLIGHT_PRIVATE_BUFFERS = "1";
     else delete env.TURBOLIGHT_PRIVATE_BUFFERS;
@@ -142,6 +208,24 @@ export function buildImage(config: CliOptions) {
     if (frozen) env.TURBOLIGHT_FROZEN = "1";
     else delete env.TURBOLIGHT_FROZEN;
     delete env.TURBOLIGHT_EXPLAIN;
+    if (program.linked) {
+      if (explain) env.TURBOLIGHT_EXPLAIN = "1";
+      return buildGraph(config, program.modules, dir, env);
+    }
+    const unit = at(program.modules, 0);
+    const { sourceMap, ir } = unit;
+    const names = direct ? reachableExports(ir, config.names) : [...config.names];
+    const { sites, calls } = prepareSites(unit, names, direct && scalarCalls, unboxed, fieldPruning);
+    const { javascript } = unit;
+    if (names.length > 4096) throw new Error("Too many native functions");
+    const script = path.join(dir, "module.mjs");
+    const bindings = path.join(dir, "module.sites");
+    const native = path.join(dir, "entry.aot");
+    fs.writeFileSync(script, javascript);
+    fs.writeFileSync(script + ".map", JSON.stringify(sourceMap));
+    fs.writeFileSync(path.join(dir, "module.ir.json"), JSON.stringify({ ...ir, frozenIntrinsics: frozen, nativeEntries: names, generatedSites: sites, generatedScalarCalls: calls }, null, 2) + "\n");
+    fs.writeFileSync(bindings, encodeSites(javascript, sites, calls));
+    env.TURBOLIGHT_SITES_FILE = bindings;
     if (explain) {
       env.TURBOLIGHT_EXPLAIN = "1";
       console.error(`intrinsics=${frozen ? "frozen" : "compatible"} entries=${names.join(",")}`);
@@ -162,13 +246,12 @@ export function buildImage(config: CliOptions) {
     // cache with the deployment flags, without running module initialization.
     const cache = path.join(dir, "module.cache");
     execFileSync(host, [
-      "--no-sparkplug", "--no-maglev", "--no-turbofan",
-      "--no-use-ic", "--no-concurrent-recompilation", "--regexp-interpret-all", "-e",
+      ...cacheFlags, "-e",
       "writeFile(arguments[1], Turbolight.cacheModule(read(arguments[0])));",
       "--", script, cache,
     ], { stdio: "inherit", env });
     execFileSync(host, [
-      "--no-enable-lazy-source-positions", "--minimum-invocations-before-optimization=0", "--no-concurrent-recompilation",
+      ...nativeFlags,
       ...(direct && inline ? [] : ["--no-turbo-inlining"]),
       ...(direct ? [] : ["--module", path.join(dir, "load.mjs")]), "-e", `
         const [source, factory, names, args, output, evalModule] = globalThis.arguments;
@@ -185,7 +268,7 @@ export function buildImage(config: CliOptions) {
           Turbolight.emitAot(closure, index ? output + "." + index : output);
         }
       `, "--", script, direct ? "" : factory, JSON.stringify(names), json, native,
-         direct && ir.classes?.length && ir.moduleCalls.length === 0 ? "1" : "0",
+         direct && ir.classes?.length && canPrepareClasses(javascript) ? "1" : "0",
     ], { stdio: "inherit", env });
     fs.writeFileSync(path.join(dir, "app.tli"), encodeImage({
       javascript, factory, member: at(names, 0), json, direct, frozen,

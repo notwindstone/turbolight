@@ -111,27 +111,39 @@ bool Run(Local<Context> context, int argc, char** argv, bool trace,
                                    &init_native))
     return false;
   const bool frozen = image.frozen;
+  Local<String> live_member;
+  if (image.direct && argc > 2 &&
+      !String::NewFromUtf8(isolate, image.member.data(), NewStringType::kNormal,
+                           static_cast<int>(image.member.size())).ToLocal(&live_member))
+    return false;
   image = {};  // Native code and bytecode are owned by V8 after installation.
-  auto fn = i::Cast<i::JSFunction>(Utils::OpenHandle(*entry));
+  // An entry reassigned by JS may be a proxy, bound function or builtin.
+  auto trace_function = [](Local<Function> value) -> i::Handle<i::JSFunction> {
+    auto receiver = Utils::OpenHandle(*value);
+    if (!i::IsJSFunction(*receiver)) return {};
+    auto fn = i::Cast<i::JSFunction>(receiver);
+    return fn->shared()->HasBytecodeArray() ? fn : i::Handle<i::JSFunction>();
+  };
+  auto initial = trace_function(entry);
   if (trace) {
     std::fprintf(stderr, "intrinsics=%s freeze_us=0\n",
                  frozen ? "frozen" : "compatible");
     if (init_native >= 0) {
       std::fprintf(stderr, "initializer_native=%d\n", init_native);
     }
-    if (fn->HasAttachedOptimizedCode(engine)) {
-      auto data = fn->code(engine)->deoptimization_data();
+    if (!initial.is_null() && initial->HasAttachedOptimizedCode(engine)) {
+      auto data = initial->code(engine)->deoptimization_data();
       std::fprintf(stderr, "inlinees=%d\n", data->InlinedFunctionCount().value());
     }
     const auto load = read_time + (Clock::now() - start);
     std::fprintf(stderr, "load_us=%lld native=%d\n",
                  static_cast<long long>(std::chrono::duration_cast<
                      std::chrono::microseconds>(load).count()),
-                 fn->HasAttachedOptimizedCode(engine));
+                 !initial.is_null() && initial->HasAttachedOptimizedCode(engine));
   }
   std::vector<uint8_t> original;
-  if (trace) {
-    auto code = fn->shared()->GetBytecodeArray(engine);
+  if (trace && !initial.is_null()) {
+    auto code = initial->shared()->GetBytecodeArray(engine);
     for (int j = 0; j < code->length(); ++j) original.push_back(code->get(j));
   }
   // Each JSON argument array is another call on the same module instance.
@@ -149,6 +161,9 @@ bool Run(Local<Context> context, int argc, char** argv, bool trace,
     for (uint32_t j = 0; j < values.size(); ++j) {
       if (!args.As<Array>()->Get(context, j).ToLocal(&values[j])) return false;
     }
+    auto target = entry;
+    if (n > 1 && !live_member.IsEmpty() &&
+        !ReadTurbolightEntry(context, instance, live_member, &target)) return false;
     Local<Value> result;
     // A bump-pointer delta is meaningful only within one allocation area.
     // Sample outside the timer. Never infer zero from a GC or a refill.
@@ -160,7 +175,7 @@ bool Run(Local<Context> context, int argc, char** argv, bool trace,
     auto buffer_bytes = trace ? buffers->GetBytes() : 0;
     storage.Reset();
     auto before = Clock::now();
-    if (!entry->Call(context, instance, static_cast<int>(values.size()),
+    if (!target->Call(context, instance, static_cast<int>(values.size()),
                      values.data()).ToLocal(&result)) return false;
     if (result->IsPromise()) {
       auto promise = result.As<Promise>();
@@ -189,14 +204,19 @@ bool Run(Local<Context> context, int argc, char** argv, bool trace,
       } else {
         std::fprintf(stderr, "young_bytes=unknown\n");
       }
-      auto code = fn->shared()->GetBytecodeArray(engine);
-      bool same = original.size() == static_cast<size_t>(code->length());
-      for (int j = 0; same && j < code->length(); ++j) {
-        same = original[j] == code->get(j);
+      auto fn = trace_function(target);
+      bool same = target == entry && !fn.is_null();
+      if (same) {
+        auto code = fn->shared()->GetBytecodeArray(engine);
+        same = original.size() == static_cast<size_t>(code->length());
+        for (int j = 0; same && j < code->length(); ++j) {
+          same = original[j] == code->get(j);
+        }
       }
       std::fprintf(stderr, "call_ns=%lld native=%d feedback=%d unchanged=%d\n",
                    static_cast<long long>(elapsed),
-                   fn->HasAttachedOptimizedCode(engine), fn->has_feedback_vector(),
+                   !fn.is_null() && fn->HasAttachedOptimizedCode(engine),
+                   !fn.is_null() && fn->has_feedback_vector(),
                    same);
     }
     String::Utf8Value text(isolate, result);

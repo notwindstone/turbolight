@@ -53,3 +53,48 @@ export function encodeImage({ javascript, factory, member, json, bytecode, nativ
   for (const chunk of chunks) hash.update(chunk);
   return Buffer.concat([...chunks, hash.digest()]);
 }
+
+export interface GraphRecord {
+  name: string;
+  source: string;
+  bytecode: Buffer;
+  requests: number[];
+  initializer: Buffer;
+  bodies: { slot: number; code: Buffer }[];
+}
+
+// Record zero is the entry. Edges are in V8 request order, bodies in local
+// export slot order. No paths from the compiler host enter the executable.
+export function encodeGraph(records: GraphRecord[], member: string, frozen: boolean) {
+  const chunks: Buffer[] = [Buffer.from("TLIMG004"), Buffer.from([Number(frozen)])];
+  function u32(n: number) {
+    const bytes = Buffer.alloc(4);
+    bytes.writeUInt32LE(n);
+    chunks.push(bytes);
+  }
+  function section(value: Buffer | string) {
+    const bytes = typeof value === "string" ? Buffer.from(value) : value;
+    u32(bytes.length);
+    chunks.push(bytes);
+  }
+  section(member);
+  u32(records.length);
+  for (const m of records) {
+    section(m.name);
+    section(m.source);
+    section(m.bytecode);
+    u32(m.requests.length);
+    m.requests.forEach(u32);
+    section(m.initializer);
+    u32(m.bodies.length);
+    for (const body of m.bodies) {
+      u32(body.slot);
+      section(body.code);
+    }
+  }
+  if (chunks.reduce((size, chunk) => size + chunk.length, 32) > 256 * 1024 * 1024)
+    throw new Error("Oversized image");
+  const hash = createHash("sha256");
+  for (const chunk of chunks) hash.update(chunk);
+  return Buffer.concat([...chunks, hash.digest()]);
+}

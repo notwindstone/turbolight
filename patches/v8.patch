@@ -3382,10 +3382,10 @@ index ce2d91e3..b7cfc53f 100644
        case IrOpcode::kArgumentsLengthState:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..bcce1696
+index 00000000..17f7fcb8
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,313 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -3613,6 +3613,45 @@ index 00000000..bcce1696
 +  BinaryReader reader(bytes.data(), payload);
 +  char magic[8];
 +  if (!reader.ReadBytes(magic, 8)) return false;
++  if (std::memcmp(magic, "TLIMG004", 8) == 0) {
++    *error_out = "Invalid Turbolight module graph";
++    uint8_t profile;
++    uint32_t count;
++    if (!reader.ReadU8(&profile) || profile > 1 ||
++        !reader.ReadString(&member) || member.empty() ||
++        !reader.ReadU32(&count) || !count || count > 65535) return false;
++    frozen = profile != 0;
++    direct = true;
++    auto read_code = [&](std::vector<uint8_t>* data) {
++      if (!reader.ReadBlob(data) || data->empty()) return false;
++      BinaryReader code(data->data(), data->size());
++      return turbolight::CheckNativeHeader(code, error_out, frozen);
++    };
++    std::unordered_set<std::string> names;
++    modules.resize(count);
++    for (auto& m : modules) {
++      uint32_t edges, bodies;
++      if (!reader.ReadString(&m.name) || m.name.empty() ||
++          !names.insert(m.name).second || !reader.ReadString(&m.source) ||
++          !reader.ReadBlob(&m.bytecode) || m.bytecode.empty() ||
++          !reader.ReadU32(&edges) || edges > count) return false;
++      m.requests.resize(edges);
++      for (auto& id : m.requests) {
++        if (!reader.ReadU32(&id) || id >= count) return false;
++      }
++      if (!read_code(&m.initializer) || !reader.ReadU32(&bodies) ||
++          bodies > 4096) return false;
++      std::unordered_set<uint32_t> slots;
++      m.bodies.resize(bodies);
++      for (auto& body : m.bodies) {
++        if (!reader.ReadU32(&body.slot) || !slots.insert(body.slot).second ||
++            !read_code(&body.code)) return false;
++      }
++    }
++    if (!reader.eof()) return false;
++    error_out->clear();
++    return true;
++  }
 +  frozen = std::memcmp(magic, "TLIMG003", 8) == 0;
 +  const bool table = frozen || std::memcmp(magic, "TLIMG002", 8) == 0;
 +  if ((!table && std::memcmp(magic, "TLIMG001", 8)) ||
@@ -3662,10 +3701,10 @@ index 00000000..bcce1696
 +}  // namespace v8::internal::compiler
 diff --git a/src/compiler/turbolight-aot.h b/src/compiler/turbolight-aot.h
 new file mode 100644
-index 00000000..10281d2a
+index 00000000..17cd4b9d
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.h
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,115 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -3690,7 +3729,7 @@ index 00000000..10281d2a
 +
 +namespace compiler {
 +
-+// Build-specific, trusted image of one ES module and its native entries.
++// Build-specific, trusted image of an ES module graph.
 +struct TurbolightImage {
 +  std::string source;
 +  std::string factory;
@@ -3704,6 +3743,19 @@ index 00000000..10281d2a
 +    std::vector<uint8_t> code;
 +  };
 +  std::vector<Entry> siblings;
++  struct ModuleRecord {
++    std::string name;
++    std::string source;
++    std::vector<uint8_t> bytecode;
++    std::vector<uint32_t> requests;
++    std::vector<uint8_t> initializer;
++    struct Body {
++      uint32_t slot;
++      std::vector<uint8_t> code;
++    };
++    std::vector<Body> bodies;
++  };
++  std::vector<ModuleRecord> modules;
 +  bool direct = false;
 +  bool frozen = false;
 +
@@ -3744,7 +3796,8 @@ index 00000000..10281d2a
 +
 +  // Process A: cold-compile `function` with TurboFan and emit binary artifact.
 +  static bool EmitAotArtifact(Isolate* isolate, Handle<JSFunction> function,
-+                              const std::string& path, std::string* error_out);
++                              const std::string& path, std::string* error_out,
++                              const char* sites_file = nullptr);
 +
 +  // Installs an in-memory native section. Image callers require existing
 +  // bytecode. The legacy file loader can still compile a lazy closure.
@@ -6168,10 +6221,10 @@ index 00000000..e42fcfd4
 +#endif
 diff --git a/src/compiler/turbolight-emit.cc b/src/compiler/turbolight-emit.cc
 new file mode 100644
-index 00000000..bd9f4b03
+index 00000000..b61f4e4e
 --- /dev/null
 +++ b/src/compiler/turbolight-emit.cc
-@@ -0,0 +1,915 @@
+@@ -0,0 +1,929 @@
 +#include "src/compiler/turbolight-aot.h"
 +
 +#include <cstdint>
@@ -6464,12 +6517,16 @@ index 00000000..bd9f4b03
 +    }
 +  }
 +  if (IsCell(obj) && function->context()->IsModuleContext()) {
-+    auto cells = function->context()->module()->regular_exports();
-+    for (uint32_t i = 0; i < cells->length().value(); ++i) {
-+      if (cells->get(i) != obj) continue;
-+      w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kModuleCell));
-+      w->WriteU32(i);
-+      return true;
++    auto module = function->context()->module();
++    for (bool imported : {false, true}) {
++      auto cells = imported ? module->regular_imports() : module->regular_exports();
++      for (uint32_t i = 0; i < cells->length().value(); ++i) {
++        if (cells->get(i) != obj) continue;
++        w->WriteU8(static_cast<uint8_t>(imported ? ObjectRefKind::kModuleImportCell
++                                                 : ObjectRefKind::kModuleCell));
++        w->WriteU32(i);
++        return true;
++      }
 +    }
 +  }
 +  // An inlined literal belongs to its defining export. Lookup by identity
@@ -6519,6 +6576,15 @@ index 00000000..bd9f4b03
 +  int ctx_len = ctx->length();
 +  for (int i = Context::MIN_CONTEXT_SLOTS; i < ctx_len; ++i) {
 +    Tagged<Object> slot_val = ctx->GetNoCell(i);
++    // A linked namespace has a unique dictionary map. Recover both by
++    // identity from this module's immutable namespace binding.
++    if (ctx->IsModuleContext() && IsJSModuleNamespace(slot_val) &&
++        (slot_val == obj || Cast<HeapObject>(slot_val)->map() == obj)) {
++      w->WriteU8(static_cast<uint8_t>(slot_val == obj
++          ? ObjectRefKind::kNamespaceSlot : ObjectRefKind::kNamespaceSlotMap));
++      w->WriteU32(i);
++      return true;
++    }
 +    if (slot_val == obj) {
 +      if (IsJSFunction(obj)) {
 +        auto sibling = Cast<JSFunction>(obj)->shared();
@@ -7009,7 +7075,8 @@ index 00000000..bd9f4b03
 +bool TurbolightAot::EmitAotArtifact(Isolate* isolate,
 +                                    Handle<JSFunction> function,
 +                                    const std::string& path,
-+                                    std::string* error_out) {
++                                    std::string* error_out,
++                                    const char* sites_file) {
 +  HandleScope scope(isolate);
 +
 +  // Ensure bytecode is compiled (Ignition only) without running the function.
@@ -7029,7 +7096,7 @@ index 00000000..bd9f4b03
 +
 +  TurbolightSites sites;
 +  sites.owner_function = function;
-+  const char* site_path = std::getenv("TURBOLIGHT_SITES_FILE");
++  const char* site_path = sites_file ? sites_file : std::getenv("TURBOLIGHT_SITES_FILE");
 +#ifdef TURBOLIGHT_HOST
 +  sites.frozen = std::getenv("TURBOLIGHT_FROZEN") != nullptr;
 +  if (sites.frozen != HasFrozenTurbolightIntrinsics(*isolate->native_context())) {
@@ -7089,10 +7156,10 @@ index 00000000..bd9f4b03
 +}  // namespace v8::internal::compiler
 diff --git a/src/compiler/turbolight-format.h b/src/compiler/turbolight-format.h
 new file mode 100644
-index 00000000..c2a3f1e7
+index 00000000..77dfd61b
 --- /dev/null
 +++ b/src/compiler/turbolight-format.h
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,170 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_FORMAT_H_
 +#define V8_COMPILER_TURBOLIGHT_FORMAT_H_
 +
@@ -7155,6 +7222,9 @@ index 00000000..c2a3f1e7
 +  kBlockContextMap,
 +  kPoolConstant,
 +  kExportPoolConstant,
++  kModuleImportCell,
++  kNamespaceSlot,
++  kNamespaceSlotMap,
 +};
 +
 +// Resolve immutable metadata from the same cached bytecode as Ignition.
@@ -8363,10 +8433,10 @@ index 00000000..4c9d9051
 +#endif
 diff --git a/src/compiler/turbolight-install.cc b/src/compiler/turbolight-install.cc
 new file mode 100644
-index 00000000..c3dee22a
+index 00000000..39c2a76d
 --- /dev/null
 +++ b/src/compiler/turbolight-install.cc
-@@ -0,0 +1,1321 @@
+@@ -0,0 +1,1339 @@
 +#include "src/compiler/turbolight-aot.h"
 +
 +#include <cstdint>
@@ -8678,13 +8748,16 @@ index 00000000..c3dee22a
 +      if (kind == ObjectRefKind::kExportFunction) return target;
 +      return handle(target->shared(), isolate);
 +    }
++    case ObjectRefKind::kModuleImportCell:
 +    case ObjectRefKind::kModuleCell: {
 +      uint32_t index;
 +      if (!function->context()->IsModuleContext() || !r->ReadU32(&index)) {
 +        *error_out = "Missing module context";
 +        return {};
 +      }
-+      auto cells = function->context()->module()->regular_exports();
++      auto module = function->context()->module();
++      auto cells = kind == ObjectRefKind::kModuleImportCell
++                       ? module->regular_imports() : module->regular_exports();
 +      if (index >= cells->length().value() || !IsCell(cells->get(index))) {
 +        *error_out = "Invalid module binding";
 +        return {};
@@ -8764,6 +8837,21 @@ index 00000000..c3dee22a
 +      return handle(function->shared(), isolate);
 +    case ObjectRefKind::kNativeContext:
 +      return isolate->native_context();
++    case ObjectRefKind::kNamespaceSlot:
++    case ObjectRefKind::kNamespaceSlotMap: {
++      uint32_t slot;
++      auto ctx = function->context();
++      if (!ctx->IsModuleContext() || !r->ReadU32(&slot) ||
++          slot >= static_cast<uint32_t>(ctx->length()) ||
++          !IsJSModuleNamespace(ctx->GetNoCell(slot))) {
++        *error_out = "Missing linked module namespace";
++        return {};
++      }
++      auto value = ctx->GetNoCell(slot);
++      if (kind == ObjectRefKind::kNamespaceSlotMap)
++        return handle(Cast<HeapObject>(value)->map(), isolate);
++      return handle(value, isolate);
++    }
 +    case ObjectRefKind::kContextSlot: {
 +      uint32_t slot = 0;
 +      uint8_t has_shape = 0;
@@ -10569,10 +10657,10 @@ index 00000000..16222867
 +#endif
 diff --git a/src/compiler/turbolight-module.h b/src/compiler/turbolight-module.h
 new file mode 100644
-index 00000000..e0645e5d
+index 00000000..f9640098
 --- /dev/null
 +++ b/src/compiler/turbolight-module.h
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,349 @@
 +// Shared by the build-side d8 test harness and the standalone runner.
 +#ifndef V8_COMPILER_TURBOLIGHT_MODULE_H_
 +#define V8_COMPILER_TURBOLIGHT_MODULE_H_
@@ -10594,6 +10682,175 @@ index 00000000..e0645e5d
 +                       ->generator()->function(), engine);
 +}
 +
++// The callback is synchronous. Keep referrer identities local to this link,
++// even when a host nests another instantiation on the same thread.
++struct TurbolightGraph {
++  using Record = i::compiler::TurbolightImage::ModuleRecord;
++  const std::vector<Record>& records;
++  std::vector<Local<Module>> modules;
++  std::unordered_map<int, size_t> ids;
++  static inline thread_local TurbolightGraph* current = nullptr;
++
++  static MaybeLocal<Module> Resolve(Local<Context>, size_t index,
++                                    Local<Module> referrer) {
++    auto& graph = *current;
++    auto id = graph.ids.at(referrer->ScriptId());
++    return graph.modules[graph.records[id].requests[index]];
++  }
++
++  bool Link(Local<Context> context) {
++    auto* isolate = Isolate::GetCurrent();
++    for (size_t i = 0; i < modules.size(); ++i) {
++      auto requests = modules[i]->GetModuleRequests();
++      auto& edges = records[i].requests;
++      if (!ids.emplace(modules[i]->ScriptId(), i).second ||
++          edges.size() != static_cast<size_t>(requests->Length())) {
++        isolate->ThrowError("Invalid Turbolight request table");
++        return false;
++      }
++      for (int j = 0; j < requests->Length(); ++j) {
++        auto request = requests->Get(j).As<ModuleRequest>();
++        String::Utf8Value specifier(isolate, request->GetSpecifier());
++        if (!*specifier || request->GetImportAttributes()->Length() ||
++            request->GetPhase() != ModuleImportPhase::kEvaluation ||
++            std::string(*specifier, specifier.length()) !=
++                "./" + records[edges[j]].name) {
++          isolate->ThrowError("Invalid Turbolight module request");
++          return false;
++        }
++      }
++    }
++    auto* previous = current;
++    current = this;
++    bool ok = modules[0]->InstantiateModule(context, Resolve).FromMaybe(false);
++    current = previous;
++    if (!ok) return false;
++    if (modules.front()->IsGraphAsync()) {
++      isolate->ThrowError("Top-level await is unsupported in Turbolight images");
++      return false;
++    }
++    for (auto module : modules) {
++      if (module->GetStatus() != Module::kInstantiated) {
++        isolate->ThrowError("Unreachable Turbolight module");
++        return false;
++      }
++    }
++    return true;
++  }
++};
++
++// Only hoisted function declarations have initialized function cells at link
++// time. Never enumerate the namespace, which can read uninitialized values.
++inline i::Handle<i::JSFunction> TurbolightBody(i::Isolate* engine,
++                                               Local<Module> module,
++                                               uint32_t slot) {
++  auto cells = i::Cast<i::SourceTextModule>(*Utils::OpenHandle(*module))
++                   ->regular_exports();
++  if (slot >= cells->length().value()) return {};
++  auto cell = cells->get(slot);
++  if (!i::IsCell(cell)) return {};
++  auto value = i::Cast<i::Cell>(cell)->value();
++  if (!i::IsJSFunction(value)) return {};
++  return i::handle(i::Cast<i::JSFunction>(value), engine);
++}
++
++inline MaybeLocal<Module> DecodeTurbolightModule(
++    Local<String> name, ScriptOrigin origin, Local<String> source,
++    const std::vector<uint8_t>& bytecode) {
++  auto* isolate = Isolate::GetCurrent();
++  auto* engine = reinterpret_cast<i::Isolate*>(isolate);
++  // Deserialize directly. CompileModule with kConsumeCodeCache can silently
++  // reparse rejected images, which would mask a broken deployment artifact.
++  i::ScriptDetails details(Utils::OpenHandle(*name), origin.Options());
++  details.host_defined_options = Utils::OpenHandle(*origin.GetHostDefinedOptions());
++  i::AlignedCachedData cache(bytecode.data(),
++                             static_cast<int>(bytecode.size()));
++  i::DirectHandle<i::SharedFunctionInfo> shared;
++  if (!i::CodeSerializer::Deserialize(engine, &cache,
++                                      Utils::OpenDirectHandle(*source), details)
++           .ToHandle(&shared) || !shared->HasBytecodeArray()) {
++    isolate->ThrowError("Incompatible Turbolight module bytecode "
++                        "(recompile the image for this snapshot and flags)");
++    return {};
++  }
++  return Utils::ToLocal(
++      i::DirectHandle<i::Module>(engine->factory()->NewSourceTextModule(shared)));
++}
++
++// A direct entry is a live export. A hoisted closure used for installation
++// can be replaced during initialization or between calls by the host.
++inline bool ReadTurbolightEntry(Local<Context> context, Local<Object> exports,
++                               Local<String> member, Local<Function>* target) {
++  Local<Value> value;
++  if (!exports->Get(context, member).ToLocal(&value)) return false;
++  if (!value->IsFunction()) {
++    auto* isolate = Isolate::GetCurrent();
++    isolate->ThrowException(Exception::TypeError(
++        String::NewFromUtf8Literal(isolate, "Entry is not callable")));
++    return false;
++  }
++  *target = value.As<Function>();
++  return true;
++}
++
++inline bool InstantiateTurbolightGraph(
++    Local<Context> context, const i::compiler::TurbolightImage& image,
++    Local<String> name, ScriptOrigin origin, Local<Object>* instance_out,
++    Local<Function>* target_out, int* init_native) {
++  auto* isolate = Isolate::GetCurrent();
++  auto* engine = reinterpret_cast<i::Isolate*>(isolate);
++  TurbolightGraph graph{image.modules, {}, {}};
++  for (const auto& record : image.modules) {
++    Local<String> source, suffix;
++    if (!String::NewFromUtf8(isolate, record.source.data(), NewStringType::kNormal,
++                             static_cast<int>(record.source.size())).ToLocal(&source) ||
++        !String::NewFromUtf8(isolate, ("/" + record.name).data(), NewStringType::kNormal,
++                             static_cast<int>(record.name.size() + 1)).ToLocal(&suffix))
++      return false;
++    Local<Module> module;
++    if (!DecodeTurbolightModule(String::Concat(isolate, name, suffix), origin,
++                                 source, record.bytecode).ToLocal(&module)) return false;
++    graph.modules.push_back(module);
++  }
++  if (!graph.Link(context)) return false;
++  std::unordered_map<std::string, i::Handle<i::Map>> layouts;
++  auto install = [&](i::Handle<i::JSFunction> fn, const std::vector<uint8_t>& code) {
++    std::string error = "Missing linked function";
++    if (!fn.is_null() && i::compiler::TurbolightAot::Install(
++            engine, fn, code, true, &error, image.frozen, &layouts)) return true;
++    isolate->ThrowError(String::NewFromUtf8(isolate, error.c_str()).ToLocalChecked());
++    return false;
++  };
++  auto entry = graph.modules.front();
++  auto initializer = TurbolightInitializer(engine, entry);
++  for (size_t n = 0; n < graph.modules.size(); ++n) {
++    auto module = graph.modules[n];
++    auto& record = image.modules[n];
++    if (!install(TurbolightInitializer(engine, module), record.initializer))
++      return false;
++    for (auto& body : record.bodies) {
++      if (!install(TurbolightBody(engine, module, body.slot), body.code)) return false;
++    }
++  }
++  Local<Value> evaluation;
++  if (!entry->Evaluate(context).ToLocal(&evaluation)) return false;
++  auto promise = evaluation.As<Promise>();
++  if (promise->State() == Promise::kRejected) {
++    promise->MarkAsHandled();
++    isolate->ThrowException(promise->Result());
++    return false;
++  }
++  // Initializers may replace a hoisted export, including through a barrel.
++  auto exports = entry->GetModuleNamespace().As<Object>();
++  Local<String> member;
++  if (!String::NewFromUtf8(isolate, image.member.data(), NewStringType::kNormal,
++                           static_cast<int>(image.member.size())).ToLocal(&member) ||
++      !ReadTurbolightEntry(context, exports, member, target_out)) return false;
++  *instance_out = exports;
++  if (init_native) *init_native = initializer->HasAttachedOptimizedCode(engine);
++  return true;
++}
++
 +inline bool InstantiateTurbolightImage(
 +    Local<Context> context, const i::compiler::TurbolightImage& image,
 +    Local<String> name, ScriptOrigin origin, Local<Object>* instance_out,
@@ -10604,6 +10861,10 @@ index 00000000..e0645e5d
 +  if (image.frozen != i::HasFrozenTurbolightIntrinsics(*engine->native_context())) {
 +    isolate->ThrowError("Turbolight snapshot intrinsics profile mismatch");
 +    return false;
++  }
++  if (!image.modules.empty()) {
++    return InstantiateTurbolightGraph(context, image, name, origin, instance_out,
++                                       target_out, init_native);
 +  }
 +  auto decode = [isolate](const std::string& data, Local<String>* out) {
 +    return String::NewFromUtf8(isolate, data.data(), NewStringType::kNormal,
@@ -10619,22 +10880,9 @@ index 00000000..e0645e5d
 +    return false;
 +  }
 +
-+  // Deserialize directly. CompileModule with kConsumeCodeCache can silently
-+  // reparse rejected images, which would mask a broken deployment artifact.
-+  i::ScriptDetails details(Utils::OpenHandle(*name), origin.Options());
-+  details.host_defined_options = Utils::OpenHandle(*origin.GetHostDefinedOptions());
-+  i::AlignedCachedData cache(image.bytecode.data(),
-+                             static_cast<int>(image.bytecode.size()));
-+  i::DirectHandle<i::SharedFunctionInfo> shared;
-+  if (!i::CodeSerializer::Deserialize(engine, &cache,
-+                                      Utils::OpenDirectHandle(*source), details)
-+           .ToHandle(&shared) || !shared->HasBytecodeArray()) {
-+    isolate->ThrowError("Incompatible Turbolight module bytecode "
-+                        "(recompile the image for this snapshot and flags)");
-+    return false;
-+  }
-+  Local<Module> module = Utils::ToLocal(
-+      i::DirectHandle<i::Module>(engine->factory()->NewSourceTextModule(shared)));
++  Local<Module> module;
++  if (!DecodeTurbolightModule(name, origin, source, image.bytecode)
++           .ToLocal(&module)) return false;
 +  if (module->GetModuleRequests()->Length() != 0) {
 +    isolate->ThrowError("Unresolved dependencies in Turbolight image");
 +    return false;
@@ -10732,7 +10980,7 @@ index 00000000..e0645e5d
 +      }
 +    }
 +    if (init_native) *init_native = initializer->HasAttachedOptimizedCode(engine);
-+    return true;
++    return ReadTurbolightEntry(context, exports, member, target_out);
 +  }
 +  Local<Value> make;
 +  if (!exports->Get(context, factory).ToLocal(&make)) return false;
@@ -11348,7 +11596,7 @@ index 00000000..fb6d5409
 +
 +#endif
 diff --git a/src/d8/d8.cc b/src/d8/d8.cc
-index 330a6381..8f365db9 100644
+index 330a6381..52cb1848 100644
 --- a/src/d8/d8.cc
 +++ b/src/d8/d8.cc
 @@ -59,6 +59,12 @@
@@ -11380,11 +11628,107 @@ index 330a6381..8f365db9 100644
    }
  
    Local<Module> GetModule(
-@@ -5168,6 +5179,197 @@ Local<FunctionTemplate> Shell::CreateNodeTemplates(
+@@ -5168,6 +5179,302 @@ Local<FunctionTemplate> Shell::CreateNodeTemplates(
    return div_element;
  }
  
 +namespace {
++
++// The deployment cache and the optimizing host use different V8 flags.
++// Both compile exactly the same sources. Only the optimizing pass links.
++void TurbolightCompileGraph(const FunctionCallbackInfo<Value>& info) {
++  auto* isolate = info.GetIsolate();
++  auto* engine = reinterpret_cast<i::Isolate*>(isolate);
++  auto context = isolate->GetCurrentContext();
++  if (info.Length() != 2 || !info[0]->IsArray() || !info[1]->IsBoolean()) {
++    isolate->ThrowError("Expected module sources and link flag");
++    return;
++  }
++  auto inputs = info[0].As<Array>();
++  uint32_t count = inputs->Length();
++  if (!count || count > 65535) {
++    isolate->ThrowError("Invalid Turbolight graph size");
++    return;
++  }
++  bool link = info[1]->IsTrue();
++  std::vector<TurbolightGraph::Record> records(count);
++  TurbolightGraph graph{records, {}, {}};
++  std::unordered_map<std::string, uint32_t> ids;
++  Local<Array> result = Array::New(isolate, count);
++  for (uint32_t n = 0; n < count; ++n) {
++    Local<Value> pair, name, text;
++    if (!inputs->Get(context, n).ToLocal(&pair)) return;
++    if (!pair->IsArray() || !pair.As<Array>()->Get(context, 0).ToLocal(&name) ||
++        !name->IsString() || !pair.As<Array>()->Get(context, 1).ToLocal(&text) ||
++        !text->IsString()) {
++      isolate->ThrowError("Invalid module source");
++      return;
++    }
++    records[n].name = ToSTLString(isolate, name.As<String>());
++    if (!ids.emplace("./" + records[n].name, n).second) {
++      isolate->ThrowError("Duplicate Turbolight module");
++      return;
++    }
++    ScriptCompiler::Source source(text.As<String>(),
++        CreateScriptOrigin(isolate, name.As<String>(), ScriptType::kModule));
++    Local<Module> module;
++    if (!ScriptCompiler::CompileModule(isolate, &source,
++                                       ScriptCompiler::kEagerCompile)
++             .ToLocal(&module)) return;
++    graph.modules.push_back(module);
++    if (!link) {
++      std::unique_ptr<ScriptCompiler::CachedData> cache(
++          ScriptCompiler::CreateCodeCache(module->GetUnboundModuleScript()));
++      if (!cache || !cache->length) {
++        isolate->ThrowError("Failed to serialize module bytecode");
++        return;
++      }
++      auto buffer = ArrayBuffer::New(isolate, cache->length);
++      std::memcpy(buffer->Data(), cache->data, cache->length);
++      if (!result->Set(context, n, buffer).FromMaybe(false)) return;
++    }
++  }
++  if (!link) {
++    info.GetReturnValue().Set(result);
++    return;
++  }
++  for (uint32_t n = 0; n < count; ++n) {
++    auto requests = graph.modules[n]->GetModuleRequests();
++    for (int j = 0; j < requests->Length(); ++j) {
++      auto request = requests->Get(j).As<ModuleRequest>();
++      auto it = ids.find(ToSTLString(isolate, request->GetSpecifier()));
++      if (it == ids.end()) {
++        isolate->ThrowError("Unresolved Turbolight dependency");
++        return;
++      }
++      records[n].requests.push_back(it->second);
++    }
++  }
++  if (!graph.Link(context)) return;
++  for (uint32_t n = 0; n < count; ++n) {
++    auto module = graph.modules[n];
++    auto& requests = records[n].requests;
++    auto edges = Array::New(isolate, static_cast<int>(requests.size()));
++    for (uint32_t j = 0; j < requests.size(); ++j) {
++      if (!edges->Set(context, j, Integer::NewFromUnsigned(isolate, requests[j]))
++               .FromMaybe(false)) return;
++    }
++    auto slots = i::Cast<i::SourceTextModule>(*Utils::OpenHandle(*module))
++                     ->regular_exports()->length().value();
++    auto functions = Array::New(isolate, slots);
++    for (uint32_t j = 0; j < slots; ++j) {
++      auto fn = TurbolightBody(engine, module, j);
++      if (!fn.is_null() &&
++          !functions->Set(context, j, Utils::ToLocal(fn)).FromMaybe(false)) return;
++    }
++    Local<Value> row[] = {edges, Utils::ToLocal(TurbolightInitializer(engine, module)),
++                          functions};
++    if (!result->Set(context, n, Array::New(isolate, row, 3)).FromMaybe(false))
++      return;
++  }
++  Local<Value> output[] = {graph.modules.front()->GetModuleNamespace(), result};
++  info.GetReturnValue().Set(Array::New(isolate, output, 2));
++}
 +
 +void TurbolightCacheModule(const FunctionCallbackInfo<Value>& info) {
 +  Isolate* isolate = info.GetIsolate();
@@ -11488,8 +11832,9 @@ index 330a6381..8f365db9 100644
 +void TurbolightEmitAot(const v8::FunctionCallbackInfo<v8::Value>& info) {
 +  v8::Isolate* isolate = info.GetIsolate();
 +  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(isolate);
-+  if (info.Length() < 2 || !info[0]->IsFunction() || !info[1]->IsString()) {
-+    isolate->ThrowError("Turbolight.emitAot(fn, path) requires (Function, String)");
++  if (info.Length() < 2 || info.Length() > 3 || !info[0]->IsFunction() ||
++      !info[1]->IsString() || (info.Length() == 3 && !info[2]->IsString())) {
++    isolate->ThrowError("Turbolight.emitAot requires a function and string paths");
 +    return;
 +  }
 +  i::Handle<i::JSReceiver> recv =
@@ -11500,8 +11845,16 @@ index 330a6381..8f365db9 100644
 +  }
 +  v8::String::Utf8Value path_utf8(isolate, info[1]);
 +  std::string err;
++  v8::String::Utf8Value sites(isolate, info.Length() > 2 ? info[2] : info[1]);
++  if (!*path_utf8 || !*sites ||
++      std::strlen(*path_utf8) != static_cast<size_t>(path_utf8.length()) ||
++      std::strlen(*sites) != static_cast<size_t>(sites.length())) {
++    isolate->ThrowError("Invalid Turbolight artifact or sites path");
++    return;
++  }
 +  bool ok = i::compiler::TurbolightAot::EmitAotArtifact(
-+      i_isolate, i::Cast<i::JSFunction>(recv), *path_utf8, &err);
++      i_isolate, i::Cast<i::JSFunction>(recv), *path_utf8, &err,
++      info.Length() > 2 ? *sites : nullptr);
 +  if (!ok) {
 +    isolate->ThrowError(
 +        v8::String::NewFromUtf8(isolate, err.c_str()).ToLocalChecked());
@@ -11578,12 +11931,14 @@ index 330a6381..8f365db9 100644
  // Note: the result is cached per isolate (see GetOrCreateGlobalTemplate), so
  // it must not depend on the context or on state that changes after startup.
  Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
-@@ -5238,6 +5440,27 @@ Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
+@@ -5238,6 +5545,29 @@ Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
    }
    global_template->Set(isolate, "d8", Shell::CreateD8Template(isolate));
  
 +  if (!i::v8_flags.fuzzing) {
 +    Local<ObjectTemplate> tl_template = ObjectTemplate::New(isolate);
++    tl_template->Set(isolate, "compileGraph",
++                     FunctionTemplate::New(isolate, TurbolightCompileGraph));
 +    tl_template->Set(isolate, "cacheModule",
 +                     FunctionTemplate::New(isolate, TurbolightCacheModule));
 +    tl_template->Set(isolate, "loadImage",
@@ -11606,7 +11961,7 @@ index 330a6381..8f365db9 100644
    if (i::v8_flags.expose_async_hooks) {
      global_template->Set(isolate, "async_hooks",
                           Shell::CreateAsyncHookTemplate(isolate));
-@@ -7450,7 +7673,9 @@ void ReportFlagWarning(const char* format, ...) {
+@@ -7450,7 +7780,9 @@ void ReportFlagWarning(const char* format, ...) {
  }  // namespace
  
  bool Shell::SetOptions(int argc, char* argv[]) {
@@ -11616,7 +11971,7 @@ index 330a6381..8f365db9 100644
    options.d8_path = argv[0];
    bool disallow_unsafe_flags = false;
    bool disallow_developer_only_features = false;
-@@ -7755,7 +7980,9 @@ bool Shell::SetOptions(int argc, char* argv[]) {
+@@ -7755,7 +8087,9 @@ bool Shell::SetOptions(int argc, char* argv[]) {
        "  -C        set the current working directory before executing "
        "subsequent files\n";
    using HelpOptions = i::FlagList::HelpOptions;
@@ -11626,7 +11981,7 @@ index 330a6381..8f365db9 100644
    i::FlagList::SetFlagsFromCommandLine(&argc, argv, true,
                                         HelpOptions(HelpOptions::kExit, usage));
    i::FlagList::ResolveContradictionsWhenFuzzing();
-@@ -8839,6 +9066,11 @@ int Shell::Main(int argc, char* argv[]) {
+@@ -8839,6 +9173,11 @@ int Shell::Main(int argc, char* argv[]) {
    v8::V8::Initialize();
    if (options.snapshot_blob) {
      v8::V8::InitializeExternalStartupDataFromFile(options.snapshot_blob);

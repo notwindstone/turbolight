@@ -1217,12 +1217,12 @@ compiled module. Preserve scope, module initialization and exception semantics.
    from the slots. Set `TURBOLIGHT_TRACE_HINTS=1` during compilation to inspect
    bindings and missed JS positions. The [text adapter](compiler/legacy/extract_hints.ts)
    remains available for the older in-process comparison tests.
-3. **Standalone image.** One synchronous module can share state across
+3. **Standalone image.** Synchronous ESM graphs can share state across
    native functions. Each has independent deoptimization metadata. Direct
    module mode also compiles the initializer. Async entries can suspend,
    resume and deoptimize. Direct calls between linked exports can inline
-   and reconstruct multiple Ignition frames. Static imports and top-level
-   await remain future work.
+   within one module and reconstruct multiple Ignition frames. Cross-module
+   calls use regular JavaScript dispatch. Top-level await remains unsupported.
 4. **Separate deployment.** The x64 build produces a compiler host and a
    separate runtime. Tests check the link map, dynamic JS, entry tier and
    feedback state across deoptimization.
@@ -1258,7 +1258,8 @@ The [binary reader](v8/src/compiler/turbolight-reader.h) only tracks bytes
 and position; reading a site table or image envelope needs no isolate.
 
 The deployable file is `app.tli`. The [writer](compiler/image.ts)
-and [reader](v8/src/compiler/turbolight-aot.cc) use the eight ASCII bytes
+and [reader](v8/src/compiler/turbolight-aot.cc) use an eight-byte magic.
+Single-module images start with
 `TLIMG001`, `TLIMG002` or `TLIMG003` followed by six common sections.
 Each section starts with a
 little-endian unsigned 32-bit byte length.
@@ -1284,6 +1285,15 @@ profile in bit 3 of its feature flags. Validate the initializer, entry and
 helpers against the envelope before application execution. The raw sidecar
 loader accepts compatibility bodies only.
 
+Version 4 (`TLIMG004`) stores a synchronous static module graph. The header
+contains a profile byte (1 for frozen), the selected UTF-8 entry name and
+a module count. Record zero is the entry. Each record contains the generated
+filename, source, eager bytecode, a counted vector of target module indices
+in V8 request order, the native initializer, and a counted list of local
+export slot indices paired with native bodies. Counts and indices are
+little-endian uint32. Strings and blobs use the same length prefix as v1.
+The limit is 65,535 modules and 4,096 native function bodies per module.
+
 The runner reads and validates the envelope once before isolate creation.
 The image selects the snapshot. The loader checks the restored profile
 before deserializing bytecode. A missing or mismatched snapshot is an error.
@@ -1299,16 +1309,36 @@ readable in the image.
 A separate build process creates the cache with deployment flags. The
 [loader](v8/src/compiler/turbolight-module.h) deserializes it directly.
 Incompatible caches fail without a source compilation retry. Each load
-creates a fresh instance with the image path as its runtime module origin.
+creates fresh instances. Graph module origins append the generated filename
+to the image path. Single-module images use the image path itself.
 
-* In direct mode the compiler links the module. V8 creates hoisted functions
+* For a graph, the build host and runtime call V8's indexed
+  `InstantiateModule` after checking every request against the module table.
+  The compiler never evaluates the graph. The runner restores native
+  initializers and hoisted functions by local export slot before calling
+  `Evaluate` once on the root. V8 determines initialization order, including
+  cycles and failures. Re-exports share their defining cells. Imported cells
+  relocate through the importing module's regular imports. Namespace objects
+  and their maps relocate through immutable module context slots.
+  Graph compilation omits synthetic scalar exports and the single-module
+  class optimization that requires build-time evaluation.
+
+* In single-file direct mode the compiler links the module. V8 creates hoisted functions
   and suspends the initializer before the first application statement.
-  The compiler emits that continuation and the selected functions. At load
-  time the runner installs all of them before evaluating the module once.
+  The compiler emits that continuation and the selected functions.
+  Class specialization can prepare prototypes at build time only when
+  the final JavaScript contains exclusively function declarations and
+  classes with no executable definition-time expressions. The check
+  excludes inheritance, computed names, static members and decorators.
+  The runner can defer installation of class-dependent bodies until
+  after evaluation.
   TypeScript symbol identities connect direct calls to named declarations.
   The driver follows these edges from the entry and initializer and adds
   reachable exported functions. Private helpers can run in Ignition.
   Indirect calls and aliasing can leave additional functions interpreted.
+* For both direct image formats, the runner reads the selected export
+  after evaluation and again before each subsequent call. This preserves
+  reassignment even when type erasure removes all runtime dependencies.
 * Factory mode executes the module and factory both during emission and
   at load. Only use trusted repeatable initialization. The first property
   selects the entry. Additional properties name other closures to install.
@@ -1578,8 +1608,8 @@ the same instance continue in Ignition.
 
 Use the same patched engine and runtime flags that produced the cache.
 Enabling other flags such as `--expose-gc` can change V8's cache identity.
-The image test generates a separate cache for that case. Static imports and
-top-level await are currently rejected. No external JS, TS, source map,
+The image test generates a separate cache for that case. Top-level await
+is currently rejected. No external JS, TS, source map,
 native sidecar or temporary extraction directory is required to run an image.
 
 ## Deployment build
@@ -1707,10 +1737,23 @@ run these commands from the repository root.
 ```
 
 The [compiler configuration](compiler/tsconfig.json) applies to the
-frontend. For each application, `compileUnit` creates a fresh native
-program with strict checks and library diagnostics enabled. It collects
-diagnostics and emits the selected file and source map in memory. All
-type and symbol queries use that same program. The frontend resolves
+frontend. Direct mode uses `compileProgram` and factory mode uses `compileUnit`.
+Both create a fresh TypeScript program with strict checks and library
+diagnostics enabled. Direct mode follows only static requests that survive
+JavaScript emission. It uses TypeScript bundler resolution with JavaScript
+enabled, including extensionless paths, directory indices and TypeScript
+sources referenced by JavaScript extensions. Only relative requests resolving
+to executable .ts, .mts, .js or .mjs sources are supported. A resolution
+to a declaration alone cannot provide runtime code. Both modes reject
+dynamic `import()` in emitted code, including inside nested functions.
+Type-only queries are erased before this check.
+
+Canonical real paths assign graph indices before traversal. Distinct files
+with identical contents keep separate state. The frontend rewrites emitted
+requests to explicit relative .mjs filenames and adjusts generated source
+map columns before binding optimization sites. Node, Bun and Turbolight
+therefore execute the same emitted files. All type and symbol queries use
+the same TypeScript program. The frontend resolves
 declaration handles while the session is live and closes it even on errors.
 
 [Native queries](compiler/typescript.ts) cross a process boundary.
@@ -1772,8 +1815,9 @@ The trace reports `initializer_native` after evaluation, `inlinees` for the
 distinct functions inlined into the entry at load, and the entry tier after
 each call, including after Promise settlement. Pass comma-separated names
 such as `run,twice` to select additional exports or own factory properties.
-The compiler rejects unsupported native references. Automatic selection
-currently covers direct calls between named declarations in one module.
+The compiler rejects unsupported native references. Single-file automatic
+selection follows direct calls between named declarations. Graph images
+include all linked local hoisted function exports.
 
 * `module.mjs` is the ES module emitted by TypeScript. `load.mjs` makes its
   exports available to d8 as `app`. Keep harness objects out of the module.
@@ -1784,8 +1828,10 @@ currently covers direct calls between named declarations in one module.
   object literals, selected arithmetic and comparisons, property reads and
   simple property assignments. The generatedSites array relates source spans
   to emitted positions. V8 does not read the JSON or source map at runtime.
-* `entry.aot` is retained for native serializer tests and inspection. The
-  application image embeds a copy.
+* Graph builds also write numbered module files and a `graph.json` table
+  of request targets and native export slots, indexed from zero.
+* Single-module builds retain `entry.aot` for native serializer tests and
+  inspection. The application image embeds a copy.
 
 Run `"$node_bin" --test compiler/*.test.mjs` to test prediction
 collection, binding, image loading and deoptimization.

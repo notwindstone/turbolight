@@ -15,7 +15,7 @@ don't match their TypeScript declarations.
 
 ```mermaid
 flowchart TD
-    TS["TypeScript module"] --> JS["Strict JavaScript + type predictions"]
+    TS["TypeScript modules"] --> JS["Strict JavaScript + type predictions"]
     JS --> V8["V8 · TurboFan and Turboshaft"]
     V8 --> Image["app.tli · native code + bytecode"]
     Image --> Check{"Does the runtime check pass?"}
@@ -76,11 +76,43 @@ writes diagnostics to stderr.
 scripts/run_image.sh --trace demo/app.tli '[2,0.25]' '[3,0.25]'
 ```
 
+## Static imports
+
+In `--module` mode, pass the entry file to the same command as above.
+The compiler follows relative imports and re-exports and packages the
+entire synchronous graph in `app.tli`.
+
+```ts
+// math.ts
+export function square(x: number) { return x * x; }
+```
+
+```ts
+// main.ts
+import { square } from "./math";
+export function run(x: number) { return square(x) + 1; }
+```
+
+```sh
+tools/node-v26.15.0-linux-x64/bin/node compiler/compile.mjs main.ts --module run '[]' math-demo
+scripts/run_image.sh math-demo/app.tli '[4]'
+# 17
+```
+
+Relative imports can use explicit extensions, extensionless paths, or directory
+indices, including `.` and `..`. The entry must be a hoisted function export. It can be re-exported from
+another module. V8 links live bindings, including cycles, and runs each
+initializer once per image instance. Type-only imports disappear during emit.
+
 ## Current limits
 
 - Images require a compatible Turbolight runtime on Linux x64.
-- Use one module. The compiler rejects static imports and top-level `await`.
-- The runner supports promises but has no timers, host event loop, module resolver or WebAssembly.
+- Static imports support relative TypeScript and JavaScript ESM files.
+  Factory mode still requires one module. Package imports, application
+  tsconfig aliases, CommonJS, import attributes and top-level `await` are unsupported.
+  The compiler rejects runtime `import()` expressions. TypeScript import types
+  such as `import("./types").Point` are supported.
+- The runner supports promises but has no timers, host event loop, filesystem module resolver or WebAssembly.
 - Standard built-ins are frozen by default. Pass `--compat` to `compiler/compile.mjs` if your code changes methods such as `Array.prototype.map`.
 
 ## Performance

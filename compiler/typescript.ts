@@ -3,7 +3,7 @@
 import { API, type Checker, type NodeHandle, type Program, type Type } from "typescript/sync";
 import { isBinaryExpression, isIdentifier, type Node, type SourceFile } from "typescript/ast";
 export * from "typescript/ast";
-export { API, ModuleKind, NewLineKind, TypeFlags, SymbolFlags, IndexKind,
+export { API, ModuleKind, ModuleDetectionKind, ModuleResolutionKind, NewLineKind, TypeFlags, SymbolFlags, IndexKind,
   formatDiagnostics, sortAndDeduplicateDiagnostics } from "typescript/sync";
 export type { Checker, Type, TypeReference, Symbol, Program } from "typescript/sync";
 

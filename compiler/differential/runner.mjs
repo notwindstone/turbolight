@@ -68,6 +68,11 @@ function check(program, seed, versions) {
   let traces;
   let phase = "prepare";
   try {
+    for (const [name, text] of Object.entries(program.files ?? {})) {
+      const dependency = path.join(dir, name);
+      fs.mkdirSync(path.dirname(dependency), { recursive: true });
+      fs.writeFileSync(dependency, text);
+    }
     fs.writeFileSync(file, source + "\n" + observer + "\n");
     fs.writeFileSync(path.join(dir, "reference.mjs"), reference);
     for (const profile of profiles) {
@@ -79,7 +84,11 @@ function check(program, seed, versions) {
       if (profile === "default" && program.marker && !build.stderr.includes(program.marker))
         throw new Error(`Missing optimization diagnostic ${program.marker}`);
     }
-    const scripts = profiles.map(p => fs.readFileSync(path.join(dir, p, "module.mjs"), "utf8"));
+    const scripts = profiles.map(p => {
+      const output = path.join(dir, p);
+      return JSON.stringify(fs.readdirSync(output).filter(f => f.endsWith(".mjs")).sort()
+        .map(f => [f, fs.readFileSync(path.join(output, f), "utf8")]));
+    });
     if (scripts[0] !== scripts[1]) throw new Error("Profiles emitted different JavaScript");
     for (const [index, { calls: batch, nativePrefix }] of batches.entries()) {
       batchIndex = index;
