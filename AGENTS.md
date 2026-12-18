@@ -9,6 +9,12 @@ Use [ONGOING.md](ONGOING.md) to record current tasks, their status, and next ste
 ## Goals
 
 - Match the steady-state throughput of Go and other AOT-compiled languages with garbage collection.
+- Keep compilation latency predictable as programs grow. Prefer a flat code-scaling curve as
+  source, module, and generated-function counts increase. Avoid superlinear behavior and repeated
+  whole-program work.
+- Keep generated images compact and their running processes memory-efficient. Track on-disk image
+  size, executable mappings when available, peak RSS, managed heap, and temporary runtime memory
+  separately.
 - Eliminate unnecessary managed allocations on hot paths. Treat GC-free deployment as a separate,
   whole-program goal: omit the collector only when no reachable path, including exceptions and
   fallbacks, requires it.
@@ -35,12 +41,28 @@ depend on it.
 
 ## Performance
 
-- Prioritize steady-state execution throughput over compilation speed. Measure first-call performance separately.
+- Treat steady-state throughput, first-call latency, compilation speed, scaling behavior, image
+  size, and runtime memory as joint performance constraints. Do not optimize one dimension in
+  isolation.
+- Measure steady-state execution separately from first-call latency, process launch, and image
+  loading. Keep those measurements separate in reports.
+- For compiler changes, measure cold and warm builds across increasing source, module, and
+  generated-function sizes. Report medians and observed ranges. Plot compilation time against
+  the relevant input-size metric and inspect the curve for rising marginal cost or superlinear
+  growth. Report normalized time per source byte, module, or generated function where useful.
+- Prefer compilation work that scales with the source or IR actually processed. A throughput
+  improvement is incomplete when it causes a disproportionate compilation-time or scaling
+  regression.
+- For every produced image, measure its on-disk size and peak process RSS on representative
+  workloads. Where practical, also record executable mappings, managed heap, and temporary
+  runtime memory. Distinguish fixed runtime overhead from memory that grows with the input.
+- Measure compiler-process memory separately from the memory used by the produced image at runtime.
 - For performance changes, compare against the previous compiler implementation and run the same
   emitted JavaScript on Node.js and Bun. Keep engine versions fixed for controlled comparisons,
   report the versions used, and refresh to the latest stable releases for published benchmarks.
-  Use `python3 benchmarks/optimization/run.py` for covered workloads and include the Go baseline
-  where an equivalent implementation exists.
+  Use `python3 benchmarks/optimization/build_times.py` for cold, warm, and size-scaling build
+  measurements. Use `python3 benchmarks/optimization/run.py` for covered runtime workloads and
+  include the Go baseline where an equivalent implementation exists.
 
 ## Optimization design
 
