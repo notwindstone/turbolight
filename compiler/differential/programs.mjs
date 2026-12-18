@@ -64,6 +64,23 @@ function numericView(type) {
 const tree = fs.readFileSync(new URL("../../benchmarks/trees/fixture.ts", import.meta.url), "utf8");
 
 const fixtures = [
+  ...["direct", "barrel"].map(layout => ({
+    name: `esm-chain-${layout}`,
+    files: {
+      "scalar.ts": `let calls = 0;
+        export function square(x: number) { ++calls; return x * x; }
+        export function count() { return calls; }`,
+      "barrel.ts": 'export { square } from "./scalar";',
+      "geometry.ts": `import { square } from "./${layout === "direct" ? "scalar" : "barrel"}";
+        export function lengthSquared(x: number, y: number) { return square(x) + square(y); }`,
+    },
+    source: `import { lengthSquared } from "./geometry";
+      import { count } from "./scalar";
+      export function run(x: number, y: number) {
+        return observe(lengthSquared(x, y), count());
+      }`,
+    batches: [{ calls: ["[3,4]", "[2,-1]", '[1,"6"]', "[0,5]"], nativePrefix: 2 }],
+  })),
   {
     name: "esm-diamond",
     files: {

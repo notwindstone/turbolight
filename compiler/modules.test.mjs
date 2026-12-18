@@ -22,12 +22,17 @@ function project(t, sources) {
 
 function build(t, sources) {
   const dir = project(t, sources);
+  const image = relocate(dir, path.join(dir, "main.ts"));
+  for (const file of Object.keys(sources)) fs.unlinkSync(path.join(dir, file));
+  return image;
+}
+
+function relocate(dir, input, ...flags) {
   const output = path.join(dir, "build");
-  buildImage(parseCli([path.join(dir, "main.ts"), "--module", "run", "[]", output]));
+  buildImage(parseCli([...flags, input, "--module", "run", "[]", output]));
   const image = path.join(dir, "alone.tli");
   fs.renameSync(path.join(output, "app.tli"), image);
   fs.rmSync(output, { recursive: true });
-  for (const file of Object.keys(sources)) fs.unlinkSync(path.join(dir, file));
   return image;
 }
 
@@ -226,3 +231,19 @@ test("compiler host rejects malformed optional site paths", () => {
     assert.match(result.stdout + result.stderr, /string paths|Invalid Turbolight artifact or sites path/);
   }
 });
+
+for (const layout of ["direct", "barrel"]) {
+  for (const profile of ["--frozen-intrinsics", "--compat"]) {
+    test(`relocated ${layout} numeric chain distinguishes two import slots numbered -1 (${profile})`, t => {
+      const dir = project(t, {});
+      const input = path.resolve(import.meta.dirname, `../benchmarks/chain-${layout}/fixture.ts`);
+      const image = relocate(dir, input, profile);
+      const result = run(image, "[3,2]", '[2,"3"]', "[4,-1]");
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, "17\n19\n18\n");
+      assert.match(result.stderr, /initializer_native=1/);
+      const firstCall = result.stderr.split("\n").find(line => line.startsWith("call_ns="));
+      assert.match(firstCall, /native=1 feedback=0 unchanged=1/);
+    });
+  }
+}

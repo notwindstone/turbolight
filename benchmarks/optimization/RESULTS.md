@@ -6,6 +6,53 @@ with scriptc.
 For the seven-round baseline at `9538dd4`, including typed-array kernels
 and a recursive depth sweep, see [Performance diagnostics](BASELINE.md).
 
+## M2 numeric chain baseline
+
+18 December 2026, Linux x64, Ryzen 9 5950X, V8 `085d36ab`, Node.js
+26.15.0, Bun 1.4.5 and Go 1.26.8. The compiler at `260fca1` still uses
+M1 module dispatch. This measures the pre-M2 checkout, including changes
+since M1 shipped in `0bcdf66`.
+
+```sh
+python3 benchmarks/optimization/run.py chain-single chain-direct chain-barrel --rounds 3
+```
+
+Each iteration adds `lengthSquared(i & 255, delta)` to a running total.
+The three-module layout imports geometry from the entry and square from
+geometry. The four-module layout adds an aliased re-export of geometry.
+In both graphs, V8's `--print-bytecode` showed that `run` and
+`lengthSquared` load different callees with `LdaModuleVariable [-1], [0]`.
+All layouts use the same single-package Go implementation. Node and Bun
+execute the emitted JavaScript for each layout. Since `delta` is constant
+within a call, inlining can also enable hoisting of its square. The gap
+includes downstream optimizations as well as dispatch costs.
+
+Times are median milliseconds across three processes. First calls use
+one million iterations. Steady times use ten million iterations per call,
+with two warmups followed by seven timed calls per process. Only the
+default Turbolight column pair includes first-call time.
+
+| Layout | TL first | TL steady | TL ordinary | TL private | Node | Bun | Go | Go-noinline |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Single | 1.164 | 11.472 | 146.327 | 105.877 | 9.490 | 9.937 | 7.154 | 37.509 |
+| Direct | 21.460 | 186.857 | 184.875 | 178.798 | 50.468 | 9.715 | 7.013 | 35.693 |
+| Barrel | 20.832 | 185.404 | 181.539 | 180.209 | 51.402 | 10.030 | 7.647 | 36.440 |
+
+Both [no-inline controls](README.md) had zero inlinees. The default
+single-file entry inlined `lengthSquared` and `square`. Both graph
+entries took about 16 times as long in steady state. The barrel added
+1,503 image bytes with identical entry instruction size.
+
+| Default layout | Entry inlinees | Entry instruction bytes | Image bytes | Young bytes per 1,000 iterations |
+| --- | ---: | ---: | ---: | ---: |
+| Single | 2 | 1,024 | 5,892 | 12 |
+| Direct | 0 | 712 | 8,887 | 36,000 |
+| Barrel | 0 | 712 | 10,390 | 36,000 |
+
+Instruction sizes come from compiling with `--host benchmarks/optimization/print-code.sh`.
+Young-generation samples cover one separate call including its result.
+Both Go modes reported zero allocations in that probe.
+
 ## Profile-guided runtime layout
 
 17 December 2026, Linux x64, Ryzen 9 5950X, V8 `085d36ab`, Node.js

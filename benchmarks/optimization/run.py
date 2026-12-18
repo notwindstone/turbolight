@@ -21,9 +21,11 @@ PLAIN = RUNNER.parent.parent / "tlrun-plain"
 EXTRA_RUNNERS = {}
 D8 = ROOT / "v8/out/x64.release/d8"
 DRIVER = ROOT / "compiler/compile.mjs"
-INLINE_COUNTS = {"numeric": 0, "trees": 2, "arrays": 0, "maps": 0, "matrix": 0,
+INLINE_COUNTS = {"chain-single": 2, "chain-direct": 0, "chain-barrel": 0,
+                 "numeric": 0, "trees": 2, "arrays": 0, "maps": 0, "matrix": 0,
                  "publication": 1, "mutation": 2, "paths": 2, "composition": 3}
 FIXTURES = {
+    "chain-single": (), "chain-direct": (), "chain-barrel": (),
     "numeric": (), "arrays": (), "trees": ("closed-call=run functions=3 record-bytes=16",), "maps": (), "matrix": (),
     "publication": ("materialize-before-call=",),
     "mutation": ("writebacks=1 function=advance", "aggregate-call=advance inputs=DD outputs=D"),
@@ -88,10 +90,19 @@ def execute(*command, cwd=ROOT):
 
 def build_scriptc(name, directory):
     source = ROOT / "benchmarks" / ("trees" if name == "trees-depth" else name)
-    shutil.copy(HERE / "driver.ts", directory)
-    shutil.copy(source / "fixture.ts", directory)
+    work = directory / "src"
+    work.mkdir()
+    shutil.copy(HERE / "driver.ts", work)
+    for file in source.glob("*.ts"):
+        shutil.copy(file, work)
+    if name == "chain-barrel":
+        # The barrel reuses the direct layout's two implementation modules.
+        sibling = directory / "chain-direct"
+        sibling.mkdir()
+        for file in ("geometry.ts", "scalar.ts"):
+            shutil.copy(source.parent / "chain-direct" / file, sibling)
     start = perf_counter()
-    execute("scriptc", "build", "driver.ts", "-o", "scriptc-bench", cwd=directory)
+    execute("scriptc", "build", "driver.ts", "-o", directory / "scriptc-bench", cwd=work)
     return dict(build_ms=(perf_counter() - start) * 1000,
                 deploy_bytes=(directory / "scriptc-bench").stat().st_size)
 
@@ -105,6 +116,7 @@ def build(name, directory, include_d8):
     source = ROOT / "benchmarks" / ("trees" if name == "trees-depth" else name)
     artifacts = {}
     runtime = deployment_bytes(RUNNER)
+    original = {}
     for label, flags in CONFIGS.items():
         if label == "no-unboxed" and name != "trees-depth":
             continue
@@ -118,15 +130,19 @@ def build(name, directory, include_d8):
             raise RuntimeError(f"Missing specialization for {name}\n{proc.stderr}")
         # Default compilation can append scalar siblings. The source functions
         # must still match the original JS that both JITs execute.
-        js = (dest / "module.mjs").read_text()
-        original = (directory / "ordinary/module.mjs").read_text()
-        if re.sub(r"^export function __tl_scalar_.*\n", "", js, flags=re.M) != original:
+        modules = {file.name: file.read_text() for file in dest.glob("module*.mjs")}
+        if label == "ordinary":
+            original = modules.copy()
+        modules["module.mjs"] = re.sub(r"^export function __tl_scalar_.*\n", "",
+                                       modules["module.mjs"], flags=re.M)
+        if modules != original:
             raise RuntimeError("The configurations changed the source functions")
         size = (dest / "app.tli").stat().st_size
         artifacts[label] = dict(build_ms=elapsed, image_bytes=size, deploy_bytes=runtime + size)
     (directory / "ordinary/measure.mjs").write_text(MEASURE)
     shutil.copy(HERE / "driver.go", directory)
-    shutil.copy(source / "fixture.go", directory)
+    go_source = source.parent / "chain-single" if name in ("chain-direct", "chain-barrel") else source
+    shutil.copy(go_source / "fixture.go", directory)
     modes = {"Go": [], "Go-noinline": ["-gcflags=-l"]}
     if name == "publication":
         shutil.copy(source / "explicit/fixture.go", directory / "explicit.go")
@@ -141,7 +157,7 @@ def build(name, directory, include_d8):
     if include_d8:
         engines.append(("d8", D8))
     for label, engine in engines:
-        size = sum((directory / "ordinary" / f).stat().st_size for f in ["module.mjs", "measure.mjs"])
+        size = sum((directory / "ordinary" / f).stat().st_size for f in [*original, "measure.mjs"])
         if label == "d8":
             size += sum((D8.parent / file).stat().st_size for file in ("snapshot_blob.bin", "icudtl.dat"))
         artifacts[label] = dict(deploy_bytes=engine.stat().st_size + size)

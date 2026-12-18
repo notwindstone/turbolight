@@ -25,22 +25,28 @@ cover both reverse loops and instruction counts across 26 kernels.
 **Follow-up** — Keep affine SIMD separate. Start with contiguous translations
 such as `out[base + i]`. Reuse the scalar range proof and derive byte ranges
 per access before checking overlap. Interleaved loads need a different
-lane schedule. M2 remains the next planned milestone.
+lane schedule. M2 is underway.
 
 ## M2 — Cross-module optimization
 
-**Status** — Planned. M1 shipped in `0bcdf66`. Gemini 4 Neon reviewed the M2
-design. Implementation, correctness checks and performance measurements are pending.
+**Status** — In progress. The [numeric baseline](benchmarks/optimization/RESULTS.md#m2-numeric-chain-baseline)
+at `260fca1` shows two inlinees within one file and zero through direct
+imports or a barrel. Both graphs take about 16 times as long in steady
+state. Confirmed both callers use import index `-1` in V8 bytecode.
+All 236 tests and 1,209 differential cases passed, including relocated
+graphs and private state updates across a numeric misprediction. Gemini
+4 Neon found no blockers in the baseline. Foreign inlining is pending.
 
 **Goal** — Splitting equivalent code into modules should preserve steady-state
 throughput and allocation behavior wherever the same optimizations apply.
 Extend the existing TurboFan and Turboshaft paths so they can use facts from
 the linked program.
 
-**Next step** — Add a three-module numeric fixture with colliding import
-indices and a barrel variant. Record M1 results and inline counts. Use this
-fixture to drive M2.1–M2.3 together through compilation, image relocation,
-execution and deoptimization.
+**Next step** — Pass the indexed linked graph and per-module sites tables
+to target discovery. Track each referring module and signed cell index
+separately from the defining function. Use `chain-direct` and `chain-barrel`
+to drive M2.1–M2.3 together. Require two entry inlinees once foreign
+relocation and deoptimization work, keeping the no-inline controls at zero.
 
 ### Starting point
 
