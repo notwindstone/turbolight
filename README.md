@@ -32,20 +32,24 @@ repeating work that already had observable effects.
 
 ## Try the example
 
-On **Linux x64**, [build the patched V8 shell](ARCHITECTURE.md#engine-checkout-and-patches)
+On **Linux x64**, [configure the patched V8 checkout](ARCHITECTURE.md#engine-checkout-and-patches)
 and [install the frontend dependencies](ARCHITECTURE.md#checking-the-compiler-frontend).
 The frontend pins TypeScript 7.1.1-rc. Keep optional dependencies enabled
 so Bun installs the native compiler for your platform. The toolchains
 under `tools/` and the V8 checkout are separate from this repository.
 
-From the repository root, build the runtime and compile the
+From the repository root, build V8, the compiler host and the runner, then compile the
 [tree example](benchmarks/trees/fixture.ts) into a new directory named `demo`.
 
 ```sh
-python3 scripts/build_runtime.py
+python3 scripts/build.py
 tools/node-v26.15.0-linux-x64/bin/node compiler/compile.mjs \
   benchmarks/trees/fixture.ts --module run '[]' demo
 ```
+
+Use `python3 scripts/build.py` again after source changes. The driver
+[checks Ninja and both build logs](ARCHITECTURE.md#incremental-builds) before
+building. Preview work with `python3 scripts/build.py --dry-run --explain`.
 
 `--module run` selects the exported function. Module mode requires the
 empty array `[]` at compile time. Pass the actual arguments to the runner.

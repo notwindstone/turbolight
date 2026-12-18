@@ -9,3 +9,5 @@ node_modules/
 *.hints
 *.aot
 *.tli
+
+__pycache__/

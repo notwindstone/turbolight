@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="/home/user/turbolight"
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+JOBS=2
 LOG_DIR="$ROOT/logs"
 LOG_FILE="$LOG_DIR/build_d8.log"
 STATUS_FILE="$LOG_DIR/build_d8.status"
 PID_FILE="$LOG_DIR/build_d8.pid"
 
 mkdir -p "$LOG_DIR"
-export PATH="$ROOT/tools/depot_tools:$PATH"
 
 echo "$$" > "$PID_FILE"
 {
@@ -16,12 +16,10 @@ echo "$$" > "$PID_FILE"
   echo "pid=$$"
   echo "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "target=out/x64.release/d8"
-  echo "jobs=2"
+  echo "jobs=$JOBS"
 } > "$STATUS_FILE"
 
-cd "$ROOT/v8"
-
-if ninja -C out/x64.release -j 2 d8 > "$LOG_FILE" 2>&1; then
+if python3 "$ROOT/scripts/build.py" -j "$JOBS" d8 > "$LOG_FILE" 2>&1; then
   {
     echo "state=SUCCEEDED"
     echo "pid=$$"

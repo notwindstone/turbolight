@@ -1,5 +1,21 @@
 # Ongoing work
 
+## Interactive Ninja selection
+
+**Status** — Complete. Verified Bash selects Ninja 1.12.1 inside the checkout
+and restores the previous PATH on exit. All seven build tests passed.
+Gemini 4 Neon found no blockers. Keep using the build driver in scripts.
+
+## Incremental builds
+
+**Status** — Complete. Both graphs rebuilt with Ninja 1.12.1. Repeating
+the build did no work. All six build tests, 232 compiler tests and 1,201
+differential cases passed. Gemini 4 Neon reviewed the changes and verified
+the fix for implicit library dependencies.
+
+**Next step** — Use [the build driver](ARCHITECTURE.md#incremental-builds)
+for M2. Recheck Ninja and log versions on the next V8 pin update.
+
 ## Unit-step typed-array SIMD
 
 **Status** — Complete. Gemini 4 Neon found no correctness blockers.

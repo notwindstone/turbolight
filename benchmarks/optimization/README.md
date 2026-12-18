@@ -123,7 +123,7 @@ context. The separate `startup_ms` includes the whole one-call process.
 saved=$(mktemp -d)
 cp -r v8/out/x64.release/runtime/dist "$saved/"
 # Apply the runtime changes and rebuild.
-python3 scripts/build_runtime.py
+python3 scripts/build.py
 python3 benchmarks/optimization/run.py trees arrays maps matrix numeric \
   --previous-runner "$saved/dist/tlrun" --rounds 7 --json /tmp/runtime.json
 ```
@@ -139,8 +139,7 @@ of the timed batch (`peak_kib`). Compare runs on the same filesystem with
 both executables warmed. File caching can affect how many pages become resident.
 
 ```sh
-python3 scripts/build_runtime.py
-python3 scripts/build_runtime.py runtime/tlrun-plain
+python3 scripts/build.py tlcompile tlrun tlrun-plain
 python3 benchmarks/optimization/run.py trees arrays maps matrix array-copy numeric \
   --compare-layout --rounds 7 --json /tmp/layout.json
 ```

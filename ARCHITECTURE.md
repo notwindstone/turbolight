@@ -1640,8 +1640,8 @@ native sidecar or temporary extraction directory is required to run an image.
 from the pinned Linux x64 release build. It reuses V8's generated headers,
 link inputs and compile options to preserve object layout and external
 reference indices. It recompiles the sources that need different behavior
-into a private build directory. Rebuild the base d8 target after changing
-shared engine sources or GN settings, then rerun the runtime build.
+into a private build directory. The [build driver](#incremental-builds) updates d8 before
+querying the GN graph for runtime compile and link commands.
 
 * The normal `mksnapshot` produces the compatibility snapshot and the
   embedded builtins shared by both profiles. The Ignition handlers omit
@@ -1719,8 +1719,7 @@ To check the profile after a V8 or toolchain update, build the deployment
 and an unordered control from the same objects, then run the symbol check.
 
 ```sh
-python3 scripts/build_runtime.py
-python3 scripts/build_runtime.py runtime/tlrun-plain
+python3 scripts/build.py tlcompile tlrun tlrun-plain
 python3 scripts/profile_runtime.py
 ```
 
@@ -1787,12 +1786,12 @@ syntax tree. Generated JavaScript is parsed separately for
 
 ## Running the current compiler
 
-From the repository root with the patched d8 built, TypeScript installed
+From the repository root with the V8 checkout configured, TypeScript installed
 under `compiler` and the local Node toolchain available, choose a new
 output directory and run the following.
 
 ```sh
-python3 scripts/build_runtime.py
+python3 scripts/build.py
 node_bin=tools/node-v26.15.0-linux-x64/bin/node
 "$node_bin" compiler/compile.mjs benchmarks/milestone1/fixture.ts \
   makeMilestoneFixture run '[1.25]' build-m1
@@ -1939,8 +1938,17 @@ The root repository tracks [the engine patch](patches/v8.patch) against the
 revision in [v8-pin.json](v8-pin.json). The local V8 checkout, dependencies,
 toolchains and build outputs are excluded. On a clean checkout of that V8
 revision, apply the patch once with `git -C v8 apply ../patches/v8.patch`.
-After syncing dependencies, use [the GN settings](scripts/args.gn) for
-`v8/out/x64.release`, generate the build with GN and build d8 with Ninja.
+After syncing dependencies, configure a new Linux x64 build directory
+using [the GN settings](scripts/args.gn). Run these commands once from the
+repository root.
+
+```sh
+mkdir -p v8/out/x64.release
+cp scripts/args.gn v8/out/x64.release/args.gn
+(cd v8 && buildtools/linux64/gn gen out/x64.release)
+```
+
+Use the [incremental build driver](#incremental-builds) for all builds.
 The deployment build requires GNU `patch`. Abseil is a separate dependency
 pinned by V8's DEPS. The runtime build patches private copies of
 `spinlock.cc` and `mutex.cc` under `v8/out/x64.release/runtime/`. On a pin
@@ -1951,3 +1959,56 @@ tests.
 After engine edits, run `bash scripts/export_v8_patch.sh` and review the patch
 before committing. The export uses a temporary index and includes tracked
 changes to BUILD.gn and src plus new turbolight compiler sources.
+
+### Incremental builds
+
+Run the driver from the repository root with Python 3.10 or later.
+It uses two jobs by default. Override with `-j N` if memory allows.
+
+```sh
+python3 scripts/build.py                     # d8, compiler host and deployment
+python3 scripts/build.py d8                  # V8 graph only
+python3 scripts/build.py tlcompile           # host, snapshots and ICU data
+python3 scripts/build.py tlrun               # runtime/dist including data files
+python3 scripts/build.py --dry-run --explain # preview work and its causes
+```
+
+Each invocation checks the V8 graph first. If the V8 build is current,
+the runtime graph can reuse its objects. Otherwise the driver waits for
+d8 to finish before reading GN's updated commands. A dry run defers the
+runtime preview when V8 has pending work. Ninja may create empty output
+directories during a preview. Use `--explain` alone to rebuild
+with diagnostics or `-v` to print commands. A second unchanged build
+should report `no work to do` for each selected graph. The older
+`scripts/build_d8.sh` and `scripts/build_runtime.py` entry points use
+the same driver. Explicit `runtime/...` Ninja targets remain available.
+
+**Protecting incremental state.** V8's DEPS pins
+`v8/third_party/ninja/ninja` at 1.12.1. The driver checks this executable
+and the headers of `.ninja_log` and `.ninja_deps` in the output directory
+and, for runtime builds, its `runtime/` subdirectory. Avoid invoking system
+Ninja in either directory. Even `ninja -n` can delete an incompatible log.
+For example, 1.13.2 uses log v7 while this checkout writes v6. Command
+hashes in these logs and header dependencies in the companion databases
+are both needed to decide which objects are current.
+
+**Manual Ninja commands.** With [direnv](https://direnv.net/) installed
+and its shell hook enabled, review `.envrc` and `scripts/bin/ninja`, then
+run `direnv allow .` once at the repository root. In Bash, enable the hook
+with `eval "$(direnv hook bash)"` at the end of `~/.bashrc`. At each prompt
+inside this checkout, bare `ninja` resolves to the launcher. It checks both
+release build logs and runs V8's Ninja with the original arguments and
+working directory. The checks cover only `v8/out/x64.release` and its
+`runtime/` subdirectory. Leave the checkout before targeting another
+project with `-C`. The previous PATH returns at the next prompt.
+For scripts and noninteractive shells, use `python3 scripts/build.py` or
+`direnv exec . ninja --version`. Absolute paths bypass PATH selection.
+
+If a check fails, verify the pinned checkout and sync its dependencies.
+Restore a matching output directory if available. If only the runtime log
+is incompatible, move just `v8/out/x64.release/runtime` aside and rerun
+the driver. For a V8 log mismatch, move the whole output directory aside,
+repeat the GN setup above and run the driver once for a fresh baseline. A missing log can also cause a full rebuild. Keep the
+tool version and log format checks in `scripts/build.py` in sync when
+updating V8. Run `python3 scripts/test_build.py` to test the driver with
+the bundled Ninja and a small C++ graph in a temporary directory.
