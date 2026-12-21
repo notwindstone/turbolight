@@ -3,9 +3,8 @@
 ## Frontend and executable optimization decisions
 
 **Status** — The [bytecode analysis](ARCHITECTURE.md#scalar-calls-across-module-functions)
-is implemented and tested against `40a5d9f`. Gemini 4 Neon review is
-pending. Requests through `agy.send_and_wait` returned HTTP 403 with
-`insufficient_user_quota`.
+is implemented and tested against `40a5d9f`. Gemini 4 Neon approved
+`632414e` on 21 December 2026 with no blockers.
 
 - [x] Replace private programs in site files with declaration ends,
   parameter predictions and policy. Keep source summaries advisory.
@@ -22,7 +21,24 @@ pending. Requests through `agy.send_and_wait` returned HTTP 403 with
   and reproduces the built sources.
 - [x] Compare [build scaling, runtime and memory](benchmarks/optimization/BYTECODE.md)
   with the saved compiler.
-- [ ] Retry peer review once quota is available and resolve any blockers.
+- [x] Review the findings against the implementation. A direct call to
+  `publish(this: void, p: Point)` correctly uses declaration index 1 in
+  the escape summary. The reader predicts both layouts and stays native
+  in both profiles. Only the runtime signature omits `this`.
+
+### Bytecode analysis follow-ups
+
+- [ ] Track reachable fallthrough in `TurbolightObjectUses`. Reassigning
+  a pair before an early return can disable pruning on the surviving
+  path even when that path only reads the first field.
+- [ ] Account for live aliases at loop backedges independently of
+  publication deferral. In a two-loop test the mask was `10` even though
+  the next iteration read the second field. Caller reconstruction kept
+  both profiles correct. Compare the cost of recomputing that field
+  against returning it from the private call.
+- [ ] Extend coverage for numeric joins, conditional publication after
+  private reads and literal spreads. Exercise zero-input private calls
+  after pruning, signed zero, NaN, untaken getters and early loop exits.
 
 ## Speculation and representation
 
