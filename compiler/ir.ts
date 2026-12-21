@@ -96,15 +96,14 @@ export interface FunctionIR extends Located {
 export type Allocation = Located & Summary & {
   object?: number;
   reason?: string;
-  entry?: string;
   unboxed?: boolean;
   argumentObjects?: number[];
   deferred?: boolean;
 } & (
   | { caller?: never; reason: string }
-  | { caller: string; target: string; fields: string[]; call: Span } & (
-      | { body: string; program?: Program; inputs?: never }
-      | { inputs: string; outputs: string; program: Program; body?: string }
+  | { caller: string; target: string; fields: string[]; call: Span; program: Program } & (
+      | { inputs?: never }
+      | { inputs: string; outputs: string }
     )
 );
 

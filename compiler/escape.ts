@@ -34,7 +34,8 @@ export interface AllocationSite {
 }
 
 export interface EscapeFacts {
-  declarations: Map<FunctionBody, FunctionIR>;
+  localDeclarations: ReadonlyMap<FunctionBody, FunctionIR>;
+  declarations: ReadonlyMap<FunctionBody, FunctionIR>;
   dynamicScope: boolean;
   allocations: AllocationSite[];
   resultUses: Map<ts.CallExpression, UseInfo>;
@@ -87,7 +88,8 @@ function indexModule(source: ts.SourceFile, checker: ts.ModuleQueries,
   return { declarations, references, calls, literals, dynamicScope };
 }
 
-function describeUses(source: ts.SourceFile, checker: ts.ModuleQueries, index: ModuleIndex) {
+function describeUses(checker: ts.ModuleQueries, index: ModuleIndex,
+                      declarations: ReadonlyMap<FunctionBody, FunctionIR>) {
   const all: UseInfo[] = [];
 
   function describe(root: ts.ParameterDeclaration | ts.ObjectLiteralExpression | ts.CallExpression,
@@ -153,12 +155,12 @@ function describeUses(source: ts.SourceFile, checker: ts.ModuleQueries, index: M
             (ts.isTaggedTemplateExpression(parent) && parent.tag === access))
           info.effects.add("unknown-receiver");
       } else if (ts.isCallExpression(p) && p.arguments.includes(use)) {
-        const decl = ts.isIdentifier(p.expression) ? symbolOf(checker, p.expression)?.valueDeclaration?.resolve() : undefined;
+        const decl = ts.isIdentifier(p.expression) ? checker.callDeclaration(p.expression) : undefined;
         if (!hasBody(decl)) { info.effects.add("unknown-call"); return; }
-        const target = index.declarations.get(decl);
+        const target = declarations.get(decl);
         // An explicit TypeScript "this" parameter is erased in JS.
         const paramIndex = p.arguments.indexOf(use) +
-          (decl.parameters[0]?.name.getText(source) === "this" ? 1 : 0);
+          (decl.parameters[0]?.name.getText(decl.getSourceFile()) === "this" ? 1 : 0);
         const parameter = decl.parameters[paramIndex];
         if (target && parameter && !p.arguments.some(ts.isSpreadElement) && !parameter.dotDotDotToken) {
           info.edges.push({ prefix, target, declaration: decl, index: paramIndex, call: p, argument: use });
@@ -257,10 +259,9 @@ function propagateSummaries(all: readonly UseInfo[], params: ReadonlyMap<Functio
 // different subset. Unresolved uses retain the entire public result.
 function collectDemands(resultUses: ReadonlyMap<ts.CallExpression, UseInfo>,
                         declarations: ReadonlyMap<FunctionBody, FunctionIR>,
-                        checker: ts.ModuleQueries) {
-  const demands = new Map<FunctionIR, Map<string, Set<string> | null>>();
+                        checker: ts.ModuleQueries, demands: EscapeFacts["demands"]) {
   for (const [call, info] of resultUses) {
-    const decl = symbolOf(checker, call.expression)?.valueDeclaration?.resolve();
+    const decl = checker.callDeclaration(call.expression);
     const fn = ownerOf(call);
     if (!hasBody(decl) || !hasBody(fn)) continue;
     const target = declarations.get(decl), caller = declarations.get(fn);
@@ -276,31 +277,62 @@ function collectDemands(resultUses: ReadonlyMap<ts.CallExpression, UseInfo>,
       uses.set(caller.id, fields);
     }
   }
-  return demands;
 }
 
-export function collectEscapeFacts(source: ts.SourceFile, checker: ts.ModuleQueries,
-                                   ir: ModuleIR, id: FunctionId): EscapeFacts {
-  const index = indexModule(source, checker, ir, id);
-  const { all, params, allocations, resultUses, consumers } = describeUses(source, checker, index);
+export interface EscapeModule {
+  source: ts.SourceFile;
+  checker: ts.ModuleQueries;
+  ir: ModuleIR;
+  id: FunctionId;
+  numeric: Numeric;
+  objects: ReturnType<typeof createVirtualObjects>;
+}
+
+// All declarations belong to one checker session. Keep module-local use
+// indexes but solve one dependency graph, including cyclic import edges.
+export function analyzeEscapes(modules: EscapeModule[]) {
+  const declarations = new Map<FunctionBody, FunctionIR>();
+  const indexed = modules.map(module => {
+    const { source, checker, ir, id } = module;
+    const index = indexModule(source, checker, ir, id);
+    for (const [decl, fn] of index.declarations) declarations.set(decl, fn);
+    return { module, index };
+  });
+  const params = new Map<FunctionIR, UseInfo[]>();
+  const consumers = new Set<FunctionIR>();
+  const all: UseInfo[] = [];
+  const descriptions = indexed.map(({ module, index }) => {
+    const uses = describeUses(module.checker, index, declarations);
+    for (const [fn, summaries] of uses.params) params.set(fn, summaries);
+    for (const consumer of uses.consumers) consumers.add(consumer);
+    for (const use of uses.all) all.push(use);
+    for (const call of index.calls) {
+      const decl = module.checker.callDeclaration(call.expression);
+      if (!hasBody(decl) || index.declarations.has(decl)) continue;
+      const target = declarations.get(decl);
+      if (!target) continue;
+      consumers.add(target);
+      const owner = ownerOf(call);
+      const caller = hasBody(owner) ? index.declarations.get(owner) : undefined;
+      if (!owner || caller) (caller?.calls ?? module.ir.moduleCalls).push({
+        target: target.id, span: [call.getStart(module.source), call.end],
+      });
+    }
+    return { module, index, uses };
+  });
   propagateSummaries(all, params);
-  const demands = collectDemands(resultUses, index.declarations, checker);
-  return {
-    declarations: index.declarations,
-    dynamicScope: index.dynamicScope,
-    allocations: allocations.map(site => ({ ...site, summary: reportSummary(site.info) })),
-    resultUses,
-    consumers,
-    demands,
-  };
-}
-
-// Summaries describe uses of an object identity, not of values read from it.
-// Calls are conditional on the lexical target. Only a guarded edge can justify
-// changing generated code. Unsupported uses keep the original object.
-export function analyzeEscapes(source: ts.SourceFile, checker: ts.ModuleQueries, ir: ModuleIR,
-                               id: FunctionId, numeric: Numeric,
-                               objects: ReturnType<typeof createVirtualObjects>) {
-  const facts = collectEscapeFacts(source, checker, ir, id);
-  lowerLeaves(source, checker, ir, numeric, objects, facts);
+  const demands: EscapeFacts["demands"] = new Map();
+  for (const { module, uses } of descriptions) {
+    collectDemands(uses.resultUses, declarations, module.checker, demands);
+  }
+  // Compile summaries before classifying allocations in any caller.
+  const finish = descriptions.map(({ module, index, uses }) => {
+    const { source, checker, ir, numeric, objects } = module;
+    return lowerLeaves(source, checker, ir, numeric, objects, {
+      localDeclarations: index.declarations, declarations, dynamicScope: index.dynamicScope,
+      allocations: uses.allocations.map(site => ({ ...site, summary: reportSummary(site.info) })),
+      resultUses: uses.resultUses, consumers, demands,
+    });
+  });
+  for (const classify of finish) classify();
 }

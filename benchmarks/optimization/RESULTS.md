@@ -6,6 +6,102 @@ with scriptc.
 For the seven-round baseline at `9538dd4`, including typed-array kernels
 and a recursive depth sweep, see [Performance diagnostics](BASELINE.md).
 
+## M2 linked calls
+
+20 December 2026, Linux x64, Ryzen 9 5950X, V8 `085d36ab`, Node.js
+26.15.0, Bun 1.4.5, Go 1.26.8. Working tree based on `f8f22d7`.
+The [M1 dispatch baseline](#m2-numeric-chain-baseline) measured 186.9 ms
+direct and 185.4 ms through a barrel. The linked implementation measured
+11.48 and 11.56 ms. Both graphs installed two inlinees, reduced the young
+generation probe from 36,000 to 12 bytes and added six image bytes relative
+to that baseline. For all nine workloads the default linked medians stayed
+within 5% of single-file time. The largest slowdown was 4.1% for the
+direct nested loop. This is a local three-process comparison. Differences
+near the threshold need more samples for a release benchmark.
+
+```sh
+python3 benchmarks/optimization/run.py chain-single chain-direct chain-barrel --linked --previous-host /path/to/saved/tlcompile --rounds 3
+```
+
+Times are medians in ms. First calls use 100,000 iterations and steady
+calls one million, with 24 warmups followed by seven timed calls. The
+numeric chain uses ten times those iteration counts and two warmups.
+Prior uses the pre-M2.3 host with the current frontend and runner.
+Private disables inlining. Both no-inline controls installed zero inlinees.
+Prior, private, Node, Bun and Go columns show steady times. Other columns
+describe default Turbolight. Startup includes process launch, loading and
+one small call in a separate process. Entry bytes come from the native
+instruction size field. RSS is peak runner memory. Young counts bytes
+in a separate 1,000-iteration probe including the result. Probe counts
+matched across layouts for default and independently for private. Recursion
+still allocates. The temporary, return, composition and mutation probes
+all measured 12 bytes even with private non-inlined calls.
+
+| Workload | Layout | First | Steady | Prior | Private | Node | Bun | Go | Startup | Inlinees | Entry B | Image B | RSS KiB | Young B |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| chain | single | 1.208 | 11.486 | 11.907 | 93.502 | 10.181 | 9.962 | 7.471 | 6.70 | 2 | 1024 | 5892 | 13824 | 12 |
+| chain | direct | 1.179 | 11.479 | 177.535 | 86.582 | 50.014 | 9.914 | 7.085 | 6.56 | 2 | 952 | 8893 | 13904 | 12 |
+| chain | barrel | 1.180 | 11.555 | 190.265 | 91.722 | 52.349 | 9.978 | 7.300 | 6.73 | 2 | 952 | 10396 | 13924 | 12 |
+| escape | single | 0.137 | 1.394 | 1.399 | 1.407 | 1.412 | 1.406 | 1.400 | 6.57 | 1 | 760 | 4567 | 14016 | 12 |
+| escape | direct | 0.138 | 1.393 | 8.590 | 1.426 | 1.409 | 1.416 | 1.404 | 6.84 | 1 | 756 | 6064 | 14092 | 12 |
+| escape | barrel | 0.136 | 1.382 | 8.307 | 1.400 | 1.375 | 1.371 | 1.378 | 6.25 | 1 | 756 | 7461 | 13900 | 12 |
+| returns | single | 0.135 | 1.383 | 1.388 | 1.416 | 1.371 | 1.375 | 1.378 | 6.24 | 1 | 760 | 4921 | 13836 | 12 |
+| returns | direct | 0.136 | 1.368 | 8.806 | 1.405 | 1.383 | 1.388 | 1.387 | 6.54 | 1 | 756 | 6543 | 14008 | 12 |
+| returns | barrel | 0.141 | 1.371 | 8.468 | 1.380 | 1.388 | 1.364 | 1.374 | 6.55 | 1 | 756 | 7940 | 13964 | 12 |
+| composition | single | 0.139 | 1.370 | 1.364 | 3.832 | 10.396 | 1.374 | 1.364 | 7.87 | 3 | 956 | 10903 | 13832 | 12 |
+| composition | direct | 0.135 | 1.367 | 188.525 | 3.502 | 7.666 | 1.374 | 1.375 | 6.48 | 3 | 880 | 12184 | 13968 | 12 |
+| composition | barrel | 0.156 | 1.382 | 199.805 | 3.520 | 10.172 | 1.389 | 1.372 | 8.01 | 3 | 880 | 13581 | 13712 | 12 |
+| mutation | single | 0.135 | 1.377 | 1.385 | 2.100 | 1.366 | 1.390 | 1.377 | 7.64 | 2 | 828 | 7051 | 13820 | 12 |
+| mutation | direct | 0.145 | 1.394 | 173.946 | 2.158 | 1.379 | 1.434 | 1.379 | 6.99 | 2 | 756 | 8454 | 14136 | 12 |
+| mutation | barrel | 0.142 | 1.378 | 175.996 | 2.084 | 1.366 | 1.368 | 1.366 | 7.08 | 2 | 756 | 9851 | 14128 | 12 |
+| loop-call | single | 0.623 | 5.377 | 5.385 | 11.371 | 5.324 | 5.476 | 4.869 | 6.62 | 1 | 996 | 5212 | 13988 | 12 |
+| loop-call | direct | 0.574 | 5.598 | 12.088 | 11.249 | 5.508 | 5.336 | 5.150 | 7.02 | 1 | 928 | 6738 | 13784 | 12 |
+| loop-call | barrel | 0.546 | 5.408 | 11.692 | 10.861 | 5.156 | 5.350 | 4.873 | 6.44 | 1 | 928 | 8135 | 13832 | 12 |
+| typed-call | single | 0.172 | 0.985 | 0.965 | 8.442 | 0.710 | 0.709 | 0.700 | 7.22 | 1 | 1512 | 5873 | 14208 | 124 |
+| typed-call | direct | 0.163 | 0.978 | 8.831 | 8.035 | 0.709 | 0.721 | 0.688 | 6.74 | 1 | 1444 | 7314 | 14408 | 124 |
+| typed-call | barrel | 0.178 | 0.958 | 8.730 | 7.893 | 0.688 | 0.739 | 0.710 | 6.91 | 1 | 1444 | 8711 | 14336 | 124 |
+| mutable-call | single | 0.111 | 1.144 | 1.163 | 1.471 | 0.946 | 0.965 | 2.842 | 7.13 | 1 | 928 | 4942 | 13840 | 12 |
+| mutable-call | direct | 0.114 | 1.151 | 8.066 | 1.584 | 0.927 | 0.952 | 2.807 | 6.59 | 1 | 964 | 7207 | 13792 | 12 |
+| mutable-call | barrel | 0.115 | 1.171 | 8.276 | 1.473 | 0.940 | 0.995 | 2.809 | 6.94 | 1 | 964 | 8604 | 13892 | 12 |
+| recursive-call | single | 4.103 | 25.149 | 24.515 | 28.064 | 21.327 | 8.038 | 3.882 | 6.85 | 1 | 872 | 4981 | 16748 | 54000 |
+| recursive-call | direct | 4.071 | 24.058 | 29.534 | 27.922 | 20.978 | 7.851 | 3.835 | 6.96 | 1 | 764 | 6437 | 16688 | 54000 |
+| recursive-call | barrel | 4.016 | 24.553 | 28.877 | 28.336 | 21.392 | 8.189 | 3.863 | 6.67 | 1 | 764 | 7834 | 16604 | 54000 |
+
+### Binding guard cost
+
+For `mutable-call-direct` we compiled the same loop twice, removing the
+unused setter from the second helper module. Both entries had one inlinee.
+The trace switched from `guard-call` to `stable-call`. Entry instructions
+shrank from 964 to 924 bytes. Across nine alternating process pairs, each
+with three warmups and seven timed calls of ten million iterations, the
+guarded median was 11.43 ms (11.40–11.85) and the stable median 11.53 ms
+(11.39–12.01). The ranges overlap. The test shows a code size saving and
+no clear throughput advantage from removing this guard.
+
+### Build scaling
+
+Three fresh-directory builds and three same-directory rebuilds per point
+used `build_times.py`'s Turbolight generator and build function. Each
+launches a new process. Graphs move each generated helper into its own
+dependency. The compiler and runner peaks are separate cold medians.
+Times are medians with observed ranges.
+
+| Modules | Helpers | Source B | Cold ms | Warm ms | Image B | Compiler KiB | Runner KiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 140 | 422 (390–437) | 410 (388–420) | 3551 | 95100 | 13884 |
+| 1 | 32 | 2379 | 450 (446–488) | 440 (425–471) | 42789 | 96096 | 13924 |
+| 1 | 128 | 9474 | 543 (530–559) | 549 (548–592) | 165581 | 103764 | 14248 |
+| 1 | 512 | 38658 | 1209 (1185–1226) | 1195 (1193–1223) | 662454 | 122452 | 15208 |
+| 2 | 1 | 165 | 405 (404–423) | 405 (394–408) | 5097 | 93676 | 14004 |
+| 33 | 32 | 3224 | 698 (692–736) | 717 (690–753) | 90590 | 99820 | 14212 |
+| 129 | 128 | 12968 | 1570 (1556–1615) | 1589 (1545–1729) | 356918 | 110420 | 14668 |
+
+Cold marginal time per dependency went from 9.5 to 9.1 ms. The single-file
+curve rose from 0.97 to 1.73 ms per helper in the final two intervals.
+This also appeared before enabling foreign inlining, when 512 helpers
+took 1,213 ms cold and 129 modules took 1,585 ms. The larger single-file
+interval warrants profiling. The data do not establish asymptotic scaling.
+
 ## M2 numeric chain baseline
 
 18 December 2026, Linux x64, Ryzen 9 5950X, V8 `085d36ab`, Node.js

@@ -1,6 +1,6 @@
 // The native compiler owns projects and type information. ASTs are local
 // once decoded, so parsing generated JS needs no long-lived server.
-import { API, type Checker, type NodeHandle, type Program, type Type } from "typescript/sync";
+import { API, SymbolFlags, type Checker, type NodeHandle, type Program, type Symbol, type Type } from "typescript/sync";
 import { isBinaryExpression, isIdentifier, type Node, type SourceFile } from "typescript/ast";
 export * from "typescript/ast";
 export { API, ModuleKind, ModuleDetectionKind, ModuleResolutionKind, NewLineKind, TypeFlags, SymbolFlags, IndexKind,
@@ -39,7 +39,19 @@ export function moduleQueries(source: SourceFile, checker: Checker) {
   const bindings = new Map(identifiers.map((node, i) => [node, symbols[i]]));
   const nodeTypes = new Map(operands.map((node, i) => [node, types[i]]));
   const names = new Map<Type, string>();
+  const aliases = new Map<Symbol, Symbol>();
   return {
+    callDeclaration(node: Node) {
+      const symbol = bindings.get(node);
+      if (!symbol) return;
+      if (!(symbol.flags & SymbolFlags.Alias)) return symbol.valueDeclaration?.resolve();
+      let target = aliases.get(symbol);
+      if (!target) {
+        target = checker.getAliasedSymbol(symbol);
+        aliases.set(symbol, target);
+      }
+      return target.valueDeclaration?.resolve();
+    },
     getSymbolAtLocation(node: Node) {
       return bindings.has(node) ? bindings.get(node) : checker.getSymbolAtLocation(node);
     },

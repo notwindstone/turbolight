@@ -464,8 +464,10 @@ When publication is unconditional, direct heap allocation may be cheaper.
 
 The [publication analysis](compiler/publication.ts) selects one
 constant binding per function. It accepts a direct literal or a flat result
-from a private producer. It checks every use of the binding and its immutable
-aliases. A possible publisher must be a conditional call statement. Captures,
+from a private producer. For imports it follows the linked declaration to
+the producer's result summary, including through re-exports. It checks
+every use of the binding and its immutable aliases. A possible publisher
+must be a conditional call statement. Captures,
 dynamic scope, generators, async functions, local exception handlers and
 untracked uses retain ordinary allocation. A loop-local candidate must die
 before the backedge. The pass limits code growth to one candidate, one loop
@@ -477,9 +479,12 @@ publication. A join between virtual and real objects would force both paths
 to allocate. Instead, each bytecode has at most two versions. On a first
 ordinary call, the builder guards the layout, copies the current fields,
 redirects every live register alias and passes the new identity to the call.
-This includes the call's lazy frame state. Later calls use the same object.
-Both paths rejoin at the loop latch. An earlier failed guard uses normal V8
-frame translation to reconstruct the virtual identity and its aliases.
+For multiple predicted targets this happens before dispatch. Each matching
+branch uses the new identity in its lazy frame state and joins the
+published continuation. A target miss resumes at the call with arguments
+already evaluated. Later calls use the same object. Both paths rejoin at
+the loop latch. An earlier failed guard uses normal V8 frame translation to
+reconstruct the virtual identity and its aliases.
 
 Use `--explain` to see each possible first publication as
 `materialize-before-call`. These are static sites. Use the runner's
@@ -1243,8 +1248,7 @@ compiled module. Preserve scope, module initialization and exception semantics.
    native functions. Each has independent deoptimization metadata. Direct
    module mode also compiles the initializer. Async entries can suspend,
    resume and deoptimize. Direct calls between linked exports can inline
-   within one module and reconstruct multiple Ignition frames. Cross-module
-   calls use regular JavaScript dispatch. Top-level await remains unsupported.
+   across modules and reconstruct multiple Ignition frames. Top-level await remains unsupported.
 4. **Separate deployment.** The x64 build produces a compiler host and a
    separate runtime. Tests check the link map, dynamic JS, entry tier and
    feedback state across deoptimization.
@@ -1342,8 +1346,8 @@ to the image path. Single-module images use the image path itself.
   cycles and failures. Re-exports share their defining cells. Imported cells
   relocate through the importing module's regular imports. Namespace objects
   and their maps relocate through immutable module context slots.
-  Graph compilation omits synthetic scalar exports and the single-module
-  class optimization that requires build-time evaluation.
+  Graph compilation omits the single-module class optimization that
+  requires build-time evaluation.
 
 * In single-file direct mode the compiler links the module. V8 creates hoisted functions
   and suspends the initializer before the first application statement.
@@ -1373,8 +1377,13 @@ to the image path. Single-module images use the image path itself.
 ### Scalar calls across module functions
 
 The frontend records parameter summaries and literal uses in `module.ir.json`.
-It follows immutable local aliases and propagates reads, writes and possible
-escapes backwards along direct calls until the sets stop changing. A returned
+The frontend indexes all executable modules in one checker session. It
+resolves import aliases and follows immutable local aliases. A shared
+dependency graph propagates reads, writes and possible escapes backwards
+along direct calls until the sets stop changing, including cyclic edges.
+Each module prepares its leaf programs before callers classify allocations.
+Result demands use program-wide caller IDs. The native demand mask format
+uses local positions, so graph builds conservatively keep all result fields. A returned
 argument can expose the caller's object. A literal returned directly has its
 own allocation site. Summaries assume the declared target and describe uses
 of the object itself. They do not prove the absence of getters, nested aliases
@@ -1389,13 +1398,16 @@ identity tests, capture, publication, unknown callees and dynamic scope
 prevent this specialization. Use `--explain` to distinguish frontend plans
 and rejection reasons from actual `scalar-call` redirects in V8.
 
-The tagged path appends an exported sibling per helper and field order.
-These extra names are visible on the generated module namespace. The
-original function and caller bytecode remain available. V8 verifies the
-literal and its ordered keys, tracks initialization values in the graph,
-checks the live target and guards the fields as numbers. The call checkpoint
-still describes the original argument. A failed target guard can reconstruct
-that object and resume the original call without repeating field initializers.
+With `--no-inline --no-unboxed-calls`, eligible number fields use a
+private tagged calling convention. The build-only TLSB table describes
+the leaf. Neither this path nor the unboxed one adds JavaScript exports,
+including in a single-file build. The caller checks the target and fields
+and allocates a fresh HeapNumber for the result. The leaf accepts tagged
+numbers, decodes Smis and HeapNumbers and fills that hidden result argument
+without a safepoint. The original call checkpoint still describes the
+literal. A failed guard can reconstruct it without repeating initializers.
+Ordinary JS calls receive materialized values. No callee in another script
+borrows a caller's stack storage.
 The map used when allocating the literal and the map used for its field
 checks must share the same canonical broker reference for TurboFan to
 eliminate the allocation.
@@ -1554,27 +1566,78 @@ normal optimization policies in every run.
 
 ### Inlining linked module functions
 
-For each cold compilation the host reads the site table once and follows
-module variable loads transitively. Eligible hoisted functions must belong
-to the same script and module context. The host gives TurboFan empty
-feedback vectors and binds predictions separately for each function's
-bytecode. It leaves call frequency unknown. No training calls are needed.
+The build host and installer index the linked modules in image order.
+Script IDs support lookup within the current isolate. Each signed, one-based
+module load belongs to its referring module. A positive index addresses
+a local export and a negative index addresses an import. V8 has already
+resolved aliases and re-exports by linking their cells. The host checks
+that an imported cell belongs to the target function's defining module
+and records its zero-based local export slot and source extent. Several
+bindings can reach one declaration. The closure remains a separate runtime
+value whose identity the caller must guard or prove.
 
-For a call whose target comes directly from a module load, the graph builder
-compares the loaded value to the linked function at the call checkpoint.
-The guard uses the value captured before argument evaluation. A mismatch
-resumes the original call in Ignition. TurboFan applies its usual size and
-recursion limits to the constant target on the successful path. Factory
-mode keeps independent native calls with inlining disabled.
+For each cold compilation the host follows module loads transitively,
+visiting each binding once and binding predictions once per declaration.
+It reads the defining module's site table on first use, verifies its source
+and matches sites against the function's bytecode. The `--explain` trace
+shows the root module, binding, declaration, extent and bound prediction
+count. For example, `binding=1:-1 declaration=2:0` means the first import
+of module 1 resolves to the first local export of module 2.
 
-The native header retains the `TLAOT001` magic. Bodies with inlined functions
-use format version 2. After the literal array they store the distinct
-inlinee count and the list of call positions with literal IDs. Repeated
-calls can refer to the same declaration. The loader resolves function
-references by export cell and source extent, checks the inlinee bytecode
-hash, parameter count and frame size, and reconstructs protected bytecode
-and shared function references in the receiving isolate. Version 1 bodies
-still load with empty inlining metadata.
+The frontend collects plain-object layouts from executable modules before
+resolving field predictions. Named interfaces and aliases use the TypeScript
+declaration's source file ID and node index within this program. Structural
+matching uses field names and representations when no declared producer
+is available. A deferred literal materializes with tagged fields. For both
+declared and structural keys, the frontend includes that layout alongside
+the ordinary literal layout so readers of escaped aliases can handle either
+representation. A type-only import can supply declaration identity without
+adding a module to the image. All layouts remain speculative.
+
+For normal hoisted functions the host prepares cold feedback and follows
+the defining module's private call recipes. Closed recursive groups remain
+local. Unsupported foreign frames, including direct eval and missing nested
+bytecode, keep ordinary dispatch. Namespace property calls retain their
+receiver. No training calls are needed.
+
+The graph builder records module loads in the function that emitted them.
+For mutable bindings it compares the captured callee to the linked closure
+at the original call checkpoint, after evaluating the arguments. Ignition
+resumes a failed check with those arguments and that callee. TurboFan applies
+its usual size and recursion limits. Factory mode keeps independent native
+calls with inlining disabled.
+
+A hoisted function is already initialized at link time. To use its identity
+as a constant, the host scans the defining script's eager bytecode once per
+graph, including the initializer and nested functions. Each module store
+rules out the named slot. Missing bytecode or direct eval rules out the
+entire script. This proof says nothing about the purity of the body or
+coercions in its arguments. The trace distinguishes `stable-call`,
+`guard-call`, `ordinary-call` and actual `inline-root` records.
+
+The native header retains the `TLAOT001` magic. Version 1 bodies have no
+inlining metadata. Versions 2 and 3 store the distinct inlinee count and
+the list of call positions with literal IDs after the literal array.
+Repeated calls can refer to the same declaration.
+
+Linked bodies with inlinees or foreign candidates use version 3.
+A guard alone can require a foreign reference with zero inlinees. Each export reference stores
+the defining image module index before the zero-based export slot and
+source extent. This applies to symbolic function and shared metadata
+references, closure cells, constant pools and protected deoptimization
+literals, including nested bytecode. The loader checks the linked script,
+module context, slot and extent before resolving an export. For inlinee
+bytecode it also checks the hash, parameter count and frame size. Script
+IDs stay local to each isolate. Version 2 references remain relative to
+the installing function, including in older graph images. Standalone
+bodies with inlinees still use version 2. For a foreign context, function scope,
+module cell, namespace slot or map, or captured sibling, an ExportRelative
+prefix selects the owning export before decoding the relative reference.
+For calls to a private helper in a foreign inlinee, the emitter resolves
+the dispatch handle in the defining module's context and encodes the
+helper as a sibling of the owning export.
+The loader accepts only these inner tags and creates cold closure feedback
+arrays on demand.
 
 The loader resolves BigInt literals, tagged template descriptions and
 class, block and catch scopes by index in the defining function's bytecode

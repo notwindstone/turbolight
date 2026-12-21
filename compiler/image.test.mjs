@@ -489,8 +489,11 @@ for (const abi of ["tagged", "unboxed", "pair-return", "wide", "wide-pruned", "n
     const caller = dump.split("name = run\n")[1]?.split("--- End code ---")[0];
     assert.ok(caller);
     if (abi === "tagged") {
-      assert.match(caller, /JSFunction __tl_scalar_/);
-      assert.doesNotMatch(caller, /AllocateInYoungGeneration/);
+      assert.doesNotMatch(fs.readFileSync(input, "utf8"), /__tl_scalar_/);
+      assert.deepEqual(ir.nativeEntries, ["run", "score"]);
+      assert.equal(ir.generatedScalarCalls[0].tagged, true);
+      assert.match(caller, /call 0x[0-9a-f]+ +<\+0x[0-9a-f]+>/);
+      assert.match(caller, /mulsd[\s\S]*addsd/);
     } else {
       assert.deepEqual(ir.nativeEntries, abi === "composition" ? ["run", "score", "advance", "particle"]
         : abi === "mutation" ? ["run", "particle", "advance"]

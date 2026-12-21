@@ -120,7 +120,11 @@ const graphDriver = `
   const [manifest, link, requested] = globalThis.arguments;
   const paths = JSON.parse(read(manifest));
   const sources = paths.map(([name, path]) => [name, read(path)]);
-  const result = Turbolight.compileGraph(sources, link === "1");
+  // M1 hosts only link. Keep them usable for --previous-host comparisons.
+  const emitGraph = Turbolight.compileGraph.length >= 3;
+  const result = emitGraph && link === "1"
+    ? Turbolight.compileGraph(sources, true, paths.map(([, path]) => path))
+    : Turbolight.compileGraph(sources, link === "1");
   if (link === "0") {
     result.forEach((cache, i) => writeFile(paths[i][1] + ".cache", cache));
   } else {
@@ -134,11 +138,10 @@ const graphDriver = `
     }
     const table = rows.map(([requests, initializer, functions], i) => {
       const path = paths[i][1];
-      const emit = (fn, suffix) => Turbolight.emitAot(fn, path + suffix, path + ".sites");
-      emit(initializer, ".init");
+      if (!emitGraph) Turbolight.emitAot(initializer, path + ".init", path + ".sites");
       const slots = [];
       functions.forEach((fn, slot) => {
-        emit(fn, "." + slot);
+        if (!emitGraph) Turbolight.emitAot(fn, path + "." + slot, path + ".sites");
         entries.delete(fn);
         slots.push(slot);
       });
@@ -155,13 +158,15 @@ function buildGraph(config: CliOptions, units: Unit[], dir: string, env: NodeJS.
   const paths = units.map(unit => {
     const name = unit.sourceMap.file;
     const script = path.join(dir, name);
-    // Tagged scalar siblings would change namespace and star exports.
-    const { sites, calls } = prepareSites(unit, [], false);
+    // Cross-module demand masks need qualified callers. Keep every result.
+    const names = unit.ir.exports.map(e => e.name);
+    const { sites, calls } = prepareSites(unit, names, config.scalarCalls, config.unboxed, false,
+      !config.inline && !config.unboxed);
     fs.writeFileSync(script, unit.javascript);
     fs.writeFileSync(script + ".map", JSON.stringify(unit.sourceMap));
     fs.writeFileSync(script + ".sites", encodeSites(unit.javascript, sites, calls));
     fs.writeFileSync(script.replace(/\.mjs$/, ".ir.json"),
-      JSON.stringify({ ...unit.ir, frozenIntrinsics: config.frozen, generatedSites: sites }, null, 2));
+      JSON.stringify({ ...unit.ir, frozenIntrinsics: config.frozen, generatedSites: sites, generatedScalarCalls: calls }, null, 2));
     return [name, script] as const;
   });
   fs.writeFileSync(manifest, JSON.stringify(paths));
@@ -215,7 +220,8 @@ export function buildImage(config: CliOptions) {
     const unit = at(program.modules, 0);
     const { sourceMap, ir } = unit;
     const names = direct ? reachableExports(ir, config.names) : [...config.names];
-    const { sites, calls } = prepareSites(unit, names, direct && scalarCalls, unboxed, fieldPruning);
+    const { sites, calls } = prepareSites(unit, names, direct && scalarCalls, unboxed, fieldPruning,
+      !inline && !unboxed);
     const { javascript } = unit;
     if (names.length > 4096) throw new Error("Too many native functions");
     const script = path.join(dir, "module.mjs");
@@ -235,7 +241,7 @@ export function buildImage(config: CliOptions) {
       }
       for (const a of ir.allocations) {
         const mode = returns.get(a.span[0]) ??
-          a.reason ?? a.entry ?? (a.unboxed ? ("inputs" in a ? "aggregate" : "f64") : "disabled");
+          a.reason ?? (a.unboxed ? ("inputs" in a ? "aggregate" : "f64") : a.unboxed === false ? "tagged" : "disabled");
         console.error(`allocation=${a.span.join("..")} scalar=${mode}`);
       }
       for (const { target, span, requires } of ir.builtinCalls) {

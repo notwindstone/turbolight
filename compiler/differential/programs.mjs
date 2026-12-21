@@ -64,6 +64,139 @@ function numericView(type) {
 const tree = fs.readFileSync(new URL("../../benchmarks/trees/fixture.ts", import.meta.url), "utf8");
 
 const fixtures = [
+  {
+    name: "esm-private-sibling",
+    files: {
+      "lib.ts": `function g(x: number) { return x + 1; }
+        export function f(x: number) { return g(x); }`,
+    },
+    source: `import { f } from "./lib";
+      export function run(x: number) { return observe(f(x)); }`,
+    batches: [{ calls: ["[1]", "[2]", '["x"]', "[3]"], nativePrefix: 2 }],
+  },
+  ...["literal", "loop", "result", "local"].map(kind => {
+    const helpers = `export function make(x: number) { return { x: x + 1, y: x * 2 }; }
+      export function second(p: { x: number }) { p.x += 4; return String(p.x); }`;
+    const body = `
+      const p = ${kind === "result" ? "make(n)" : "{ x: n }"};
+      const alias = p;
+      if (n) cb(alias, ++effects);
+      if (n) second(p);
+      output += observe(p === saved, alias === saved, p.x, saved.x, effects);`;
+    return {
+      name: `esm-polymorphic-publication-${kind}`,
+      flags: kind === "result" || kind === "local" ? ["--no-inline"] : [],
+      marker: "materialize-before-call=",
+      files: kind === "local" ? {} : { "lib.ts": helpers },
+      source: `${kind === "local" ? helpers : 'import { make, second } from "./lib";'}
+        type P = { x: number };
+        let saved: P, effects = 0;
+        export function a(p: P) { saved = p; }
+        export function b(p: P) { saved = p; }
+        function other(p: P, count: number) { saved = p; p.x += count; }
+        export function use(cb: (p: P, count: number) => void, n: number) {
+          let output = "";
+          ${kind === "loop" ? `for (let i = 0; i < 2; ++i) { ${body} }` : body}
+          return output;
+        }
+        // Predict two targets and keep use separate from the entry. The
+        // third target must resume the call after evaluating its arguments.
+        export function predict() { ${kind === "local" ? "use(b, 2); use(a, 1);" : "use(a, 1); use(b, 2);"} }
+        ${kind === "local" ? "" : "const call = use;"}
+        export function run(n: number) {
+          return ${kind === "local" ? "use" : "call"}(n === 1 ? a : n === 2 ? b : other, n);
+        }`,
+      batches: [{ calls: ["[1]", "[2]", "[1]", "[3]", "[2]"], nativePrefix: 3 }],
+    };
+  }),
+  {
+    name: "esm-declared-publication",
+    marker: "materialize-before-call=",
+    files: {
+      "lib.ts": `export type Point = { x: number, y: number };
+        let saved: Point | undefined;
+        export function publish(p: Point) { saved = p; p.x += 1; }
+        export function read() { return saved ? saved.x : 0; }`,
+    },
+    source: `import { publish, read, type Point } from "./lib";
+      export function run(x: number, send: boolean) {
+        const p: Point = { x, y: x };
+        if (send) publish(p);
+        return observe(p.x, read());
+      }`,
+    batches: [{ calls: ["[1,true]", "[3,false]", "[4,true]", '["x",true]'], nativePrefix: 3 }],
+  },
+  {
+    name: "esm-private-mutation", flags: ["--no-inline"],
+    files: {
+      "lib.ts": `export function make(x: number, y: number) { return { position: { x, y } }; }
+        export function advance(p: ReturnType<typeof make>) {
+          const pos = p.position;
+          pos.x *= 2;
+          pos.x += pos.y;
+          return p;
+        }`,
+    },
+    source: `import { make, advance } from "./lib";
+      export function run(x: number, y: number) {
+        const p = make(x,y);
+        const alias = p.position;
+        const result = advance(p);
+        return observe(result === p, result.position === alias, alias.x, alias.y);
+      }`,
+    batches: [{ calls: ["[1,2]", "[-3,0.5]", '[1,"x"]', "[3,4]"], nativePrefix: 2 }],
+  },
+  ...[[], ["--no-inline"], ["--no-inline", "--no-unboxed-calls"]].map((flags, index) => ({
+    name: `esm-number-fields-${index}`, flags,
+    files: {
+      "lib.ts": `export function sum(p: {a:number,b:number,c:number,d:number,e:number}) {
+        return p.a + p.b * p.c + p.d - p.e;
+      }`,
+    },
+    source: `import { sum } from "./lib";
+      export function run(x: number, y: number) {
+        return observe(sum({a:x,b:y,c:x,d:y,e:x}));
+      }`,
+    batches: [{ calls: ["[-4,2]", "[3.5,-1.25]", '[1,"x"]', "[0,2]"], nativePrefix: 2 }],
+  })),
+  {
+    name: "esm-throwing-swap",
+    files: {
+      "lib.ts": `export function add(x: number) { return x + 1; }
+        export let calls = 0;
+        export function replace(x: number) {
+          ++calls;
+          // @ts-ignore Assign a live JS binding.
+          add = (value: number) => value * 10;
+          if (x < 0) throw x;
+          return x;
+        }`,
+    },
+    source: `import { add, replace, calls } from "./lib";
+      export function run(x: number) {
+        try { return observe(add(replace(x)), calls); }
+        catch (e) { return observe(e, calls); }
+      }`,
+    batches: [{ calls: ["[2]", "[-1]", "[4]"], nativePrefix: 1 },
+              { calls: ["[-2]", "[5]"], nativePrefix: 0 }],
+  },
+  {
+    name: "esm-shape",
+    files: {
+      "types.ts": 'throw Error("erased"); export interface Point { x: number; y: number }',
+      "read.ts": `import type { Point } from "./types";
+        let reads = 0;
+        export function read(p: Point) { ++reads; return p.x + p.y; }
+        export function count() { return reads; }`,
+    },
+    source: `import type { Point } from "./types";
+      import { read, count } from "./read";
+      export function run(n: number, override: Point | null) {
+        const point: Point = { y: n, x: n + 1 };
+        return observe(read(override ?? point), count());
+      }`,
+    batches: [{ calls: ["[2,null]", "[3,null]", '[1,{"x":"x","y":4}]', "[0,null]"], nativePrefix: 2 }],
+  },
   ...["direct", "barrel"].map(layout => ({
     name: `esm-chain-${layout}`,
     files: {

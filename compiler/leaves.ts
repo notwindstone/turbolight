@@ -21,38 +21,34 @@ function compileArithmetic(root: ts.Expression, source: ts.SourceFile,
                            indexOf: (n: ts.Expression) => number,
                            mode: "registers" | "aggregate" = "registers") {
   const builder = new LeafProgramBuilder(mode === "registers");
-  function expression(n: ts.Expression): string | undefined {
+  function expression(n: ts.Expression): boolean {
     if (ts.isParenthesizedExpression(n)) return expression(n.expression);
     if (ts.isNumericLiteral(n)) {
       builder.pushConstant(Number(n.text));
-      return n.getText(source);
+      return true;
     }
     const index = indexOf(n);
     if (index >= 0) {
       builder.pushInput(index);
-      return "$" + index;
+      return true;
     }
     if (ts.isBinaryExpression(n)) {
       const token = n.operatorToken.getText(source);
       const op = binaryOp(token);
-      if (op !== undefined) {
-        const left = expression(n.left), right = expression(n.right);
-        if (left && right) {
-          builder.pushBinary(op);
-          return "(" + left + " " + token + " " + right + ")";
-        }
+      if (op !== undefined && expression(n.left) && expression(n.right)) {
+        builder.pushBinary(op);
+        return true;
       }
     }
-    return undefined;
+    return false;
   }
-  const body = expression(root);
-  return { body, program: body ? builder.finish() : undefined };
+  return expression(root) ? builder.finish() : undefined;
 }
 
 function compileLeaves(source: ts.SourceFile, checker: ts.ModuleQueries, ir: ModuleIR,
                        numeric: Numeric, objects: VirtualObjectTable, facts: EscapeFacts,
                        exported: ReadonlySet<string>) {
-  for (const [decl, fn] of facts.declarations) {
+  for (const [decl, fn] of facts.localDeclarations) {
     const params = decl.parameters;
     const expression = singleReturn(decl);
     if (facts.dynamicScope || !exported.has(fn.id) || decl.asteriskToken ||
@@ -106,7 +102,7 @@ function compileLeaves(source: ts.SourceFile, checker: ts.ModuleQueries, ir: Mod
       if (leaf && (facts.consumers.has(fn) || leaf.paths.some(path => path.length > 1)))
         fn.pathLeaf = { ...leaf, outputs: "D" };
     } else if (inputs.length <= LeafLimit.MaxCompactInputs && !inputs.includes("T")) {
-      const { program } = compileArithmetic(value, source, indexOf);
+      const program = compileArithmetic(value, source, indexOf);
       if (program) fn.numericLeaf = { arity: params.length, program };
     }
   }
@@ -175,7 +171,8 @@ function classifyAllocations(source: ts.SourceFile, checker: ts.ModuleQueries, i
     const edge = at(info.edges, 0);
     const { call, target, declaration: decl } = edge;
     const caller = hasBody(fn) && facts.declarations.get(fn);
-    if (edge.prefix || !caller || !exported.has(caller.id) || !exported.has(target.id) ||
+    const foreign = !facts.localDeclarations.has(decl);
+    if (edge.prefix || !caller || !exported.has(caller.id) || (!foreign && !exported.has(target.id)) ||
         caller === target || call.arguments.length !== 1 || call.questionDotToken)
       return skip("unsupported-boundary");
     const expression = singleReturn(decl);
@@ -190,6 +187,7 @@ function classifyAllocations(source: ts.SourceFile, checker: ts.ModuleQueries, i
         ? skip(resolved)
         : { ...result, argumentObjects: resolved, reason: "field-paths" };
     }
+    if (foreign) return skip("unsupported-linked-leaf");
     const layout = objects.fields(object);
     const inputs = layout.map(f => f.value.type === "number" ? "D" : "T").join("");
     const wide = inputs.length > LeafLimit.MaxCompactInputs || inputs.includes("T");
@@ -205,18 +203,17 @@ function classifyAllocations(source: ts.SourceFile, checker: ts.ModuleQueries, i
       return { ...result, caller: caller.id, target: target.id, fields, call: span(call),
         inputs, outputs: "T", program: [aggregateInputOp(direct), LeafOp.Result] };
     }
-    const { body, program } = compileArithmetic(expression, source, n => {
+    const program = compileArithmetic(expression, source, n => {
       const index = field(n);
       return inputs[index] === "D" && numeric(n) ? index : -1;
     }, wide ? "aggregate" : "registers");
-    if (!body || !info.reads.size) return skip("unsupported-expression");
-    const boundary = { caller: caller.id, target: target.id, fields, body, call: span(call) };
+    if (!program || !info.reads.size) return skip("unsupported-expression");
+    const boundary = { caller: caller.id, target: target.id, fields, program, call: span(call) };
     if (wide) {
-      if (!program) return skip("unsupported-expression");
       program.push(LeafOp.Result);
-      return { ...result, inputs, outputs: "D", program, ...boundary };
+      return { ...result, inputs, outputs: "D", ...boundary };
     }
-    return { ...result, ...(program && { program }), ...boundary };
+    return { ...result, ...boundary };
   });
 }
 
@@ -225,7 +222,7 @@ function markDeferredResults(source: ts.SourceFile, checker: ts.ModuleQueries,
   const span = (n: ts.Node): Span => [n.getStart(source), n.end];
   for (const [call, info] of facts.resultUses) {
     const fn = ownerOf(call);
-    const decl = symbolOf(checker, call.expression)?.valueDeclaration?.resolve();
+    const decl = checker.callDeclaration(call.expression);
     if (!hasBody(fn) || !hasBody(decl) || versioned.has(fn)) continue;
     const target = facts.declarations.get(decl);
     const caller = facts.declarations.get(fn);
@@ -243,6 +240,8 @@ export function lowerLeaves(source: ts.SourceFile, checker: ts.ModuleQueries, ir
   const exported = new Set(ir.exports.map(e => e.id));
   const versioned = new Set<FunctionBody>();
   compileLeaves(source, checker, ir, numeric, objects, facts, exported);
-  classifyAllocations(source, checker, ir, numeric, objects, facts, exported, versioned);
-  markDeferredResults(source, checker, facts, versioned);
+  return () => {
+    classifyAllocations(source, checker, ir, numeric, objects, facts, exported, versioned);
+    markDeferredResults(source, checker, facts, versioned);
+  };
 }

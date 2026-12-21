@@ -23,6 +23,22 @@ command checks the three stages of dead-field elimination in one round.
 The runner uses the Node.js and Bun executables in `tools/`.
 It builds each program in a temporary directory.
 
+### Linked layouts
+
+```sh
+python3 benchmarks/optimization/run.py chain-single chain-direct chain-barrel --linked --json /tmp/linked.json
+```
+
+The three numeric chains use their checked-in source files. `--linked`
+adds eight more workloads in three layouts. The runner moves the helper
+definitions preceding `export function run(` into a separate module for
+direct imports and inserts one star re-export for the barrel variant.
+The generated layouts share one Go implementation per workload. The
+runner compares JavaScript files across configurations, checks installed
+inlinee counts and validates results against each engine. Pass
+`--previous-host /path/to/tlcompile` to include a compatible earlier host.
+The previous host's inlinee count is recorded independently.
+
 To include scriptc, install the compiler and put its executable on `PATH`.
 The [performance report](../../PERFORMANCE.md) uses the following version.
 
@@ -97,7 +113,8 @@ Go build times for 128 helpers.
 For a host-only comparison, save the previous `tlcompile` alongside its
 `icudtl.dat`, `snapshot_blob.bin` and `snapshot_frozen.bin` before rebuilding.
 Pass the saved executable to `--previous-host`. Both versions use the current
-frontend, runtime and inline-count expectations, so use compatible builds.
+frontend and runtime, so use compatible builds. The saved host can have
+a different inlinee count.
 The JSON records SHA-256 digests for both executables.
 
 The publication test also measures [Go-explicit](../publication/explicit/fixture.go).
@@ -151,6 +168,7 @@ the order between rounds. Only one test process runs at a time.
 
 | Test | Unit | First call | Later calls | Extra warm-up calls | Allocation probe |
 | --- | --- | ---: | ---: | ---: | ---: |
+| Additional linked layouts | Iterations | 100,000 | 1,000,000 | 24 | 1,000 |
 | Numeric and object tests | Iterations | 1,000,000 | 10,000,000 | 2 | 1,000 |
 | arrays | Elements | 32,768 | 262,144 | 24 | 1,000 |
 | trees | Depth | 10 | 14 | 24 | 8 |

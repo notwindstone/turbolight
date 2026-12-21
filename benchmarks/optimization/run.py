@@ -21,7 +21,7 @@ PLAIN = RUNNER.parent.parent / "tlrun-plain"
 EXTRA_RUNNERS = {}
 D8 = ROOT / "v8/out/x64.release/d8"
 DRIVER = ROOT / "compiler/compile.mjs"
-INLINE_COUNTS = {"chain-single": 2, "chain-direct": 0, "chain-barrel": 0,
+INLINE_COUNTS = {"chain-single": 2, "chain-direct": 2, "chain-barrel": 2,
                  "numeric": 0, "trees": 2, "arrays": 0, "maps": 0, "matrix": 0,
                  "publication": 1, "mutation": 2, "paths": 2, "composition": 3}
 FIXTURES = {
@@ -38,6 +38,38 @@ FIXTURES = {
     "escape": ("unboxed-call=score",),
     "returns": ("unboxed-call=step",),
 }
+# The entry always stays in fixture.ts. Move the same helper definitions
+# together so only the call boundary changes between measurements.
+LINKED = {
+    "escape": ("score",), "returns": ("step",),
+    "composition": ("particle", "advance", "score"),
+    "mutation": ("particle", "advance"), "loop-call": ("accumulate",),
+    "typed-call": ("read",), "mutable-call": ("offset",),
+    "recursive-call": ("sum",),
+}
+LAYOUTS = {f"{base}-{layout}": (base, layout)
+           for base in LINKED for layout in ("single", "direct", "barrel")}
+
+
+def layout_source(name, directory):
+    base, layout = LAYOUTS[name]
+    source = ROOT / "benchmarks" / base
+    if layout == "single":
+        return source
+    work = directory / "linked"
+    work.mkdir()
+    helpers, entry = (source / "fixture.ts").read_text().split("export function run(", 1)
+    (work / "helpers.ts").write_text(helpers)
+    if layout == "barrel":
+        (work / "barrel.ts").write_text('export * from "./helpers";\n')
+    module = "barrel" if layout == "barrel" else "helpers"
+    imports = ", ".join(LINKED[base])
+    (work / "fixture.ts").write_text(
+        f'import {{ {imports} }} from "./{module}";\nexport function run(' + entry)
+    shutil.copy(source / "fixture.go", work)
+    return work
+
+
 CONFIGS = {
     "ordinary": ["--no-inline", "--no-scalar-calls"],
     "private": ["--no-inline"],
@@ -63,6 +95,9 @@ SIZES = {
     "maps": (4096, 32768, 256),
     "matrix": (24, 64, 8),
 }
+for name, (base, _) in LAYOUTS.items():
+    INLINE_COUNTS[name] = len(LINKED[base])
+    SIZES[name] = (100_000, 1_000_000, 1000)
 for kernel in KERNELS:
     SIZES[kernel] = SIZES["matrix" if kernel == "matrix-kernel" else "arrays"]
     INLINE_COUNTS[kernel] = 0
@@ -90,6 +125,9 @@ def execute(*command, cwd=ROOT):
 
 def build_scriptc(name, directory):
     source = ROOT / "benchmarks" / ("trees" if name == "trees-depth" else name)
+    if name in LAYOUTS:
+        base, layout = LAYOUTS[name]
+        source = ROOT / "benchmarks" / base if layout == "single" else directory / "linked"
     work = directory / "src"
     work.mkdir()
     shutil.copy(HERE / "driver.ts", work)
@@ -114,6 +152,8 @@ def deployment_bytes(runner):
 
 def build(name, directory, include_d8):
     source = ROOT / "benchmarks" / ("trees" if name == "trees-depth" else name)
+    if name in LAYOUTS:
+        source = layout_source(name, directory)
     artifacts = {}
     runtime = deployment_bytes(RUNNER)
     original = {}
@@ -125,16 +165,13 @@ def build(name, directory, include_d8):
         proc = execute(NODE, DRIVER, "--explain", *flags, source / "fixture.ts",
                        "--module", "run", "[]", dest)
         elapsed = (perf_counter() - start) * 1000
-        markers = FIXTURES.get(source.name, ())
+        markers = FIXTURES.get(name, ())
         if label == "private" and any(marker not in proc.stderr for marker in markers):
             raise RuntimeError(f"Missing specialization for {name}\n{proc.stderr}")
-        # Default compilation can append scalar siblings. The source functions
-        # must still match the original JS that both JITs execute.
+        # All engines and calling conventions execute the same JS.
         modules = {file.name: file.read_text() for file in dest.glob("module*.mjs")}
         if label == "ordinary":
             original = modules.copy()
-        modules["module.mjs"] = re.sub(r"^export function __tl_scalar_.*\n", "",
-                                       modules["module.mjs"], flags=re.M)
         if modules != original:
             raise RuntimeError("The configurations changed the source functions")
         size = (dest / "app.tli").stat().st_size
@@ -195,6 +232,10 @@ def invoke(name, directory, label, calls, probe=False):
             raise RuntimeError(f"Missing isolate_context_us in trace for {name}/{label}")
         record["isolate_context_us"] = int(initialization[1])
         expected = 0 if label in ("ordinary", "private") else INLINE_COUNTS.get(name, 1)
+        if label == "previous":
+            # Compare hosts across changes to inlining policy.
+            expected = int(re.search(r"inlinees=(\d+)", proc.stderr)[1])
+        record["inlinees"] = expected
         times = [int(x) / 1e6 for x in re.findall(
             r"call_ns=(\d+) native=1 feedback=0 unchanged=1", proc.stderr)]
         if (len(times) != len(calls) or "initializer_native=1\n" not in proc.stderr
@@ -294,8 +335,9 @@ def benchmark(name, directory, rounds, builds, depth=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    choices = [*FIXTURES, *KERNELS, "trees-depth"]
+    choices = [*FIXTURES, *LAYOUTS, *KERNELS, "trees-depth"]
     parser.add_argument("fixtures", nargs="*", help=", ".join(choices))
+    parser.add_argument("--linked", action="store_true", help="Run the linked layout comparisons")
     parser.add_argument("--diagnostics", action="store_true", help="Run kernels and the tree depth sweep")
     parser.add_argument("--scriptc", action="store_true", help="Compile the TypeScript fixtures with scriptc on PATH")
     parser.add_argument("--d8", action="store_true", help="Include the checkout's V8 shell")
@@ -318,6 +360,8 @@ if __name__ == "__main__":
     if args.private_buffers:
         CONFIGS["managed-buffers"] = ["--no-private-buffers"]
         CONFIGS["zeroed-buffers"] = ["--keep-buffer-zeroing"]
+    if args.linked:
+        args.fixtures.extend(LAYOUTS)
     if args.diagnostics:
         args.fixtures.extend([*KERNELS, "trees-depth"])
     if args.rounds < 1 or any(name not in choices for name in args.fixtures):

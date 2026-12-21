@@ -5,7 +5,7 @@ import { decode, encode } from "@jridgewell/sourcemap-codec";
 import metadata from "typescript/package.json" with { type: "json" };
 import * as ts from "./typescript.ts";
 import { createVirtualObjects } from "./virtual-objects.ts";
-import { analyzeEscapes } from "./escape.ts";
+import { analyzeEscapes, type EscapeModule } from "./escape.ts";
 import { builtinSummary } from "./builtins.ts";
 import { hasBody, type FunctionBody } from "./ast.ts";
 import { at, type ElementReceiverKind, type ModuleIR, type Site, type Span, type TypedArrayName, type Unit } from "./ir.ts";
@@ -105,7 +105,9 @@ export function compileUnit(input: string): Unit {
     const file = path.resolve(input);
     const program = api.createProgram([file], options);
     checkProgram(program);
-    const unit = analyzeModule(program, file);
+    const shapes = new ProgramPredictions();
+    const unit = analyzeModule(program, file, shapes);
+    shapes.resolve();
     checkRuntimeImports(api.createSourceFile("module.mjs", unit.javascript).sourceFile, file);
     return unit;
   } finally {
@@ -122,7 +124,99 @@ function checkProgram(program: ts.Program) {
   if (diagnostics.length) throw new Error(ts.formatDiagnostics(diagnostics, program));
 }
 
-function analyzeModule(program: ts.Program, file: string, identity?: string): Unit {
+type ShapeKey = { key: string; structural?: () => string | null };
+
+function structuralLayout(fields: { name: string; value: { type: string } }[]) {
+  return "struct:" + fields.map(({ name, value }) =>
+    `${name}:${value.type === "number" ? "D" : "T"}`).sort().join(",");
+}
+
+// Collect layouts across executable modules before resolving any access.
+// The keys live only for this TS program. V8 still checks the producer and
+// descriptor before specializing a load or store.
+class ProgramPredictions {
+  private readonly typeShapes = new Map<string, Set<string>>();
+  readonly siteReceiverTypes = new Map<Site, ShapeKey[]>();
+  readonly modules: (EscapeModule & { contextualKeys: Map<number, string> })[] = [];
+
+  private record(key: string, layout: string) {
+    let layouts = this.typeShapes.get(key);
+    if (!layouts) this.typeShapes.set(key, layouts = new Set());
+    layouts.add(layout);
+  }
+
+  resolve() {
+    analyzeEscapes(this.modules);
+    const modules = this.modules.map(({ ir, objects, contextualKeys }) => {
+      const taggedKeys = new Set<string>();
+      const deferred = new Set(ir.allocations.filter(a => a.deferred).map(a => a.object));
+      for (const object of ir.virtualObjects.objects) {
+        const fields = objects.fields(object);
+        for (const { name, value } of fields) {
+          if (value.type !== "number") taggedKeys.add(name);
+        }
+        if (!fields.length || fields.length > 252) continue;
+        const names = fields.map(f => f.name).join(",");
+        const reps = fields.map(f => f.value.type === "number" ? "D" : "T").join("");
+        const layout = reps.includes("T") ? names + "|" + reps : names;
+        // BuildArgumentObject uses tagged slots for deferred literals. An
+        // escaped alias can also see the ordinary map if deferral is disabled.
+        for (const key of [contextualKeys.get(object.id), structuralLayout(fields)]) {
+          if (!key) continue;
+          this.record(key, layout);
+          if (deferred.has(object.id)) this.record(key, names + "|" + "T".repeat(fields.length));
+        }
+      }
+      return { ir, taggedKeys };
+    });
+    for (const { ir, taggedKeys } of modules) {
+      for (const sites of [ir.moduleSites, ...ir.functions.map(f => f.sites)]) {
+        for (const site of sites) {
+          if (site.kind !== "load" && site.kind !== "store") continue;
+          if (!site.receiverShape) this.predict(site);
+          if (site.key && !site.prediction && taggedKeys.has(site.key)) site.prediction = "Tagged";
+        }
+      }
+    }
+  }
+
+  private predict(site: Extract<Site, { kind: "load" | "store" }>) {
+    const keys = this.siteReceiverTypes.get(site);
+    if (!keys) return;
+    const layouts = new Set<string>();
+    for (const { key, structural } of keys) {
+      // A literal held in an inferred variable can lack a contextual
+      // declaration. Prefer declared producers, then try the field set.
+      let candidates = this.typeShapes.get(key);
+      if (!candidates && structural) {
+        const fallback = structural();
+        if (fallback) candidates = this.typeShapes.get(fallback);
+      }
+      if (!candidates?.size) return;
+      for (const layout of candidates) {
+        layouts.add(layout);
+        if (layouts.size > 64) return;
+      }
+    }
+    // More than four maps are supported only with a common field
+    // offset and representation across every predicted layout.
+    const fields = new Set<string>();
+    let tagged = false;
+    for (const layout of layouts) {
+      const [names = "", reps] = layout.split("|");
+      const index = names.split(",").indexOf(site.key);
+      if (index < 0) return;
+      const rep = reps?.[index] ?? "D";
+      if (rep === "T") tagged = true;
+      fields.add(`${index}:${rep}`);
+    }
+    if (!layouts.size || (layouts.size > 4 && fields.size !== 1)) return;
+    site.receiverShape = [...layouts].join(";");
+    site.prediction ??= tagged ? "Tagged" : "Double";
+  }
+}
+
+function analyzeModule(program: ts.Program, file: string, shapes: ProgramPredictions, identity?: string): Unit {
   const checker = program.getProject().checker;
   const source = program.getSourceFile(file);
   if (!source) throw new Error("Missing TypeScript source: " + file);
@@ -172,32 +266,33 @@ function analyzeModule(program: ts.Program, file: string, identity?: string): Un
     entries.sort();
     return "struct:" + entries.join(",");
   };
-  const singleTypeKey = (t: ts.Type): string | null => {
+  const singleTypeKey = (t: ts.Type): ShapeKey | null => {
     if (!(t.flags & ts.TypeFlags.Object) || t.isUnionType() || t.isIntersectionType()) return null;
     const sym = t.getAliasSymbol() ?? t.getSymbol();
-    const decl = localDeclaration(sym);
-    if (sym && decl && (ts.isInterfaceDeclaration(decl) || ts.isTypeAliasDeclaration(decl))) {
-      return `${sym.name}@${decl.getStart(source)}`;
+    const decl = sym?.declarations.find(d =>
+      d.kind === ts.SyntaxKind.InterfaceDeclaration || d.kind === ts.SyntaxKind.TypeAliasDeclaration);
+    if (decl && !ts.fromDefaultLibrary(program, decl)) {
+      return { key: `decl:${decl.sourceFileId}:${decl.index}`, structural: () => structuralKey(t) };
     }
-    return structuralKey(t);
+    const key = structuralKey(t);
+    return key ? { key } : null;
   };
-  const typeKeys = (t: ts.Type): string[] | null => {
+  const typeKeys = (t: ts.Type): ShapeKey[] | null => {
     const nonNull = checker.getNonNullableType(t);
     if (nonNull.isUnionType()) {
-      const keys: string[] = [];
+      const keys: ShapeKey[] = [];
       for (const arm of nonNull.getTypes()) {
         const k = singleTypeKey(arm);
         if (!k) return null;
-        if (!keys.includes(k)) keys.push(k);
+        if (!keys.some(other => other.key === k.key)) keys.push(k);
       }
       return keys.length >= 1 && keys.length <= 64 ? keys : null;
     }
     const k = singleTypeKey(nonNull);
     return k ? [k] : null;
   };
-  const typeShapes = new Map<string, Set<string>>();
   const classShapes = new Map<string, string>();
-  const siteReceiverTypes = new Map<Site, string[]>();
+  const contextualKeys = new Map<number, string>();
   const exportedFnNames = new Map<string, string>();
   const fnDecls = new Map<string, FunctionBody>();
   const paramCalls = new Map<string, { paramIndex: number; anchor: number; span: Span }[]>();
@@ -398,7 +493,7 @@ function analyzeModule(program: ts.Program, file: string, identity?: string): Un
           : builtinShape?.startsWith("class:") ? "Tagged" : null,
       };
       const rKeys = typeKeys(type(receiver));
-      if (rKeys) siteReceiverTypes.set(site, rKeys);
+      if (rKeys) shapes.siteReceiverTypes.set(site, rKeys);
       sites.push(site);
     }
 
@@ -490,18 +585,9 @@ function analyzeModule(program: ts.Program, file: string, identity?: string): Un
           sites.push({ kind: "allocation", object: object.id, anchor: node.getStart(source),
             span: object.span, fields });
           if (fields.length <= 252) {
-            const layoutStr = fields.map(f => f.prediction === "Double" ? "D" : "T").join("");
-            const shapeSpec = fields.map(f => f.name).join(",") + (layoutStr.includes("T") ? "|" + layoutStr : "");
-            const recordShape = (key: string) => {
-              let set = typeShapes.get(key);
-              if (!set) { set = new Set(); typeShapes.set(key, set); }
-              set.add(shapeSpec);
-            };
             const ctx = checker.getContextualType(node);
             const tKeys = ctx ? typeKeys(ctx) : null;
-            if (tKeys && tKeys.length === 1) recordShape(at(tKeys, 0));
-            const sKey = "struct:" + fields.map(f => `${f.name}:${f.prediction === "Double" ? "D" : "T"}`).sort().join(",");
-            recordShape(sKey);
+            if (tKeys?.length === 1) contextualKeys.set(object.id, at(tKeys, 0).key);
           }
         }
         return;
@@ -634,58 +720,7 @@ function analyzeModule(program: ts.Program, file: string, identity?: string): Un
       }
     }
   }
-  analyzeEscapes(source, queries, ir, id, numeric, objects);
-  // A local layout is only a candidate. At the access V8 still verifies
-  // the actual producer and descriptor before lowering the load or store.
-  const taggedKeys = new Set<string>();
-  for (const object of ir.virtualObjects.objects) {
-    for (const { name, value } of objects.fields(object)) {
-      if (value.type !== "number") taggedKeys.add(name);
-    }
-  }
-  for (const sites of [ir.moduleSites, ...ir.functions.map(f => f.sites)]) {
-    for (const site of sites) {
-      if ((site.kind === "load" || site.kind === "store") && !site.receiverShape) {
-        const rKeys = siteReceiverTypes.get(site);
-        if (rKeys) {
-          const collected: string[] = [];
-          let valid = true;
-          for (const rk of rKeys) {
-            const shapes = typeShapes.get(rk);
-            if (!shapes || shapes.size === 0) { valid = false; break; }
-            for (const s of shapes) {
-              if (!collected.includes(s)) collected.push(s);
-            }
-          }
-          if (valid && collected.length >= 1 && collected.length <= 64) {
-            let allHaveKey = true;
-            let anyTagged = false;
-            let commonIdx = -1;
-            let commonRep = "";
-            let sameOffsetAndRep = true;
-            for (const shapeSpec of collected) {
-              const [keysPart = "", layoutPart] = shapeSpec.split("|");
-              const keyIdx = keysPart.split(",").indexOf(site.key);
-              if (keyIdx < 0) { allHaveKey = false; break; }
-              const rep = layoutPart && layoutPart[keyIdx] === "T" ? "T" : "D";
-              if (rep === "T") anyTagged = true;
-              if (commonIdx < 0) {
-                commonIdx = keyIdx;
-                commonRep = rep;
-              } else if (commonIdx !== keyIdx || commonRep !== rep) {
-                sameOffsetAndRep = false;
-              }
-            }
-            if (allHaveKey && (collected.length <= 4 || sameOffsetAndRep)) {
-              site.receiverShape = collected.join(";");
-              if (!site.prediction) site.prediction = anyTagged ? "Tagged" : "Double";
-            }
-          }
-        }
-      }
-      if ("key" in site && site.key && !site.prediction && taggedKeys.has(site.key)) site.prediction = "Tagged";
-    }
-  }
+  shapes.modules.push({ source, checker: queries, ir, id, numeric, objects, contextualKeys });
   // Preserve generated positions when publishing under the driver's fixed name.
   javascript = javascript.replace(/\/\/# sourceMappingURL=.*$/, "//# sourceMappingURL=module.mjs.map");
   const map: unknown = JSON.parse(mapText);
@@ -769,11 +804,12 @@ export function compileProgram(input: string) {
     const files = [entry];
     const ids = new Map([[entry, 0]]);
     const modules: Unit[] = [];
+    const shapes = new ProgramPredictions();
     let linked = false;
     const name = (id: number) => id ? `module-${id}.mjs` : "module.mjs";
     for (const file of files) {
       const id = modules.length;
-      const unit = analyzeModule(program, file, path.relative(path.dirname(entry), file));
+      const unit = analyzeModule(program, file, shapes, path.relative(path.dirname(entry), file));
       modules.push(unit);
       const js = api.createSourceFile(name(id), unit.javascript).sourceFile;
       checkRuntimeImports(js, file);
@@ -818,6 +854,7 @@ export function compileProgram(input: string) {
       unit.sourceMap.file = name(id);
       unit.javascript = unit.javascript.replace(/\/\/# sourceMappingURL=.*$/, "//# sourceMappingURL=" + name(id) + ".map");
     }
+    shapes.resolve();
     return { modules, linked };
   } finally {
     api.close();

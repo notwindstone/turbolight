@@ -4,15 +4,13 @@ import { at } from "./ir.ts";
 import type { AggregateLeaf, NumericLeaf, Site, Span, Unit, Writeback } from "./ir.ts";
 import { decodeConstant, LeafOp, WritebackReturnKind } from "./leaf-isa.ts";
 
-type Scope = { end: number; sites: Map<string, Site | null> } | { end: number; scalar: true };
+type Scope = { end: number; sites: Map<string, Site | null> };
 type GeneratedSite = { end: number; pos: number; operation: string; span?: Span };
-type CallPlan = Partial<Writeback> & { paths?: string[][]; inlineOnly?: boolean; demands?: { caller: number; mask: string }[]; end: number; pos: number; target: number; entry: number } & (
+type CallPlan = Partial<Writeback> & { tagged?: boolean; paths?: string[][]; inlineOnly?: boolean; demands?: { caller: number; mask: string }[]; end: number; pos: number; target: number; entry: number } & (
   | { program?: never; result?: never; inputs?: never }
   | NumericLeaf
   | (Omit<AggregateLeaf, "result"> & { result?: AggregateLeaf["result"]; arity?: number })
 );
-
-const scalarOps = new Map([["+", "Add"], ["-", "Sub"], ["*", "Mul"], ["/", "Div"]]);
 
 const SiteVersion = {
   SitesOnly: 1,
@@ -25,6 +23,7 @@ const SiteVersion = {
   Paths: 8,
   PathTransform: 9,
   Writebacks: 10,
+  TaggedNumbers: 11,
 } as const;
 type SiteVersionValue = (typeof SiteVersion)[keyof typeof SiteVersion];
 
@@ -39,9 +38,11 @@ const SITE_MAGIC: Readonly<Record<SiteVersionValue, string>> = {
   8: "TLS8",
   9: "TLS9",
   10: "TLSA",
+  11: "TLSB",
 };
 
 function selectSiteVersion(calls: readonly CallPlan[]): SiteVersionValue {
+  if (calls.some(c => c.tagged)) return SiteVersion.TaggedNumbers;
   if (calls.some(c => c.writebacks)) return SiteVersion.Writebacks;
   if (calls.some(c => c.paths && (c.result || c.program?.includes(LeafOp.SelectLessThan))))
     return SiteVersion.PathTransform;
@@ -58,7 +59,7 @@ function selectSiteVersion(calls: readonly CallPlan[]): SiteVersionValue {
 // Match exact source-map segments. Operators usually have no segment of
 // their own, but the end of their left operand does, even without whitespace.
 export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
-                               ends = new Map<string, number>(), synthetic = new Set<string>(), deferResults = false) {
+                               ends = new Map<string, number>(), deferResults = false) {
   if (ir.version !== 1) throw new Error("Unsupported frontend IR version");
   const map = new SourceMap(sourceMap);
   const js = ts.parseJavaScript(javascript);
@@ -94,19 +95,11 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
         if (fn && node.name?.text === fn.name) {
           ends.set(fn.id, node.end);
           scope = makeScope(node.end, fn.sites);
-        } else if (node.name && synthetic.has(node.name.text)) {
-          ends.set(node.name.text, node.end);
-          scope = { end: node.end, scalar: true };
         }
       }
     }
     function bind(kind: Site["kind"], anchor: number, pos: number, key?: string) {
       if (!scope) return;
-      if ("scalar" in scope) {
-        const operation = scalarOps.get(javascript.charAt(pos));
-        if (kind === "binary" && operation) result.push({ end: scope.end, pos, operation });
-        return;
-      }
       const site = scope.sites.get(kind + ":" + original(anchor));
       if (!site || ("key" in site && site.key !== key)) return;
       let operation;
@@ -222,6 +215,7 @@ export function encodeSites(javascript: string, sites: GeneratedSite[], calls: C
       u32(pos);
       u32(target);
       u32(entry);
+      if (version >= SiteVersion.TaggedNumbers) u32(Number(!!call.tagged));
       if (program) {
         if (call.inputs !== undefined) {
           u32(0);
@@ -275,51 +269,20 @@ export function encodeSites(javascript: string, sites: GeneratedSite[], calls: C
   return Buffer.concat(chunks);
 }
 
-// Append sibling functions without shifting the original source-map segments.
-// Each field order has its own signature. Keep the public object-taking entry
-// and its bytecode intact for ordinary calls and deoptimization.
-export function prepareSites(unit: Unit, names: string[], enabled: boolean, unboxed = false, prune = true) {
-  const { ir, javascript } = unit;
-  const selected = new Set(ir.exports.filter(e => names.includes(e.name)).map(e => e.id));
-  const entries = new Map<string, string>();
-  const reserved = new Set(names);
-  function reserve(node: ts.Node) {
-    if (ts.isIdentifier(node) || ts.isStringLiteral(node)) reserved.add(node.text);
-    node.forEachChild(reserve);
-  }
-  let code = "";
-  let serial = 0;
-  for (const a of ir.allocations) {
-    if (!enabled || !a.caller || !selected.has(a.caller)) continue;
-    if (unboxed && a.program) {
-      a.unboxed = true;
-      continue;
-    }
-    if (a.inputs !== undefined) continue;
-    const key = JSON.stringify([a.target, a.fields]);
-    let name = entries.get(key);
-    if (!name) {
-      if (names.length >= 4096) {
-        a.reason = "entry-limit";
-        continue;
-      }
-      if (!entries.size) reserve(ts.parseJavaScript(javascript));
-      do { name = "__tl_scalar_" + serial++; } while (reserved.has(name));
-      const params = a.fields.map((_, i) => "$" + i);
-      code += `export function ${name}(${params.join(", ")}) { return ${a.body}; }\n`;
-      entries.set(key, name);
-      names.push(name);
-    }
-    a.entry = name;
-  }
-  if (code) unit.javascript = javascript.replace(/\/\/# sourceMappingURL=.*$/, match => code + match);
+// Keep specializations private to the native body. The emitted module
+// and its namespace are identical across calling conventions.
+export function prepareSites(unit: Unit, names: string[], enabled: boolean, unboxed = false,
+                             prune = true, tagged = false) {
+  const { ir } = unit;
+  const requested = new Set(names);
+  const selected = new Set(ir.exports.filter(e => requested.has(e.name)).map(e => e.id));
   const ends = new Map<string, number>();
-  const sites = generatedSites(unit, ends, new Set(entries.values()), enabled && unboxed);
+  const sites = generatedSites(unit, ends, enabled && unboxed);
   const calls: CallPlan[] = [];
   if (enabled) {
     const deferred = new Set(ir.allocations.filter(a => a.deferred).map(a => a.span[0]));
     const starts = new Set<number>();
-    if (unboxed) {
+    if (unboxed || tagged) {
       for (const a of ir.allocations)
         for (const id of a.argumentObjects ?? []) starts.add(at(ir.virtualObjects.objects, id).span[0]);
     } else {
@@ -344,8 +307,8 @@ export function prepareSites(unit: Unit, names: string[], enabled: boolean, unbo
       if (!selected.has(fn.id) || target === undefined) continue;
       if (unboxed && fn.mutationLeaf)
         calls.push({ end: 0, pos: 0, target, entry: 0, ...fn.mutationLeaf });
-      if (unboxed && fn.pathLeaf)
-        calls.push({ end: 0, pos: 0, target, entry: 0, ...fn.pathLeaf });
+      if ((unboxed || tagged) && fn.pathLeaf)
+        calls.push({ end: 0, pos: 0, target, entry: 0, ...fn.pathLeaf, tagged });
       if (!unboxed && (!fn.aggregateLeaf?.tree || fn.aggregateLeaf.paths)) continue;
       const leaf = fn.aggregateLeaf ?? fn.numericLeaf;
       if (leaf) {
@@ -366,16 +329,19 @@ export function prepareSites(unit: Unit, names: string[], enabled: boolean, unbo
     }
   }
   for (const a of ir.allocations) {
-    if (!a.caller || (!a.entry && !a.unboxed)) continue;
+    if (!enabled || !a.caller || !selected.has(a.caller) || !a.program ||
+        (!unboxed && !(tagged && a.inputs === undefined))) continue;
     const literal = sites.find(s => s.end === ends.get(a.caller) && s.span?.[0] === a.span[0] &&
       s.operation.split("|")[0] === "literal:" + a.fields.join(","));
-    const target = ends.get(a.target), entry = a.entry && ends.get(a.entry);
-    if (literal && target && a.unboxed && a.program) {
-      const plan = { end: literal.end, pos: literal.pos, target, entry: 0,
-        arity: a.fields.length, program: a.program };
-      calls.push(a.inputs === undefined ? plan : { ...plan, inputs: a.inputs, outputs: a.outputs });
-    } else if (literal && target && entry) calls.push({ end: literal.end, pos: literal.pos, target, entry });
-    else a.reason = "unbound-site";
+    const target = ends.get(a.target);
+    if (!literal || !target) {
+      a.reason = "unbound-site";
+      continue;
+    }
+    a.unboxed = unboxed;
+    const plan = { end: literal.end, pos: literal.pos, target, entry: 0,
+      arity: a.fields.length, program: a.program, tagged };
+    calls.push(a.inputs === undefined ? plan : { ...plan, inputs: a.inputs, outputs: a.outputs });
   }
   return { sites, calls };
 }
