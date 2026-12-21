@@ -442,6 +442,35 @@ for (const profile of ["--frozen-intrinsics", "--compat"]) {
     assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(m => m[1]), ["1","0","0"]);
   });
 
+  for (const policy of ["--unboxed-calls", "--no-inline"]) {
+    test(`a foreign private target can change during argument evaluation (${profile} ${policy})`, t => {
+      const { image, diagnostics } = explainGraph(t, {
+        "main.ts": `import { add, swap, count } from "./lib";
+          export function run(x: number, change: boolean) {
+            return [add(swap(x, change)), count()].join("/");
+          }`,
+        "lib.ts": `let calls = 0;
+          export function add(x: number) { return x + 1; }
+          const original = add;
+          export function count() { return calls; }
+          export function swap(x: number, change: boolean) {
+            ++calls;
+            // @ts-expect-error Mutable function declaration in JS.
+            if (change) add = add === original ? (v: number) => v * 10 : original;
+            return x;
+          }`,
+      }, [profile, policy]);
+      assert.match(diagnostics, /guard-call=add /);
+      assert.match(diagnostics, /unboxed-call=add /);
+      assert.match(diagnostics, /region-fallback=call function=run /);
+      const result = run(image, "[1,false]", '["4",true]', "[3,true]", "[4,false]");
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, "2/1\n41/2\n30/3\n5/4\n");
+      assert.equal(result.stderr.match(/call_ns=\d+ native=1 feedback=0 unchanged=1/g)?.length, 4,
+        result.stderr);
+    });
+  }
+
   test(`foreign call uses the captured target before a swapping argument (${profile})`, t => {
     const dir = project(t, {
       "main.ts": `import { add, swap } from "./lib";

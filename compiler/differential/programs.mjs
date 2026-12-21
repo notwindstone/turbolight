@@ -63,6 +63,9 @@ function numericView(type) {
 // wrapper from inlining it.
 const tree = fs.readFileSync(new URL("../../benchmarks/trees/fixture.ts", import.meta.url), "utf8");
 
+const numericEdges = ["-0", "0", "Infinity", "-Infinity", "NaN", "2n", "Symbol()", '"4"', "undefined"];
+const edgePairs = numericEdges.flatMap((_, i) => numericEdges.map((_, j) => JSON.stringify([i, j])));
+
 const fixtures = [
   {
     name: "local-addition", marker: "local-fallback=NumberAdd",
@@ -157,7 +160,7 @@ const fixtures = [
     name: `erased-private-call-${i}`, flags: ["--no-inline"], marker: "unboxed-call=inc ",
     source: `export function inc(x: number) { return ${expr}; }
       export function run(x: number) { return observe(inc(x)); }`,
-    batches: [{ calls: ["[1]", '["4"]', "[2]"], nativePrefix: 1 }],
+    batches: [{ calls: ["[1]", '["4"]', "[2]"], nativePrefix: 3 }],
   })),
   {
     name: "private-target-alias", flags: ["--no-inline"], marker: "unboxed-call=inc ",
@@ -166,7 +169,152 @@ const fixtures = [
         const f = inc;
         return observe(f(x));
       }`,
-    batches: [{ calls: ["[1]", '["4"]', "[2]"], nativePrefix: 1 }],
+    batches: [{ calls: ["[1]", '["4"]', "[2]"], nativePrefix: 3 }],
+  },
+  ...["--no-inline", "--unboxed-calls"].map((flag, i) => ({
+    name: `private-call-misses-${i}`, flags: [flag], marker: "region-fallback=call function=run ",
+    source: `let calls = 0;
+      export function add(a: number, b: number) { return a + b; }
+      export function run(kind: string) {
+        let log = "";
+        const obj = { valueOf() {
+          log += "v";
+          if (kind === "throw") throw new Error();
+          return log;
+        } };
+        const values: Record<string, any> = {
+          bigint: 2n, symbol: Symbol(), number: 2, string: "4", alias: obj, throw: obj
+        };
+        const x = values[kind];
+        try {
+          const value = add((++calls, log += "a", x), (log += "b", x));
+          return observe(value, calls, log);
+        } catch (e) { return observe((e as Error).name, calls, log); }
+      }`,
+    batches: [{ calls: ['["number"]', '["string"]', '["alias"]', '["throw"]', '["symbol"]',
+                        '["bigint"]', '["number"]'], nativePrefix: 7 }],
+  })),
+  {
+    name: "private-arithmetic", flags: ["--no-inline"], marker: "region-fallback=call function=run ",
+    source: `export function pass(x: number) { return x; }
+      export function run(kind: string) {
+        let log = "";
+        const values: Record<string, any> = {
+          number: 2.5, negative: -0, string: "4", bigint: 1n, symbol: Symbol(),
+          object: { valueOf() { log += "v"; return "3"; } }
+        };
+        const x: number = values[kind];
+        try {
+          const value = (pass(x) - 1) / pass(x);
+          return observe(value, log);
+        } catch (e) { return observe((e as Error).name, log); }
+      }`,
+    batches: [{ calls: ['["number"]', '["string"]', '["object"]', '["bigint"]', '["symbol"]',
+                        '["negative"]', '["number"]'], nativePrefix: 7 }],
+  },
+  {
+    name: "private-call-chain", flags: ["--unboxed-calls"], marker: "region-fallback=call function=run ",
+    source: `export function add(x: number, y: number) { return x + y; }
+      const original = add;
+      export function run(early: boolean, late: boolean, fail: boolean) {
+        let log = "";
+        const arg = { valueOf() {
+          log += "v";
+          if (fail) throw "stop";
+          // @ts-expect-error Later loads must see the replacement.
+          add = (a: number, b: number) => { log += "r"; return a - b; };
+          return 5;
+        } } as unknown as number;
+        const x = early ? arg : 1;
+        const y = late ? arg : 2;
+        try {
+          const first = add(x, 1);
+          const second = add(first, y);
+          return observe(add(second, first), first, second, log);
+        } catch (e) { return observe(e, log); }
+        finally {
+          // @ts-expect-error Restore the original live binding.
+          add = original;
+        }
+      }`,
+    batches: [{ calls: ["[false,false,false]", "[true,false,false]", "[false,true,false]",
+                        "[true,false,true]", "[false,true,true]", "[false,false,false]"],
+                nativePrefix: 6 }],
+  },
+  ...["--no-inline", "--unboxed-calls"].map((flag, i) => ({
+    name: `private-numeric-edges-${i}`, flags: [flag], marker: "region-fallback=call function=run ",
+    source: `const values: any[] = [${numericEdges}];
+      export function pass(x: number) { return x; }
+      export function run(i: number, j: number) {
+        const x: number = values[i], y: number = values[j];
+        try { return observe(pass(x) + pass(y)); }
+        catch (e) { return observe((e as Error).name); }
+      }`,
+    batches: [{ calls: edgePairs, nativePrefix: edgePairs.length }],
+  })),
+  {
+    name: "private-context-read", flags: ["--no-inline"], marker: "region-fallback=call function=run ",
+    source: `export function add(x: number, y: number) { return x + y; }
+      export function run(miss: boolean) {
+        let captured = 1;
+        const obj = { valueOf() { captured = 7; return 3; } };
+        const x = miss ? obj as unknown as number : 3;
+        const first = add(x, 1);
+        // Loading observe would end the region at its temporal dead zone check.
+        const second = add(first, captured);
+        return observe(second, captured);
+      }`,
+    batches: [{ calls: ["[false]", "[true]", "[true]", "[false]"], nativePrefix: 4 }],
+  },
+  {
+    name: "private-captured-after-coercion", flags: ["--no-inline"], marker: "unboxed-call=leaf ",
+    source: `export function inc(x: number) { return x + 1; }
+      export function leaf(x: number) { return x * 2; }
+      const original = leaf;
+      let calls = 0;
+      function restore(x: number) {
+        ++calls;
+        // @ts-expect-error Restore the export after capturing the call target.
+        leaf = original;
+        return x;
+      }
+      export function run(mode: string) {
+        const obj = { valueOf() {
+          // @ts-expect-error Change the export before the second load.
+          leaf = mode === "null" ? null : (x: number) => x - 1;
+          return 2;
+        } };
+        const x = mode === "hit" ? 2 : obj as unknown as number;
+        try {
+          const first = inc(x);
+          const second = leaf(restore(first));
+          return observe(second, calls);
+        } catch (e) { return observe((e as Error).name, calls); }
+      }`,
+    batches: [{ calls: ['["hit"]', '["replace"]', '["null"]', '["hit"]'], nativePrefix: 4 }],
+  },
+  {
+    name: "private-changed-target", flags: ["--no-inline"], marker: "region-fallback=call function=run ",
+    source: `let calls = 0;
+      export function leaf(a: number, b: number) { return a + b; }
+      const original = leaf;
+      export function run(x: number, change: boolean) {
+        const alias = leaf;
+        // @ts-expect-error Use a non-callable target for the next invocation.
+        leaf = change ? null : original;
+        try { return observe(alias((++calls, x), x), calls); }
+        catch (e) { return observe((e as Error).name, calls); }
+      }`,
+    batches: [{ calls: ["[1,false]", '["4",true]', "[3,false]", "[4,false]"], nativePrefix: 4 }],
+  },
+  {
+    name: "closed-entry-misses", marker: "region-fallback=entry function=run ",
+    source: `export function run(n: number, x: number): number {
+        if (n <= 0) return x;
+        return run(n - 1, x + 1);
+      }`,
+    batches: [{ calls: ["[1,2]", '[2,"4"]', '["1",3]', "[2,true]", "[1,null]", "[1,[]]",
+                        "[2,4]"], nativePrefix: 7 }],
   },
   {
     name: "private-recover-omitted-field", flags: ["--no-inline"],
@@ -813,7 +961,9 @@ const fixtures = [
     marker: "closed-call=total",
     batches: [
       { calls: ["[0,-0]", "[8,0.01]", "[14,0.01]", "[15,0.01]", "[17,0.5]", "[18,-1]", "[8,1]"], nativePrefix: 7 },
-      { calls: ['[1,"x"]'], nativePrefix: 0 },
+      { calls: ['[1,"x"]', "[2,0.5]"], nativePrefix: 2 },
+      { calls: ["[17,0.01]", "[18,0.01]", '[2,"4"]', "[8,1]"], nativePrefix: 4 },
+      { calls: ['[2,"4"]', "[18,0.01]", "[8,1]"], nativePrefix: 3 },
     ],
   },
   {

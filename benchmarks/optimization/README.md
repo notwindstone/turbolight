@@ -113,9 +113,12 @@ Go build times for 128 helpers.
 For a host-only comparison, save the previous `tlcompile` alongside its
 `icudtl.dat`, `snapshot_blob.bin` and `snapshot_frozen.bin` before rebuilding.
 Pass the saved executable to `--previous-host`. Both versions use the current
-frontend and runtime, so use compatible builds. The saved host can have
-a different inlinee count.
-The JSON records SHA-256 digests for both executables.
+frontend and runtime, so use compatible builds. The JSON records SHA-256
+digests for both executables. For a known host and workload, the runner
+checks the prior build against the independent `SAVED_INLINE_COUNTS`
+table in [run.py](run.py). Each sample records `inlinees` and
+`expected_inlinees`. A null expectation means the count was observed
+without an independent baseline.
 
 The publication test also measures [Go-explicit](../publication/explicit/fixture.go).
 This version creates a point only when a call can save it.

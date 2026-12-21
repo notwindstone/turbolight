@@ -90,9 +90,11 @@ no heap allocation in the loop.
 ## Speculation and native fallback
 
 The deployed runtime has no optimizing tier to rebuild a retired entry.
-The host can now [recover locally](#local-fallback-for-binary-operations)
-from some addition and strict comparison misses. Other guards can still
-retire the entry. The [recovery milestones](ONGOING.md#native-recovery-in-four-milestones)
+The host can [recover locally](#local-fallback-for-binary-operations)
+from some addition and strict comparison misses and use
+[alternative native paths](#native-fallback-for-private-calls) for scalar
+calls and closed groups. Other guards can still retire the entry.
+The [recovery milestones](ONGOING.md#native-recovery-in-four-milestones)
 describe how to extend coverage.
 
 ### Shared value and effect analysis
@@ -171,6 +173,16 @@ With one matching constant, a failed type check proves strict inequality.
 With two unknowns, both might have the same unexpected type or refer to
 the same object, so the slow branch must compare them.
 
+Local recovery and private calls share a Number guard. For a tagged
+entry parameter, a Smi contributes its signed value. On the other edge
+the guard checks for a HeapNumber before loading its Float64 payload.
+The two values meet at a numeric phi. Computed values and inlinee
+arguments use a type test that can fold away after inlining. Loading
+their payload explicitly could force an intermediate box.
+The original tagged operands remain available to the fallback. Turboshaft
+keeps AOT return blocks containing a call or JS primitive conversion shared
+when cloning them would duplicate those operations at a merge.
+
 The generic operation uses the usual exception edge and lazy frame state.
 The environments merge at the next bytecode with its normal liveness and
 checkpoint rules. This preserves finished coercions across a later guard
@@ -184,6 +196,57 @@ where a split could interfere with range checks. The host also skips splits
 when binding finds a reference back to the owner or a directly self-referencing
 callee. This conservative recursion policy avoids boxing intermediate results
 on each return. Deferred publication and OSR use the existing lowering.
+
+### Native fallback for private calls
+
+On x64 the graph builder can keep a [private scalar call](#scalar-calls-across-module-functions)
+and the original JavaScript call in the same graph. The caller captures
+the target before evaluating arguments. Once they are ready, it checks
+the captured closure for a mutable binding and every required Number
+input, including stack arguments and inputs unused by the private body.
+Only the successful edge gets the narrower types and private descriptor.
+
+On a miss, the original call bytecode reads the captured target, undefined
+receiver and arguments from the alternative environment. A cold,
+non-speculative JS call retains the usual exception edge and lazy frame
+state. Coercion can run user code, throw or replace the binding. Later
+loads observe those effects. A later deoptimization can resume after
+the completed call. The public helper can itself deoptimize, and V8 can
+still require coordinated caller recovery for shared objects.
+
+The builder checks arity, recovery eligibility and successful leaf code
+generation before extending a region to a call. It caches the compilation
+outcome. A declined call rejoins before ordinary lowering. The two
+environments stay separate across register moves, loads and eligible
+calls. If another check fails, its edge joins the earlier misses
+**before** that call. Each bytecode has at most one alternative. This
+keeps intermediate doubles unboxed on hits, including through addition,
+subtraction, multiplication and division when both fast operands already
+have Number proofs. The other path uses generic arithmetic. A control
+join, unsupported instruction or exhausted budget merges the live values,
+effects and control. A merged function value retains its binding prediction
+only while every incoming edge agrees on the cell and declaration.
+Loop phis cannot establish agreement before their backedges arrive.
+The call still checks mutable targets.
+
+The alternative runs in a scope that restores the fast environment and
+requires a fresh checkpoint on exit. Debug checks couple the alternative
+to the current bytecode offset and protect hint ordinals, handler and
+publication state. Only an exception can add a successor to the active
+handler during this second visit.
+
+The four-site [local recovery budget](#local-fallback-for-binary-operations)
+also pays for each copied call and arithmetic operation. Each copied call
+allows up to 16 intervening loads or moves. The same loop, recursion,
+OSR and deferred-publication exclusions apply. Field paths, writebacks
+and aggregate results retain the existing deoptimization checkpoints.
+Use `--explain` to see `region-fallback=call` at call guards or
+`region-fallback=entry` for a [closed group](#closed-recursive-calls-on-x64).
+Each `region-guard=Number` line gives the bytecode offset and zero-based
+input index checked by that site. These are compile-time diagnostics.
+There is no per-invocation miss counter or persistent record of the
+input that failed at runtime.
+The [measurements](benchmarks/optimization/REGIONS.md) cover both profiles.
 
 ### JavaScript and complex TypeScript types
 
@@ -437,14 +500,20 @@ The [region](#reusable-regions) lives outside the JS stack. Managed objects stil
 use V8's ordinary field representations.
 
 The graph guards the numeric inputs and all transitive module cells at
-entry. The existing aggregate descriptor carries doubles into a local
+entry. A miss skips private execution and starts the original graph at
+bytecode zero. The existing aggregate descriptor carries doubles into a local
 x64 body and returns the numeric result and a fallback flag. The host
 uses V8's assembler for relative calls, numeric registers and offset
 registers inside the group. Each frame checks the isolate stack limit.
 There are no safepoints or interpreter exits within these frames.
 After 1,048,576 calls, a stack check failure or a null property
-read, unwind normally and run the original optimized graph. That graph
-retains the JS exception and deoptimization continuations.
+read, unwind normally and restart at the same bytecode. The group has
+published nothing. Both edges share one copy of the original graph.
+Binding the group selects generic bytecode lowering before graph
+construction. The builder and later reducers use the same policy for
+calls, site hints and object specialization. This avoids repeating a
+failed prediction and retains the JS exception and deoptimization
+continuations.
 
 Numeric-only groups need no record buffer. Use `--explain` to see
 `closed-call=run functions=3 record-bytes=16` for `trees`. This path works
@@ -981,8 +1050,8 @@ point from which execution can continue.
 
 | Region | Required evidence | On failure |
 | --- | --- | --- |
-| [Private call](#scalar-calls-across-module-functions) | Check captured target, current field owners, maps, write aliases and the full numeric signature before pruning arguments or committing stores. | Resume at the original call after argument evaluation. Rebuild omitted fields from guarded values. |
-| [Closed group](#closed-recursive-calls-on-x64) | Check transitive targets and numeric inputs at entry. Confine all writes to private records. | Entry guards can deoptimize. After private exhaustion unwind and restart the original graph. |
+| [Private call](#scalar-calls-across-module-functions) | Check captured target, current field owners, maps, write aliases and the full numeric signature before pruning arguments or committing stores. | Use the captured JS call for eligible scalar misses. Otherwise resume at the call in Ignition and rebuild omitted fields from guarded values. |
+| [Closed group](#closed-recursive-calls-on-x64) | Check transitive targets and numeric inputs at entry. Confine all writes to private records. | Use the original graph on entry misses or after unwinding exhausted private execution. |
 | [Fused callbacks](#numeric-array-pipelines) | Validate maps, protectors, numeric inputs and a replayable effect chain. | An eager exit can repeat pure iterations from the first eliminated call. |
 | [Typed loop](#loop-analysis-and-native-fallback) | Prove or guard the counter range and every participating view. Prove independence before grouping iterations. | Keep scalar execution on a guard miss. A poll resumes after completed managed stores. Only a validated private region can discard its writes and restart. |
 
@@ -1528,12 +1597,13 @@ and layout dependencies in the destination isolate. Reject corrupt or
 incompatible images. With valid bytecode and an unavailable specialization,
 keep the interpreter entry. Treat native artifacts as trusted executable input.
 
-Native and interpreted functions can call each other. On guard failure,
-reconstruct interpreter frames, registers, virtual objects and the correct
-continuation without repeating effects. Retire the failed entry and remain
-in Ignition. No recompilation follows. Dynamic eval, Function constructors
-and runtime-only imports use Ignition. An import may resolve to an already
-compiled module. Preserve scope, module initialization and exception semantics.
+Native and interpreted functions can call each other. When a guard
+failure requires deoptimization, reconstruct interpreter frames, registers,
+virtual objects and the correct continuation without repeating effects.
+Retire the failed entry and remain in Ignition. No recompilation follows.
+Dynamic eval, Function constructors and runtime-only imports use Ignition.
+An import may resolve to an already compiled module. Preserve scope,
+module initialization and exception semantics.
 
 ## Implementation checkpoints
 
@@ -1727,9 +1797,9 @@ reconstruction use the same value IDs.
 
 For example, `return x + 1` and `return x + 1 as number` in the same
 numeric declaration produce the same JS and the same call decision.
-With `--no-inline` both use a private call. Passing `"4"` still fails
-the Number guard, returns `"41"` through Ignition and retires the entry.
-Keeping the entry native is [separate work](#speculation-and-native-fallback).
+With `--no-inline` both use a private call. Passing `"4"` fails the
+Number guard. The [JS call alternative](#native-fallback-for-private-calls)
+returns `"41"` and the next numeric input can use the private call again.
 
 The analysis checks every instruction, including dead results.
 Handlers, unsupported control flow, mutable captures, unknown calls and
@@ -1771,12 +1841,14 @@ to inline. Use `--no-unboxed-calls` to measure the tagged scalar path or
 `unboxed-call` in `--explain` output. The private path adds no JS export.
 
 The graph builder guards the previously loaded module target and the
-numeric inputs after argument evaluation. A failed guard resumes the original
-call in Ignition. The public function retains its normal JS calling convention
-and bytecode. A Float64 call descriptor carries the private signature through
-TurboFan and Turboshaft. The instruction selector recognizes the descriptor
-by identity within the synchronous compilation. It uses V8's normal call
-operand placement, with a local label as the target.
+numeric inputs after argument evaluation. A failed guard uses the
+[native alternative](#native-fallback-for-private-calls) where available or
+resumes the call in Ignition. The public function retains its normal JS
+calling convention and bytecode. A Float64 call descriptor carries the
+private signature through TurboFan and Turboshaft. The instruction
+selector recognizes the descriptor by identity within the synchronous
+compilation. It uses V8's normal call operand placement, with a local
+label as the target.
 
 The x64 backend emits a direct relative call to an out-of-line arithmetic
 function inside the caller's instruction stream. Arguments occupy xmm0
@@ -1939,10 +2011,10 @@ receiver. No training calls are needed.
 
 The graph builder records module loads in the function that emitted them.
 For mutable bindings it compares the captured callee to the linked closure
-at the original call checkpoint, after evaluating the arguments. Ignition
-resumes a failed check with those arguments and that callee. TurboFan applies
-its usual size and recursion limits. Factory mode keeps independent native
-calls with inlining disabled.
+at the original call checkpoint, after evaluating the arguments. Both
+the scalar JS alternative and an Ignition resume use those arguments
+and that callee. TurboFan applies its usual size and recursion limits.
+Factory mode keeps independent native calls with inlining disabled.
 
 A hoisted function is already initialized at link time. To use its identity
 as a constant, the host scans the defining script's eager bytecode once per

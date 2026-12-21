@@ -22,8 +22,25 @@ EXTRA_RUNNERS = {}
 D8 = ROOT / "v8/out/x64.release/d8"
 DRIVER = ROOT / "compiler/compile.mjs"
 INLINE_COUNTS = {"chain-single": 2, "chain-direct": 2, "chain-barrel": 2,
-                 "numeric": 0, "trees": 2, "arrays": 0, "maps": 0, "matrix": 0,
+                 "numeric": 0, "trees": 0, "arrays": 0, "maps": 0, "matrix": 0,
                  "publication": 1, "mutation": 2, "paths": 2, "composition": 3}
+# Frozen expectations from the saved builds. Keep them independent of the
+# current policy and of any traces collected by the comparison itself.
+RECOVERY_INLINE_COUNTS = {
+    "chain-single": 2, "chain-direct": 2, "chain-barrel": 2, "numeric": 0,
+    "trees": 2, "arrays": 0, "maps": 0, "matrix": 0, "publication": 1,
+    "mutation": 2, "paths": 2, "composition": 3, "matrix-kernel": 0,
+    "array-private-reverse": 0, "escape": 1, "returns": 1, "wide": 1, "nested": 1,
+}
+SAVED_INLINE_COUNTS = {
+    # 3c630fc and 23a4f08
+    "d9dea639dbe904b31d675308691f2d74f584aa18e0ce3645dda523c4796740bf": RECOVERY_INLINE_COUNTS,
+    "9fd4e9c90dbb6490d7e988f8f148878f5af60f89b4d90ae9a89657b5d755c366": RECOVERY_INLINE_COUNTS,
+    # Original milestone 2 build in REGIONS.md
+    "7e33682bb4e95374b7aa10bd8a34c6ee62ba85d05b275c7315497b09d4c6838f":
+        {**RECOVERY_INLINE_COUNTS, "trees": 0},
+}
+PREVIOUS_INLINE_COUNTS = {}
 FIXTURES = {
     "chain-single": (), "chain-direct": (), "chain-barrel": (),
     "numeric": (), "arrays": (), "trees": ("closed-call=run functions=3 record-bytes=16",), "maps": (), "matrix": (),
@@ -232,14 +249,18 @@ def invoke(name, directory, label, calls, probe=False):
             raise RuntimeError(f"Missing isolate_context_us in trace for {name}/{label}")
         record["isolate_context_us"] = int(initialization[1])
         expected = 0 if label in ("ordinary", "private") else INLINE_COUNTS.get(name, 1)
+        if name == "trees" and label == "no-unboxed":
+            # Disabling the closed group restores inlining of build and sum.
+            expected = 2
         if label == "previous":
-            # Compare hosts across changes to inlining policy.
-            expected = int(re.search(r"inlinees=(\d+)", proc.stderr)[1])
-        record["inlinees"] = expected
+            expected = PREVIOUS_INLINE_COUNTS.get(name)
+        record["expected_inlinees"] = expected
+        inlinees = re.search(r"^inlinees=(\d+)$", proc.stderr, re.MULTILINE)
+        record["inlinees"] = int(inlinees[1]) if inlinees else None
         times = [int(x) / 1e6 for x in re.findall(
             r"call_ns=(\d+) native=1 feedback=0 unchanged=1", proc.stderr)]
         if (len(times) != len(calls) or "initializer_native=1\n" not in proc.stderr
-                or f"inlinees={expected}\n" not in proc.stderr):
+                or not inlinees or (expected is not None and record["inlinees"] != expected)):
             raise RuntimeError(f"Unexpected execution mode for {name}/{label}\n{proc.stderr}")
         values = list(map(float, proc.stdout.splitlines()))
         record["young_samples"] = [int(value) if value.isdecimal() else None
@@ -380,6 +401,7 @@ if __name__ == "__main__":
                 for chunk in iter(lambda: binary.read(1 << 20), b""):
                     digest.update(chunk)
             versions[f"{key}_host_sha256"] = digest.hexdigest()
+        PREVIOUS_INLINE_COUNTS = SAVED_INLINE_COUNTS.get(versions["previous_host_sha256"], {})
     if args.compare_layout:
         EXTRA_RUNNERS["plain"] = PLAIN
     if args.previous_runner:

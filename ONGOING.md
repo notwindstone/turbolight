@@ -30,10 +30,73 @@ with loops or potential recursion restored both checks.
   (`insufficient_user_quota`) for Gemini 4 Neon on the final test and
   measurement updates. The reviewed V8 sources are unchanged.
 
-**Next step** — Finish that review, then guard private scalar calls before
-entering the leaf. Reuse the captured callee and arguments on the cold path.
-The `--no-inline` scalar control still loses the caller on the second
-invocation because its guard runs before the helper's addition.
+**Milestone 2** — [Native alternatives for private calls](ARCHITECTURE.md#native-fallback-for-private-calls)
+are implemented against `23a4f08`. The review changes passed local
+verification. Independent peer review is pending.
+
+- [x] Decide scalar eligibility before extending a region. A temporary
+  host forced an empty leaf at the second call. Both profiles emitted
+  one ordinary call and kept all four eligible alternatives. The same
+  host ran the scope assertions on 28 targeted tests and five
+  differential programs.
+- [x] Scope the second emission, retain agreeing bindings across forward
+  joins and settle the closed-entry policy at bind time. Extend coverage
+  for repeated calls, mismatched targets, context effects, the recovery
+  budget, wide signatures, numeric edge pairs and closed-group exhaustion.
+- [x] Share Number tests with unboxing. Inspect x64 and prevent Turboshaft
+  from cloning calls and boxing in shared AOT return blocks. Keep checks
+  foldable for computed values and inlinee arguments. A direct call to
+  the inlined sum of squares again allocates only its 12-byte result.
+- [x] Rebuild, type-check and pass seven build tests, the artifact check,
+  316 compiler tests and 1,572 differential cases in both profiles
+  with Node 26.15.0 and Bun 1.4.5.
+  Verify that the patch applies at the pin and reproduces the checkout.
+  Inspect bytecode and rerun the context and captured-target cases with
+  their observer loads moved past the second call.
+- [x] Verify all 54 saved-host inline counts and reject deliberately
+  incorrect tree expectations. Unknown hosts retain observed counts.
+- [x] Repeat the [build and runtime comparisons](benchmarks/optimization/REGIONS.md#review-measurements).
+  Check linked build costs in six additional rounds, repeat the private
+  calls with fixed CPU affinity and compare default images against Go,
+  Node and Bun. The chain's first miss remains too noisy to rank.
+- [ ] **Peer review pending.** Gemini 4 Neon returned HTTP 403
+  (`insufficient_user_quota`) through `agy.send_and_wait` on both
+  requests, including the final change for inlined results.
+
+**Original milestone 2 implementation**
+
+- [x] Use the captured JS target and evaluated arguments on a scalar miss.
+  At closed group entry, miss directly to the graph used after exhaustion.
+  Preserve coordinated caller recovery when the public helper deoptimizes
+  with a shared object.
+- [x] Keep one alternative across a bounded sequence of calls and proven
+  arithmetic. Immediate joins raised the multiplication chain from 12 to
+  48 young bytes and the linked sum of squares from 24 to 36 bytes per
+  iteration with inlining disabled. Both are back at the previous counts.
+- [x] Rebuild, type-check and pass seven build tests, the artifact check,
+  301 compiler tests and 1,395 differential cases in both profiles with
+  Node 26.15.0 and Bun 1.4.5. Verify the patch at the pin and compare
+  against the built sources. Check mutable targets, coercions, handlers,
+  aliasing, later deoptimization and independent loads.
+- [x] Compare [runtime and build scaling](benchmarks/optimization/REGIONS.md)
+  with both saved hosts. The frozen private increment miss fell from
+  41.8 to 6.0 µs. The tree image shrank by 3,482 bytes. Rechecked the
+  hot paths with fixed CPU affinity and inspected the generated calls.
+
+**Remaining costs** — The [review changes](benchmarks/optimization/REGIONS.md#review-measurements)
+cut image growth against local recovery from 3.2% to 1.2% at 512
+wrappers and from 8.2% to 3.5% at 128 imported wrappers. Crossing the
+four-operation budget still costs one extra 12-byte box in a numeric
+multiplication chain. Keep the expansion bound. Investigate sharing
+cold code across distinct callers while preserving their frame states.
+
+**Next step** — Complete peer review, then start milestone 3. Check how
+deoptimization reasons survive image installation before selecting
+invocation-only exits. The Number guards identify each input at compile
+time. Native alternatives merge before executing the generic operation
+and do not record runtime miss attribution. Keep recovery attempts
+separate from the compile-time expansion budget. Preserve ordinary
+invalidation and coordinated caller recovery for ambiguous cases.
 
 **Goal** — An unusual argument should affect that invocation. Preserve
 the native entry whenever its dependencies and recovery state permit.
@@ -49,7 +112,7 @@ effects already performed, pending exceptions and shared object identity.
    [three calls](#speculation-and-representation) to stay native in both
    profiles, including erased-syntax controls. Test wrong constants,
    non-string comparisons, getters, coercions, throws and catches.
-2. [ ] **Alternative native regions.** Reuse the original call or graph
+2. [x] **Alternative native regions.** Reuse the original call or graph
    on an entry miss. Start with private scalar calls and closed groups.
    Guard the captured target and full input requirements before private
    work. Reuse arguments exactly once. Require proof of ownership and
@@ -349,12 +412,12 @@ relocation or deoptimization blockers in either profile.
   and reuse module analysis across bodies. A 128-module linear chain
   produced 8,128 binding records. Compare cold and warm builds, compiler
   RSS and image sizes across increasing chain depths.
-- [ ] **Throughput and benchmark reliability.** Repeat the single-file,
-  direct and barrel comparisons in rotated process order. Report ranges
-  and medians separately for first calls and steady state. In the
-  [benchmark runner](benchmarks/optimization/run.py), check prior-host
-  inline counts against independently known expectations. Report counts
-  as observations when no baseline is available.
+- [x] **Benchmark reliability.** The [benchmark runner](benchmarks/optimization/run.py)
+  checks known saved hosts against independent inline counts. Samples
+  with no baseline record a null expectation and the observed count.
+- [ ] **Throughput.** Repeat the single-file, direct and barrel
+  comparisons in rotated process order as policies change. Report ranges
+  and medians separately for first calls and steady state.
 
 ### Implementation
 
