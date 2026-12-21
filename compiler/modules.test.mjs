@@ -48,12 +48,12 @@ test("a relocated graph restores live cells and deopts after an imported effect 
   const image = build(t, {
     "main.ts": 'export {default as run} from "./entry";',
     "entry.ts": `import { next } from "./state.js";
-      export default function add(x: number) { return x + next(); }`,
+      export default function subtract(x: number) { return x - next(); }`,
     "state.ts": "let calls = 0; export function next() { return ++calls; }",
   });
-  const result = run(image, "[1]", '["x"]', "[2]");
+  const result = run(image, "[1]", '["7"]', "[2]");
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, "2\nx2\n5\n");
+  assert.equal(result.stdout, "0\n5\n-1\n");
   assert.match(result.stderr, /initializer_native=1/);
   assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(m => m[1]), ["1", "0", "0"]);
 });
@@ -428,12 +428,14 @@ for (const profile of ["--frozen-intrinsics", "--compat"]) {
           const seen = ++count;
           const value = () => seen;
           const sum = n + ns.bias;
-          if ((sum as unknown) === "bad2") throw Error("bad");
+          if (sum < 0) throw Error("bad");
           return value() + ":" + sum;
         }`,
       "config.ts": "export const bias = 2;",
     });
-    const result = run(relocate(dir, path.join(dir, "main.ts"), profile), "[1]", '["bad"]', "[3]");
+    // The string addition recovers locally. The relational comparison still
+    // deoptimizes in the inlined foreign frame before the throw.
+    const result = run(relocate(dir, path.join(dir, "main.ts"), profile), "[1]", '["-1"]', "[3]");
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, "1:3\ncaught\n3:5\n");
     assert.match(result.stderr, /inlinees=[2-9]\b/);

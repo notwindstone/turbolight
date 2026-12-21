@@ -120,10 +120,10 @@ test("incomplete or asynchronous module graphs are rejected at build time", () =
   }
 });
 
-function compileFixture(t, source, mode, names, options = []) {
+function compileFixture(t, source, mode, names, options = [], filename = "test.ts") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-functions-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const input = path.join(dir, "test.ts");
+  const input = path.join(dir, filename);
   const output = path.join(dir, "build");
   fs.writeFileSync(input, source);
   const build = spawnSync(process.execPath, [path.join(here, "compile.mjs"), ...options,
@@ -136,7 +136,102 @@ function compileFixture(t, source, mode, names, options = []) {
   return { image, ir, run, diagnostics: build.stderr };
 }
 
+function checkNativeCalls(result, lines) {
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, lines.join("\n") + "\n");
+  assert.deepEqual([...result.stderr.matchAll(/^call_ns=\d+ native=([01]) feedback=0 unchanged=1$/gm)]
+    .map(m => m[1]), lines.map(() => "1"), result.stderr);
+}
+
 for (const profile of [[], ["--compat"]]) {
+  const mode = profile.length ? "compat" : "frozen";
+  const options = ["--explain", ...profile];
+  test(`local addition recovers without retiring the entry (${mode})`, t => {
+    const scripts = [
+      ["test.ts", "x: unknown", "(x as number)", true],
+      ["test.ts", "x: number", "x", true],
+      ["test.ts", "x: any", "x", false],
+      ["test.js", "x", "x", false],
+    ].map(([file, param, value, predicted]) => {
+      const { diagnostics, run, image } = compileFixture(t,
+        `export function run(${param}) { return ${value} + 1; }`,
+        "--module", "run", options, file);
+      if (predicted) assert.match(diagnostics, /local-fallback=NumberAdd/);
+      checkNativeCalls(run("[1]", '["4"]', "[2]", "[false]", "[null]", "[1.5]"),
+                       ["2", "41", "3", "1", "1", "2.5"]);
+      return fs.readFileSync(path.join(path.dirname(image), "module.mjs"), "utf8");
+    });
+    assert.equal(new Set(scripts).size, 1);
+  });
+
+  test(`a contradictory constant supersedes the prediction (${mode})`, t => {
+    const { diagnostics, run } = compileFixture(t, `
+      export function run() {
+        const x = "4" as unknown as number;
+        const y = x + 1;
+        return typeof y + "/" + y;
+      }
+    `, "--module", "run", options);
+    assert.doesNotMatch(diagnostics, /local-fallback=NumberAdd/);
+    checkNativeCalls(run("[]", "[]"), ["string/41", "string/41"]);
+  });
+
+  test(`strict equality only folds a mismatch with a proven operand (${mode})`, t => {
+    const { diagnostics, run } = compileFixture(t, `
+      export function run(x: "a" | "b", y: string, a: number, b: number) {
+        return [x === "a", x === y, a === b].join("/");
+      }
+    `, "--module", "run", options);
+    assert.match(diagnostics, /local-fallback=StringEqual/);
+    assert.match(diagnostics, /local-fallback=NumberEqual/);
+    checkNativeCalls(run('["a","b",0,-0]', '[4,4,"5","5"]', '[null,0,"5",5]', '["a","a",2,3]'),
+                     ["true/false/true", "false/true/true", "false/false/false", "true/true/false"]);
+  });
+
+  test(`local recovery bounds expansion and preserves the remaining guards (${mode})`, t => {
+    const { diagnostics, run } = compileFixture(t, `
+      export function run(x: number, y: number) {
+        return [x + 1, x + 2, x + 3, x + 4, y + 5].join("/");
+      }
+    `, "--module", "run", options);
+    assert.equal(diagnostics.match(/local-fallback=NumberAdd/g)?.length, 4, diagnostics);
+    checkNativeCalls(run('["a",1]', "[0,2]"), ["a1/a2/a3/a4/6", "1/2/3/4/7"]);
+    const spill = run('[0,"b"]');
+    assert.equal(spill.status, 0, spill.stderr);
+    assert.equal(spill.stdout, "1/2/3/4/b5\n");
+    assert.match(spill.stderr, /call_ns=\d+ native=0 feedback=0 unchanged=1/);
+  });
+
+  test(`local addition reuses evaluated operands and catches coercion once (${mode})`, t => {
+    const { diagnostics, run } = compileFixture(t, `
+      export function run(fail: boolean) {
+        let log = "";
+        const o: any = {
+          get left() {
+            log += "L";
+            return { valueOf() { log += "l"; return "4"; } };
+          },
+          get right() {
+            log += "R";
+            return { valueOf() {
+              log += "r";
+              if (fail) throw "stop";
+              return 1;
+            }};
+          }
+        };
+        try {
+          const v = (o.left as number) + (o.right as number);
+          return v + "/" + log;
+        } catch (e) {
+          return String(e) + "/" + log;
+        }
+      }
+    `, "--module", "run", options);
+    assert.match(diagnostics, /local-fallback=NumberAdd/);
+    checkNativeCalls(run("[false]", "[true]", "[false]"), ["41/LRlr", "stop/LRlr", "41/LRlr"]);
+  });
+
   for (const policy of [[], ["--no-inline"]]) {
     const flags = [...profile, ...policy, "--explain"];
     test(`erased assertions preserve private call selection and recovery ${flags.join(" ")}`, t => {
@@ -156,6 +251,7 @@ for (const profile of [[], ["--compat"]]) {
         assert.equal(tiers[0], "1");
         const specialized = /unboxed-call=inc f64=1 result=f64/.test(diagnostics);
         assert.equal(specialized, policy.length > 0, diagnostics);
+        if (!specialized) assert.deepEqual(tiers, ["1", "1", "1"], result.stderr);
         return { javascript: fs.readFileSync(path.join(path.dirname(image), "module.mjs"), "utf8"),
           hints: ir.callHints, specialized, tiers, inlinees: result.stderr.match(/inlinees=\d+/)?.[0] };
       };
@@ -856,15 +952,18 @@ test("pair returns reconstruct both fields at a later deopt without replaying ef
     export function split(x: number, y: number) {
       return {b: y - x, a: x * 2 + y};
     }
-    export function run(x: number, y: number, z: number) {
+    export function run(x: number, y: number, z: number, scale: number) {
       const pair = split(x, y);
       ++calls;
       const offset = z + 1;
-      return (pair.a * 100 + pair.b + calls) + offset;
+      const factor = scale - 1;
+      return (pair.a * factor + pair.b + calls) + offset;
     }
   `, "--module", "run", ["--explain", "--no-inline"]);
   assert.match(diagnostics, /unboxed-call=split f64=2 result=f64,f64/);
-  const result = run("[2,5,3]", '[4,7,"s"]', "[3,6,2]");
+  checkNativeCalls(run("[2,5,3,101]", '[4,7,"s",101]', "[3,6,2,101]"), ["908", "1505s1", "1209"]);
+  // Fail the subtraction after the addition has already recovered locally.
+  const result = run("[2,5,3,101]", '[4,7,"s","101"]', "[3,6,2,101]");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "908\n1505s1\n1209\n");
   assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
@@ -1328,16 +1427,18 @@ test("mutation returns the original alias and later deopt sees the final stores"
       ++q.x;
       return q;
     }
-    export function run(x: number, y: number, z: number) {
+    export function run(x: number, y: number, z: number, scale: number) {
       const p = {x, y};
       const alias = p;
       const result = update(alias);
       const n = z + 1;
-      return (p === result) + "," + alias.x + "," + result.y + "," + n;
+      const factor = scale - 1;
+      return (p === result) + "," + alias.x + "," + result.y * factor + "," + n;
     }
   `, "--module", "run", ["--explain", "--no-inline"]);
   assert.match(diagnostics, /writebacks=2 function=update/);
-  const result = run("[3,2,1]", '[4,3,"x"]');
+  checkNativeCalls(run("[3,2,1,2]", '[4,3,"x",2]'), ["true,6,10,2", "true,8,21,x1"]);
+  const result = run("[3,2,1,2]", '[4,3,"x","2"]');
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "true,6,10,2\ntrue,8,21,x1\n");
   assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);

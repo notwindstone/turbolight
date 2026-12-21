@@ -318,7 +318,7 @@ index 93f22899..3e5f7913 100644
        int const num_gp_parameters = ParamField::decode(param_counts);
        int const num_fp_parameters = FPParamField::decode(param_counts);
 diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
-index 2e589c6d..e41142cc 100644
+index 2e589c6d..960d27c3 100644
 --- a/src/compiler/bytecode-graph-builder.cc
 +++ b/src/compiler/bytecode-graph-builder.cc
 @@ -5,7 +5,10 @@
@@ -373,7 +373,15 @@ index 2e589c6d..e41142cc 100644
    void VisitBytecodes();
  
    void AddBytecodePositionDecorator();
-@@ -494,6 +510,12 @@ class BytecodeGraphBuilder {
+@@ -258,7 +274,6 @@ class BytecodeGraphBuilder {
+   }
+   void BuildUnaryOpWithEmbeddedFeedback(const Operator* op);
+   void BuildCompareOp(const Operator* op);
+-  void BuildCompareOpWithEmbeddedFeedback(const Operator* op);
+   void BuildBinaryOpWithEmbeddedFeedback(const Operator* op);
+   void BuildBinarySmiOpWithEmbeddedFeedback(const Operator* op);
+   void BuildDelete(LanguageMode language_mode);
+@@ -494,6 +509,12 @@ class BytecodeGraphBuilder {
    // values from all predecessors of the merge in question. They are indexed by
    // the bytecode offset
    ZoneMap<int, Environment*> merge_environments_;
@@ -386,7 +394,7 @@ index 2e589c6d..e41142cc 100644
  
    // Generator merge environments are snapshots of the current resume
    // environment, tracing back through loop headers to the resume switch of a
-@@ -542,6 +564,146 @@ class BytecodeGraphBuilder {
+@@ -542,6 +563,148 @@ class BytecodeGraphBuilder {
  
    ObserveNodeInfo const observe_node_info_;
  
@@ -403,6 +411,8 @@ index 2e589c6d..e41142cc 100644
 +    Node* storage = nullptr;
 +    const Operator* store = nullptr;
 +  };
++  bool TryLocalRecovery(const Operator* op, Node* left, Node* right);
++  void BuildEmbeddedBinary(const Operator* op, Node* left, Node* right);
 +  void GuardScalarInputs(const TurbolightSites::ScalarCall& plan,
 +                         std::vector<Node*>& inputs);
 +  Node* ReadArgumentPath(const TurbolightSites& sites, Node* root,
@@ -533,7 +543,7 @@ index 2e589c6d..e41142cc 100644
    static constexpr int kBinaryOperationHintIndex = 1;
    static constexpr int kCompareOperationHintIndex = 1;
    static constexpr int kCountOperationHintIndex = 0;
-@@ -602,6 +764,11 @@ class BytecodeGraphBuilder::Environment : public ZoneObject {
+@@ -602,6 +765,11 @@ class BytecodeGraphBuilder::Environment : public ZoneObject {
    void SetContext(Node* new_context) { context_ = new_context; }
  
    Environment* Copy();
@@ -545,7 +555,7 @@ index 2e589c6d..e41142cc 100644
    void Merge(Environment* other, const BytecodeLivenessState* liveness);
  
    void FillWithOsrValues();
-@@ -1098,6 +1265,7 @@ BytecodeGraphBuilder::BytecodeGraphBuilder(
+@@ -1098,6 +1266,7 @@ BytecodeGraphBuilder::BytecodeGraphBuilder(
        skip_first_stack_and_tierup_check_(
            flags & BytecodeGraphBuilderFlag::kSkipFirstStackAndTierupCheck),
        merge_environments_(local_zone),
@@ -553,7 +563,7 @@ index 2e589c6d..e41142cc 100644
        generator_merge_environments_(local_zone),
        cached_parameters_(local_zone),
        exception_handlers_(local_zone),
-@@ -1482,17 +1650,42 @@ void BytecodeGraphBuilder::VisitSingleBytecode() {
+@@ -1482,21 +1651,53 @@ void BytecodeGraphBuilder::VisitSingleBytecode() {
              current_offset);
    SwitchToMergeEnvironment(current_offset);
  
@@ -599,7 +609,18 @@ index 2e589c6d..e41142cc 100644
    }
  }
  
-@@ -1521,6 +1714,82 @@ void BytecodeGraphBuilder::VisitBytecodes() {
+ void BytecodeGraphBuilder::VisitBytecodes() {
++  // A split even before a loop can lose a dominating numeric check and
++  // prevent trip-count hoisting.
++  // Inlinees share the budget because their call can be on a backedge.
++  if (auto* sites = TurbolightSites::current;
++      sites && !bytecode_analysis().GetLoopInfos().empty()) {
++    sites->recovery_budget = 0;
++  }
+   if (!bytecode_analysis().resume_jump_targets().empty()) {
+     environment()->BindGeneratorState(
+         jsgraph()->SmiConstant(JSGeneratorObject::kGeneratorExecuting));
+@@ -1521,6 +1722,82 @@ void BytecodeGraphBuilder::VisitBytecodes() {
      AdvanceToOsrEntryAndPeelLoops();
    } else {
      BuildFunctionEntryStackCheck();
@@ -682,7 +703,7 @@ index 2e589c6d..e41142cc 100644
    }
  
    for (; !bytecode_iterator().done(); bytecode_iterator().Advance()) {
-@@ -1629,6 +1898,17 @@ Node* BytecodeGraphBuilder::BuildLoadGlobal(NameRef name,
+@@ -1629,6 +1906,17 @@ Node* BytecodeGraphBuilder::BuildLoadGlobal(NameRef name,
  void BytecodeGraphBuilder::VisitLdaGlobal() {
    PrepareEagerCheckpoint();
    NameRef name = MakeRefForConstantPoolOperand<Name>(0);
@@ -700,7 +721,7 @@ index 2e589c6d..e41142cc 100644
    uint32_t feedback_slot_index = bytecode_iterator().GetFeedbackSlotOperand(1);
    Node* node =
        BuildLoadGlobal(name, feedback_slot_index, TypeofMode::kNotInside);
-@@ -2105,11 +2385,86 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
+@@ -2105,11 +2393,86 @@ void BytecodeGraphBuilder::VisitGetNamedProperty() {
    Node* object =
        environment()->LookupRegister(bytecode_iterator().GetRegisterOperand(0));
    NameRef name = MakeRefForConstantPoolOperand<Name>(1);
@@ -788,7 +809,7 @@ index 2e589c6d..e41142cc 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2157,7 +2512,9 @@ void BytecodeGraphBuilder::VisitGetKeyedProperty() {
+@@ -2157,7 +2520,9 @@ void BytecodeGraphBuilder::VisitGetKeyedProperty() {
    const Operator* op = javascript()->LoadProperty(feedback);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -799,7 +820,7 @@ index 2e589c6d..e41142cc 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2199,6 +2556,20 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+@@ -2199,6 +2564,20 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
    NameRef name = MakeRefForConstantPoolOperand<Name>(1);
    FeedbackSource feedback = CreateFeedbackSourceForOperand(2);
  
@@ -820,7 +841,7 @@ index 2e589c6d..e41142cc 100644
    const Operator* op;
    if (store_mode == NamedStoreMode::kDefineOwn) {
      DCHECK_EQ(FeedbackSlotKind::kDefineNamedOwn,
-@@ -2218,7 +2589,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
+@@ -2218,7 +2597,14 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
    }
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -836,7 +857,7 @@ index 2e589c6d..e41142cc 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2249,7 +2627,9 @@ void BytecodeGraphBuilder::VisitGetPrivateField() {
+@@ -2249,7 +2635,9 @@ void BytecodeGraphBuilder::VisitGetPrivateField() {
    const Operator* op = javascript()->LoadProperty(feedback);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -847,7 +868,7 @@ index 2e589c6d..e41142cc 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2290,7 +2670,9 @@ void BytecodeGraphBuilder::VisitSetPrivateField() {
+@@ -2290,7 +2678,9 @@ void BytecodeGraphBuilder::VisitSetPrivateField() {
    const Operator* op = javascript()->SetKeyedProperty(language_mode, source);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -858,7 +879,7 @@ index 2e589c6d..e41142cc 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2348,7 +2730,9 @@ void BytecodeGraphBuilder::VisitSetKeyedProperty() {
+@@ -2348,7 +2738,9 @@ void BytecodeGraphBuilder::VisitSetKeyedProperty() {
    const Operator* op = javascript()->SetKeyedProperty(language_mode, source);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -869,7 +890,7 @@ index 2e589c6d..e41142cc 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2383,7 +2767,9 @@ void BytecodeGraphBuilder::VisitDefineKeyedOwnProperty() {
+@@ -2383,7 +2775,9 @@ void BytecodeGraphBuilder::VisitDefineKeyedOwnProperty() {
        javascript()->DefineKeyedOwnProperty(language_mode, source);
  
    JSTypeHintLowering::LoweringResult lowering =
@@ -880,7 +901,7 @@ index 2e589c6d..e41142cc 100644
    if (lowering.IsExit()) return;
  
    Node* node = nullptr;
-@@ -2407,9 +2793,25 @@ void BytecodeGraphBuilder::VisitDefineKeyedOwnProperty() {
+@@ -2407,9 +2801,25 @@ void BytecodeGraphBuilder::VisitDefineKeyedOwnProperty() {
  void BytecodeGraphBuilder::VisitLdaModuleVariable() {
    int32_t cell_index = bytecode_iterator().GetImmediateOperand(0);
    uint32_t depth = bytecode_iterator().GetUnsignedImmediateOperand(1);
@@ -909,7 +930,7 @@ index 2e589c6d..e41142cc 100644
    environment()->BindAccumulator(value);
  }
  
-@@ -2441,6 +2843,9 @@ void BytecodeGraphBuilder::VisitCreateClosure() {
+@@ -2441,6 +2851,9 @@ void BytecodeGraphBuilder::VisitCreateClosure() {
    const Operator* op = javascript()->CreateClosure(shared_info);
    Node* closure = NewNode(
        op, BuildLoadFeedbackCell(bytecode_iterator().GetFeedbackSlotOperand(1)));
@@ -919,7 +940,7 @@ index 2e589c6d..e41142cc 100644
    environment()->BindAccumulator(closure);
  }
  
-@@ -2571,6 +2976,23 @@ void BytecodeGraphBuilder::VisitCreateObjectLiteral() {
+@@ -2571,6 +2984,23 @@ void BytecodeGraphBuilder::VisitCreateObjectLiteral() {
    int literal_flags =
        interpreter::CreateObjectLiteralFlags::FlagsBits::decode(bytecode_flags);
    int number_of_properties = constant_properties.boilerplate_properties_count();
@@ -943,7 +964,7 @@ index 2e589c6d..e41142cc 100644
    static_assert(JSCreateLiteralObjectNode::FeedbackVectorIndex() == 0);
    const Operator* op = javascript()->CreateLiteralObject(
        constant_properties, pair, literal_flags, number_of_properties);
-@@ -2640,6 +3062,361 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
+@@ -2640,6 +3070,361 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
    return all;
  }
  
@@ -1305,7 +1326,7 @@ index 2e589c6d..e41142cc 100644
  void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
                                       Node* const* args, size_t arg_count,
                                       FeedbackSource feedback) {
-@@ -2652,13 +3429,180 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+@@ -2652,13 +3437,180 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
    SpeculationMode speculation_mode = GetSpeculationMode(feedback);
    CallFeedbackRelation call_feedback_relation =
        ComputeCallFeedbackRelation(feedback);
@@ -1487,7 +1508,124 @@ index 2e589c6d..e41142cc 100644
  }
  
  Node* const* BytecodeGraphBuilder::ProcessCallVarArgs(
-@@ -3232,37 +4176,42 @@ CallFeedbackRelation BytecodeGraphBuilder::ComputeCallFeedbackRelation(
+@@ -3162,14 +4114,91 @@ void BytecodeGraphBuilder::BuildUnaryOpWithEmbeddedFeedback(
+   environment()->BindAccumulator(node, Environment::kAttachFrameState);
+ }
+ 
+-void BytecodeGraphBuilder::BuildBinaryOpWithEmbeddedFeedback(
+-    const Operator* op) {
+-  DCHECK(JSOperator::IsBinaryWithEmbeddedFeedback(op->opcode()));
+-  PrepareEagerCheckpoint();
+-  Node* left =
+-      environment()->LookupRegister(bytecode_iterator().GetRegisterOperand(0));
+-  Node* right = environment()->LookupAccumulator();
++bool BytecodeGraphBuilder::TryLocalRecovery(const Operator* op, Node* left,
++                                             Node* right) {
++  auto* sites = TurbolightSites::current;
++  if (!sites || !broker()->IsMainThread()) return false;
++  const bool strict = op->opcode() == IrOpcode::kJSStrictEqual;
++  const auto& hint = EmbeddedHintParameterOf(op).hint();
++  bool strings = false;
++  if (strict) {
++    auto compare = std::get<CompareOperationHint>(hint);
++    strings = compare == CompareOperationHint::kString;
++    if (!strings && compare != CompareOperationHint::kNumber) return false;
++  } else if (op->opcode() != IrOpcode::kJSAdd ||
++             std::get<BinaryOperationHint>(hint) != BinaryOperationHint::kNumber) {
++    return false;
++  }
++
++  // A contradictory constant is stronger evidence than a site prediction.
++  // Leave folding (including JS conversions) to the normal typed lowering.
++  auto matches = [&](Node* value) -> std::optional<bool> {
++    if (value->opcode() == IrOpcode::kNumberConstant) return !strings;
++    if (value->opcode() != IrOpcode::kHeapConstant) return {};
++    auto ref = HeapObjectMatcher(value).Ref(broker());
++    return strings ? ref.IsString() : ref.IsHeapNumber();
++  };
++  auto lhs = matches(left);
++  auto rhs = matches(right);
++  auto bind_generic = [&] {
++    // MakeNode installs IfException for a surrounding handler. The lazy
++    // frame state records the result so JS coercion cannot run twice.
++    // Fetch the success environment *after* NewNode splits the handler.
++    const Operator* generic = strict
++        ? javascript()->StrictEqual(CompareOperationHint::kAny)
++        : javascript()->Add(BinaryOperationHint::kAny);
++    Node* result = NewNode(generic, left, right);
++    environment()->BindAccumulator(result, Environment::kAttachFrameState);
++  };
++  if (lhs == false || rhs == false) {
++    bind_generic();
++    return true;
++  }
++  if ((lhs && rhs) || sites->recovery_budget == 0 || osr_ ||
++      deferred_offset_ >= 0) {
++    return false;
++  }
+ 
++  --sites->recovery_budget;
++  const Operator* test = strings ? simplified()->ObjectIsString()
++                                 : simplified()->ObjectIsNumber();
++  Node* ok = lhs ? NewNode(test, right) : NewNode(test, left);
++  if (!lhs && !rhs && left != right) {
++    ok = NewNode(common()->Select(MachineRepresentation::kTagged), ok,
++                 NewNode(test, right), jsgraph()->FalseConstant());
++  }
++  NewBranch(ok, BranchHint::kTrue);
++  {
++    SubEnvironment sub(this);
++    NewIfFalse();
++    if (strict && (lhs || rhs)) {
++      // Precisely one operand is a constant of the predicted kind. The
++      // other failed the tag test. With two unknowns both could be equal.
++      environment()->BindAccumulator(jsgraph()->FalseConstant());
++    } else {
++      bind_generic();
++    }
++    MergeIntoSuccessorEnvironment(bytecode_iterator().next_offset());
++  }
++  NewIfTrue();
++  const Operator* guard = common()->TypeGuard(strings ? Type::String()
++                                                      : Type::Number());
++  Node* x = lhs ? left : NewNode(guard, left);
++  Node* y = left == right ? x : rhs ? right : NewNode(guard, right);
++  const Operator* fast = !strict  ? simplified()->NumberAdd()
++                         : strings ? simplified()->StringEqual()
++                                   : simplified()->NumberEqual();
++  environment()->BindAccumulator(NewNode(fast, x, y));
++  if (std::getenv("TURBOLIGHT_EXPLAIN")) {
++    std::cerr << "local-fallback=" << fast->mnemonic()
++              << " at=" << bytecode_iterator().current_offset() << std::endl;
++  }
++  return true;
++}
++
++void BytecodeGraphBuilder::BuildEmbeddedBinary(const Operator* op, Node* left,
++                                                Node* right) {
++  if (TryLocalRecovery(op, left, right)) return;
+   JSTypeHintLowering::LoweringResult lowering =
+       TryBuildSimplifiedBinaryOp(op, left, right);
+   if (lowering.IsExit()) return;
+@@ -3185,6 +4214,17 @@ void BytecodeGraphBuilder::BuildBinaryOpWithEmbeddedFeedback(
+   environment()->BindAccumulator(node, Environment::kAttachFrameState);
+ }
+ 
++void BytecodeGraphBuilder::BuildBinaryOpWithEmbeddedFeedback(
++    const Operator* op) {
++  DCHECK(JSOperator::IsBinaryWithEmbeddedFeedback(op->opcode()));
++  PrepareEagerCheckpoint();
++  Node* left =
++      environment()->LookupRegister(bytecode_iterator().GetRegisterOperand(0));
++  Node* right = environment()->LookupAccumulator();
++
++  BuildEmbeddedBinary(op, left, right);
++}
++
+ // Helper function to create for-in mode from the recorded type feedback.
+ ForInMode BytecodeGraphBuilder::GetForInMode(FeedbackSlot slot) {
+   FeedbackSource source(feedback_vector(), slot);
+@@ -3232,37 +4272,42 @@ CallFeedbackRelation BytecodeGraphBuilder::ComputeCallFeedbackRelation(
  }
  
  void BytecodeGraphBuilder::VisitBitwiseNot() {
@@ -1540,7 +1678,7 @@ index 2e589c6d..e41142cc 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Add(hint));
  }
  
-@@ -3289,79 +4238,90 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
+@@ -3289,79 +4334,90 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
  }
  
  void BytecodeGraphBuilder::VisitSub() {
@@ -1653,7 +1791,24 @@ index 2e589c6d..e41142cc 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->ShiftRightLogical(hint));
  }
  
-@@ -3389,86 +4349,98 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
+@@ -3373,102 +4429,102 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
+   Node* right =
+       jsgraph()->ConstantNoHole(bytecode_iterator().GetImmediateOperand(0));
+ 
+-  JSTypeHintLowering::LoweringResult lowering =
+-      TryBuildSimplifiedBinaryOp(op, left, right);
+-  if (lowering.IsExit()) return;
+-
+-  Node* node = nullptr;
+-  if (lowering.IsSideEffectFree()) {
+-    node = lowering.value();
+-  } else {
+-    DCHECK(!lowering.Changed());
+-    DCHECK(IrOpcode::IsFeedbackCollectingOpcode(op->opcode()));
+-    node = NewNode(op, left, right);
+-  }
+-  environment()->BindAccumulator(node, Environment::kAttachFrameState);
++  BuildEmbeddedBinary(op, left, right);
  }
  
  void BytecodeGraphBuilder::VisitAddSmi() {
@@ -1776,17 +1931,42 @@ index 2e589c6d..e41142cc 100644
    BuildBinarySmiOpWithEmbeddedFeedback(javascript()->ShiftRightLogical(hint));
  }
  
-@@ -3599,45 +4571,51 @@ void BytecodeGraphBuilder::BuildCompareOpWithEmbeddedFeedback(
+@@ -3575,70 +4631,53 @@ void BytecodeGraphBuilder::BuildCompareOp(const Operator* op) {
+   environment()->BindAccumulator(node, Environment::kAttachFrameState);
  }
  
+-void BytecodeGraphBuilder::BuildCompareOpWithEmbeddedFeedback(
+-    const Operator* op) {
+-  DCHECK(JSOperator::IsBinaryWithEmbeddedFeedback(op->opcode()));
+-  PrepareEagerCheckpoint();
+-  Node* left =
+-      environment()->LookupRegister(bytecode_iterator().GetRegisterOperand(0));
+-  Node* right = environment()->LookupAccumulator();
+-
+-  JSTypeHintLowering::LoweringResult lowering =
+-      TryBuildSimplifiedBinaryOp(op, left, right);
+-  if (lowering.IsExit()) return;
+-
+-  Node* node = nullptr;
+-  if (lowering.IsSideEffectFree()) {
+-    node = lowering.value();
+-  } else {
+-    DCHECK(!lowering.Changed());
+-    DCHECK(IrOpcode::IsFeedbackCollectingOpcode(op->opcode()));
+-    node = NewNode(op, left, right);
+-  }
+-  environment()->BindAccumulator(node, Environment::kAttachFrameState);
+-}
+-
  void BytecodeGraphBuilder::VisitTestEqual() {
 -  const CompareOperationHint type_hint =
 +  const CompareOperationHint type_hint = MaybeApplyTurbolightCompareOpHint(
        bytecode_iterator()
 -          .GetEmbeddedOperationHint<v8::internal::CompareOperationFeedback>();
+-  BuildCompareOpWithEmbeddedFeedback(javascript()->Equal(type_hint));
 +          .GetEmbeddedOperationHint<v8::internal::CompareOperationFeedback>(),
 +      "Equal");
-   BuildCompareOpWithEmbeddedFeedback(javascript()->Equal(type_hint));
++  BuildBinaryOpWithEmbeddedFeedback(javascript()->Equal(type_hint));
  }
  
  void BytecodeGraphBuilder::VisitTestEqualStrict() {
@@ -1795,9 +1975,10 @@ index 2e589c6d..e41142cc 100644
 +  const CompareOperationHint type_hint = MaybeApplyTurbolightCompareOpHint(
        bytecode_iterator()
 -          .GetEmbeddedOperationHint<v8::internal::CompareOperationFeedback>();
+-  BuildCompareOpWithEmbeddedFeedback(javascript()->StrictEqual(type_hint));
 +          .GetEmbeddedOperationHint<v8::internal::CompareOperationFeedback>(),
 +      "EqualStrict");
-   BuildCompareOpWithEmbeddedFeedback(javascript()->StrictEqual(type_hint));
++  BuildBinaryOpWithEmbeddedFeedback(javascript()->StrictEqual(type_hint));
  }
  
  void BytecodeGraphBuilder::VisitTestLessThan() {
@@ -1805,9 +1986,10 @@ index 2e589c6d..e41142cc 100644
 +  const CompareOperationHint type_hint = MaybeApplyTurbolightCompareOpHint(
        bytecode_iterator()
 -          .GetEmbeddedOperationHint<v8::internal::CompareOperationFeedback>();
+-  BuildCompareOpWithEmbeddedFeedback(javascript()->LessThan(type_hint));
 +          .GetEmbeddedOperationHint<v8::internal::CompareOperationFeedback>(),
 +      "LessThan");
-   BuildCompareOpWithEmbeddedFeedback(javascript()->LessThan(type_hint));
++  BuildBinaryOpWithEmbeddedFeedback(javascript()->LessThan(type_hint));
  }
  
  void BytecodeGraphBuilder::VisitTestGreaterThan() {
@@ -1815,9 +1997,10 @@ index 2e589c6d..e41142cc 100644
 +  const CompareOperationHint type_hint = MaybeApplyTurbolightCompareOpHint(
        bytecode_iterator()
 -          .GetEmbeddedOperationHint<v8::internal::CompareOperationFeedback>();
+-  BuildCompareOpWithEmbeddedFeedback(javascript()->GreaterThan(type_hint));
 +          .GetEmbeddedOperationHint<v8::internal::CompareOperationFeedback>(),
 +      "GreaterThan");
-   BuildCompareOpWithEmbeddedFeedback(javascript()->GreaterThan(type_hint));
++  BuildBinaryOpWithEmbeddedFeedback(javascript()->GreaterThan(type_hint));
  }
  
  void BytecodeGraphBuilder::VisitTestLessThanOrEqual() {
@@ -1825,9 +2008,10 @@ index 2e589c6d..e41142cc 100644
 +  const CompareOperationHint type_hint = MaybeApplyTurbolightCompareOpHint(
        bytecode_iterator()
 -          .GetEmbeddedOperationHint<v8::internal::CompareOperationFeedback>();
+-  BuildCompareOpWithEmbeddedFeedback(javascript()->LessThanOrEqual(type_hint));
 +          .GetEmbeddedOperationHint<v8::internal::CompareOperationFeedback>(),
 +      "LessThanOrEqual");
-   BuildCompareOpWithEmbeddedFeedback(javascript()->LessThanOrEqual(type_hint));
++  BuildBinaryOpWithEmbeddedFeedback(javascript()->LessThanOrEqual(type_hint));
  }
  
  void BytecodeGraphBuilder::VisitTestGreaterThanOrEqual() {
@@ -1835,12 +2019,14 @@ index 2e589c6d..e41142cc 100644
 +  const CompareOperationHint type_hint = MaybeApplyTurbolightCompareOpHint(
        bytecode_iterator()
 -          .GetEmbeddedOperationHint<v8::internal::CompareOperationFeedback>();
+-  BuildCompareOpWithEmbeddedFeedback(
 +          .GetEmbeddedOperationHint<v8::internal::CompareOperationFeedback>(),
 +      "GreaterThanOrEqual");
-   BuildCompareOpWithEmbeddedFeedback(
++  BuildBinaryOpWithEmbeddedFeedback(
        javascript()->GreaterThanOrEqual(type_hint));
  }
-@@ -4035,6 +5013,39 @@ void BytecodeGraphBuilder::VisitGetIterator() {
+ 
+@@ -4035,6 +5074,39 @@ void BytecodeGraphBuilder::VisitGetIterator() {
    PrepareEagerCheckpoint();
    Node* receiver =
        environment()->LookupRegister(bytecode_iterator().GetRegisterOperand(0));
@@ -1880,7 +2066,7 @@ index 2e589c6d..e41142cc 100644
    FeedbackSource load_feedback = CreateFeedbackSourceForOperand(1);
    FeedbackSource call_feedback = CreateFeedbackSourceForOperand(2);
    const Operator* op = javascript()->GetIterator(load_feedback, call_feedback);
-@@ -4225,8 +5236,9 @@ void BytecodeGraphBuilder::VisitIllegal() {
+@@ -4225,8 +5297,9 @@ void BytecodeGraphBuilder::VisitIllegal() {
  }
  
  void BytecodeGraphBuilder::SwitchToMergeEnvironment(int current_offset) {
@@ -1892,7 +2078,7 @@ index 2e589c6d..e41142cc 100644
      mark_as_needing_eager_checkpoint(true);
      if (environment() != nullptr) {
        it->second->Merge(environment(),
-@@ -4290,7 +5302,8 @@ void BytecodeGraphBuilder::MergeIntoSuccessorEnvironment(int target_offset) {
+@@ -4290,7 +5363,8 @@ void BytecodeGraphBuilder::MergeIntoSuccessorEnvironment(int target_offset) {
      PrepareEagerCheckpoint();
    }
    BuildLoopExitsForBranch(target_offset);
@@ -3811,10 +3997,10 @@ index 00000000..4d904e07
 +#endif  // V8_COMPILER_TURBOLIGHT_AOT_H_
 diff --git a/src/compiler/turbolight-binding.cc b/src/compiler/turbolight-binding.cc
 new file mode 100644
-index 00000000..99e477b9
+index 00000000..c0f9a1ea
 --- /dev/null
 +++ b/src/compiler/turbolight-binding.cc
-@@ -0,0 +1,658 @@
+@@ -0,0 +1,667 @@
 +#include "src/compiler/turbolight-binding.h"
 +
 +#include <algorithm>
@@ -4402,6 +4588,9 @@ index 00000000..99e477b9
 +        }
 +      };
 +      if (*target == *function) {
++        // A reachable load of the owner may be a recursive edge. A tagged
++        // merge here can box an intermediate number on every recursive call.
++        sites.recovery_budget = 0;
 +        if (local_path) sites.cell_index = load.index;
 +        record(sites);
 +        continue;
@@ -4439,6 +4628,12 @@ index 00000000..99e477b9
 +      TurbolightSites callee;
 +      std::vector<int> children;
 +      if (!BindSites(isolate, shared, *predictions, &callee, &children, sites)) continue;
++      // Include potential recursive inlinees. Child loads use the defining
++      // module's one-based export indices, even across a re-export.
++      if (std::find(children.begin(), children.end(),
++                    static_cast<int>(ref.slot) + 1) != children.end()) {
++        sites.recovery_budget = 0;
++      }
 +      callee.target = target;
 +      record(callee);
 +      auto compiled = shared->is_compiled_scope(isolate);
@@ -8104,10 +8299,10 @@ index 00000000..082dfae8
 +}  // namespace v8
 diff --git a/src/compiler/turbolight-hints.h b/src/compiler/turbolight-hints.h
 new file mode 100644
-index 00000000..202fc9ea
+index 00000000..34f03a69
 --- /dev/null
 +++ b/src/compiler/turbolight-hints.h
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,212 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -8246,6 +8441,9 @@ index 00000000..202fc9ea
 +  mutable std::unordered_map<Node*, Handle<Map>> result_maps;
 +  mutable std::unordered_set<Node*> array_iterators;
 +  mutable std::unordered_map<Node*, std::unordered_map<std::string, Node*>> children;
++  // One budget for the entire emitted graph, including inlinees. A nested
++  // builder does not know which loop in its parent contains the call.
++  mutable int recovery_budget = 4;
 +  mutable bool has_closures = false;
 +  bool analyze_objects = false;
 +  bool prune_fields = false;

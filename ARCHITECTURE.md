@@ -89,10 +89,11 @@ no heap allocation in the loop.
 
 ## Speculation and native fallback
 
-**Design proposal.** A wrong prediction on one call can retire the native
-entry for subsequent calls. The deployed runtime has no optimizing tier to
-rebuild it. Aim to keep ordinary input variation in native code. See the
-[current observations and implementation priorities](ONGOING.md#speculation-and-representation).
+The deployed runtime has no optimizing tier to rebuild a retired entry.
+The host can now [recover locally](#local-fallback-for-binary-operations)
+from some addition and strict comparison misses. Other guards can still
+retire the entry. The [recovery milestones](ONGOING.md#native-recovery-in-four-milestones)
+describe how to extend coverage.
 
 ### Shared value and effect analysis
 
@@ -154,6 +155,35 @@ throw. Choose a continuation based on the cost and the live state.
 For example, if a getter produced `x`, a failed check must use that value.
 If coercion has already run, resuming at the original addition could run
 it again. Place the check before coercion or provide a later continuation.
+
+### Local fallback for binary operations
+
+The AOT bytecode graph builder shares lowering across register operations,
+immediate operands and comparisons. A number or heap constant that contradicts
+the prediction selects the unhinted JS operation directly. Otherwise a
+predicted numeric `+`, or a numeric or string `===` (including the comparison
+in `!==`), can split before coercion. Both profiles use the same rules.
+
+The builder tests the evaluated operands once per distinct unknown value.
+Only the successful branch narrows their types and emits `NumberAdd`,
+`NumberEqual` or `StringEqual`. The other branch uses ordinary JS semantics.
+With one matching constant, a failed type check proves strict inequality.
+With two unknowns, both might have the same unexpected type or refer to
+the same object, so the slow branch must compare them.
+
+The generic operation uses the usual exception edge and lazy frame state.
+The environments merge at the next bytecode with its normal liveness and
+checkpoint rules. This preserves finished coercions across a later guard
+failure. The joined addition can yield a string or BigInt, and subsequent
+numeric uses still need their own checks.
+
+`--explain` reports `local-fallback` with the fast operation and bytecode
+offset for each split. A graph shares four splits across its body and
+inlinees. A loop disables further expansion, including before its header
+where a split could interfere with range checks. The host also skips splits
+when binding finds a reference back to the owner or a directly self-referencing
+callee. This conservative recursion policy avoids boxing intermediate results
+on each return. Deferred publication and OSR use the existing lowering.
 
 ### JavaScript and complex TypeScript types
 

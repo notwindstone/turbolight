@@ -64,6 +64,55 @@ function numericView(type) {
 const tree = fs.readFileSync(new URL("../../benchmarks/trees/fixture.ts", import.meta.url), "utf8");
 
 const fixtures = [
+  {
+    name: "local-addition", marker: "local-fallback=NumberAdd",
+    source: `export function run(x: unknown, y: unknown) {
+        return observe((x as number) + (y as number), (x as number) + 1,
+                       (x as string) === (y as string), (x as string) === "4");
+      }`,
+    batches: [{ calls: ["[1,2]", '["4",1]', "[2,2]", "[false,false]", "[null,null]",
+                        '["4","4"]', "[{},[]]", "[-0,-0]", "[1e308,1e308]"], nativePrefix: 9 }],
+  },
+  {
+    name: "local-strict-equality", marker: "local-fallback=NumberEqual",
+    source: `export function run(kind: string) {
+        const values: Record<string, unknown> = {
+          nan: NaN, zero: -0, bigint: 0n, symbol: Symbol(),
+          boxedNumber: new Number(0), boxedString: new String("0"), object: {
+            valueOf() { throw "unexpected coercion"; }
+          }
+        };
+        const x = values[kind] as number;
+        const y = values[kind] as number;
+        return observe(x === x, x !== y, 0 === x, (x as unknown as string) === "0");
+      }`,
+    batches: [{ calls: ['["nan"]', '["zero"]', '["bigint"]', '["symbol"]', '["object"]',
+                        '["boxedNumber"]', '["boxedString"]', '["missing"]', '["zero"]'],
+                nativePrefix: 9 }],
+  },
+  {
+    name: "local-addition-joins", marker: "local-fallback=NumberAdd",
+    source: `export function run(skip: boolean, x: number, prefix: string) {
+        let log = "";
+        const operand = { valueOf() { log += "v"; return x; } } as unknown as number;
+        const result = skip ? 0 : x + 1;
+        operand + 1;
+        return observe(result, log, prefix.concat("b") === "ab");
+      }`,
+    batches: [{ calls: ['[false,1,"a"]', '[false,"4","c"]', '[true,"4","a"]', '[false,2,"a"]'],
+                nativePrefix: 4 }],
+  },
+  {
+    name: "local-addition-exceptions", marker: "local-fallback=NumberAdd",
+    source: `export function run(which: string) {
+        const x: unknown = which === "symbol" ? Symbol() : which === "bigint" ? 1n :
+          which === "object" ? { valueOf() { return "2"; } } : 3;
+        try { return observe((x as number) + 1); }
+        catch (e) { return observe((e as Error).name); }
+      }`,
+    batches: [{ calls: ['["number"]', '["symbol"]', '["bigint"]', '["object"]', '["number"]'],
+                nativePrefix: 5 }],
+  },
   // Feed the same operands to guarded private code and a callback lowered
   // into the caller. Include a NaN comparison and an unordered recursion exit.
   {

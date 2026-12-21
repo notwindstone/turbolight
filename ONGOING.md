@@ -1,5 +1,97 @@
 # Ongoing work
 
+## Native recovery in four milestones
+
+**Status** — Design discussed with Gemini 4 Neon on 21 December 2026.
+Baseline `3c630fc`. Work through these in order, building, testing,
+measuring and reviewing each before extending the next one.
+
+**Milestone 1** — [Local recovery](ARCHITECTURE.md#local-fallback-for-binary-operations)
+is implemented and [measured against the baseline](benchmarks/optimization/RECOVERY.md).
+The initial version lost one matrix trip hoist and added 6,132 young bytes
+to the depth-eight tree without region storage. Skipping splits in graphs
+with loops or potential recursion restored both checks.
+
+- [x] Rebuild, type-check, pass seven build tests and the native artifact
+  check. Verify the exported patch against the pin and compare the
+  result with the build checkout.
+- [x] Pass 277 compiler tests and 1,356 differential cases with Node
+  26.15.0, Bun 1.4.5 and both profiles. Check the three calls, a later
+  deoptimization and the 100- and 10,000-member union probes. After
+  interrupted reruns, verified all 115 differential programs in batches
+  with the same default seed.
+- [x] Inspect generated code, recheck throughput and RSS in interleaved
+  runs and extend the build comparison to 1,024 helpers. All nine standard
+  images retained their sizes and young allocation counts.
+- [x] Gemini 4 Neon found no blockers in the compiler changes on
+  21 December 2026. Added the suggested boxed comparisons, dynamic strings,
+  existing control merge and discarded result to the differential suite.
+- [ ] **Follow-up review pending.** `agy.send_and_wait` returned HTTP 403
+  (`insufficient_user_quota`) for Gemini 4 Neon on the final test and
+  measurement updates. The reviewed V8 sources are unchanged.
+
+**Next step** — Finish that review, then guard private scalar calls before
+entering the leaf. Reuse the captured callee and arguments on the cold path.
+The `--no-inline` scalar control still loses the caller on the second
+invocation because its guard runs before the helper's addition.
+
+**Goal** — An unusual argument should affect that invocation. Preserve
+the native entry whenever its dependencies and recovery state permit.
+Keep normal V8 invalidation for broken dependencies. Always account for
+effects already performed, pending exceptions and shared object identity.
+
+1. [x] **Local fallback.** Start with numeric addition and strict
+   comparisons. Prefer proven constants over contradictory predictions.
+   Branch on the evaluated operands before coercion, use pure operations
+   on the fast path and ordinary JS on the cold path. Merge values, effects
+   and control with the right exception and frame states. Bound expansion
+   per body. Keep tagged joins out of hot numeric loops. Require the
+   [three calls](#speculation-and-representation) to stay native in both
+   profiles, including erased-syntax controls. Test wrong constants,
+   non-string comparisons, getters, coercions, throws and catches.
+2. [ ] **Alternative native regions.** Reuse the original call or graph
+   on an entry miss. Start with private scalar calls and closed groups.
+   Guard the captured target and full input requirements before private
+   work. Reuse arguments exactly once. Require proof of ownership and
+   replay safety before extending to writes or virtual objects. Bound
+   the number of alternatives and avoid nested copies. Check inlining
+   on and off, live binding changes, aliasing and allocation behavior.
+3. [ ] **Invocation-only deoptimization.** When no cheap native join
+   exists, use V8's unaffected-code path for positively identified
+   input misses in installed AOT code. Verify that reason metadata
+   survives deployment. Preserve frame materialization, coordinated
+   caller recovery and invalidation of marked code. Fail closed on
+   ambiguous exits. Trace an actual Ignition resume and native re-entry.
+   Test invalid dependencies, recursion, GC, effects and separate loads.
+4. [ ] **Classify and adapt.** Distinguish invalidation, isolated input
+   misses and recurrent misses. Use bounded, instance-local state on
+   cold paths to select a precompiled generic continuation for recurrent
+   misses where profitable. Avoid a second body for every function,
+   per-hit counters and permanent retirement after a lifetime total.
+   Compare isolated, alternating, sustained and recovered inputs.
+   Verify that generic dispatch cannot revive invalidated code.
+
+**Measurement and acceptance** — Save each host, runner and image sizes.
+Compare against its predecessor and the original baseline. Use the pinned
+Node and Bun with both profiles, the artifact check, compiler suite and
+differential runner. Verify the exported V8 patch at the pin. Use
+`benchmarks/optimization/run.py` with Go controls where available. Separate
+first call, steady state, launch and load. Inspect optimized decisions,
+young allocations, temporary storage, executable mappings and compiler
+and runner peak RSS separately. Investigate repeatable throughput or RSS
+losses before proceeding. Recheck small differences in interleaved runs.
+Measurements bound detectable changes on these workloads and cannot
+guarantee zero regression for every program.
+
+Use `benchmarks/optimization/build_times.py` and paired cold and warm
+builds with increasing source, module and helper counts. Plot medians
+and ranges, inspect marginal costs and report image growth. A full build
+must read its inputs and write its outputs. Aim for constant extra work
+per eligible site and bounded expansion per function. Sublinear work in
+total program size requires skipping unchanged units on incremental
+builds. Fresh processes with warm caches still compile the program.
+Track [repeated transitive binding](#performance-follow-ups) separately.
+
 ## Shared numeric analysis
 
 **Status** — [Implemented](ARCHITECTURE.md#shared-numeric-specialization)
@@ -53,6 +145,19 @@ is implemented and tested against `40a5d9f`. Gemini 4 Neon approved
   the escape summary. The reader predicts both layouts and stays native
   in both profiles. Only the runtime signature omits `this`.
 
+### Frontend follow-ups
+
+- [ ] Audit how [alias and escape summaries](compiler/escape.ts) feed
+  [layout predictions](compiler/frontend.ts). Keep source information,
+  declaration relationships and type predictions in the frontend. Move
+  any remaining decisions about which optimizations are safe to shared
+  Ignition bytecode or SSA analysis in V8.
+- [ ] Extend the erased-syntax regression tests to object aliases, field
+  updates and cross-module publication. When variants emit identical JS
+  and convey the same type information, require matching layout predictions,
+  specialization decisions and recovery behavior. Check both profiles with
+  default inlining and `--no-inline`, including a mispredicted argument.
+
 ### Bytecode analysis follow-ups
 
 - [ ] Track reachable fallthrough in `TurbolightObjectUses`. Reassigning
@@ -69,20 +174,18 @@ is implemented and tested against `40a5d9f`. Gemini 4 Neon approved
 
 ## Speculation and representation
 
-**Status** — [Design documented](ARCHITECTURE.md#speculation-and-native-fallback).
-Gemini 4 Neon found no blockers in the design review. The observations
-below describe `024365c`. The proposed compiler changes and regression
-tests are open. Keep the [M2 follow-ups](#gemini-review-follow-ups)
+**Status** — [Local fallback](ARCHITECTURE.md#local-fallback-for-binary-operations)
+now covers selected additions and strict comparisons. The baseline
+observations below describe `024365c`. Keep the [M2 follow-ups](#gemini-review-follow-ups)
 and [build scaling work](#performance-follow-ups) in scope when extending
 the analyses.
 
-**Next step** — Add a three-call regression for
-[type assertions](ARCHITECTURE.md#type-assertions-and-recovery). For
-`(x as number) + 1` with `x: unknown`, require `2`, `"41"` and `3` from
-`1`, `"4"` and `2` on the same instance. Keep the entry native through
-all three calls in both profiles. Cover a contradictory constant, a getter
-and a throwing coercion. Check exact effect order before extending the
-local fallback to other operations.
+**Regression** — For `(x as number) + 1` with `x: unknown`, the
+[image tests](compiler/image.test.mjs) require `2`, `"41"` and `3` from
+`1`, `"4"` and `2` on the same instance. All three calls stay native in
+both profiles, as do the equivalent `number`, `any` and JS variants.
+Separate cases check contradictory constants, getters, throwing
+coercions and later deoptimization.
 
 ### Baseline probes
 
@@ -124,7 +227,7 @@ constant-count control each used zero young bytes.
 
 ### Implementation priorities
 
-- [ ] **Native fallback.** Resolve conflicting facts before specializing.
+- [x] **Native fallback.** Resolve conflicting facts before specializing.
   Start with the three-call case above. Test strict string comparisons
   with non-strings and retain an ordinary JS continuation on misses.
 - [ ] **[Shared facts and effects](ARCHITECTURE.md#shared-value-and-effect-analysis).**
@@ -232,6 +335,16 @@ relocation or deoptimization blockers in either profile.
 
 ### Performance follow-ups
 
+- [ ] **Recovery eligibility.** Test mutually recursive inlinees whose
+  cycle excludes the owner, and a loop-free wrapper that compares a
+  bound before an inlined loop. Check for boxing and lost hoists before
+  broadening the recursion or loop exclusions.
+- [ ] **Recovery size and load cost.** The [addition-heavy comparison](benchmarks/optimization/RECOVERY.md#larger-single-modules)
+  added about 190 bytes per exported helper and 448 KiB to median peak
+  RSS at 1,024 helpers. Investigate sharing cold code without sharing
+  frame states. Profile the rising marginal cost of compilation and
+  image load on both hosts, separating the growing caller from the
+  cost of emitting, relocating and installing many small functions.
 - [ ] **Build scaling.** Bound transitive binding work per emitted body
   and reuse module analysis across bodies. A 128-module linear chain
   produced 8,128 binding records. Compare cold and warm builds, compiler
