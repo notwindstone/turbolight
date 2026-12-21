@@ -85,6 +85,185 @@ can occur without changing Map identity. Never serialize a heap address as
 the layout contract. The local `inner` should become two scalar values with
 no heap allocation in the loop.
 
+## Speculation and native fallback
+
+**Design proposal.** A wrong prediction on one call can retire the native
+entry for subsequent calls. The deployed runtime has no optimizing tier to
+rebuild it. Aim to keep ordinary input variation in native code. See the
+[current observations and implementation priorities](ONGOING.md#speculation-and-representation).
+
+### Shared value and effect analysis
+
+Use the [frontend](compiler/frontend.ts) to propose specializations. Bind
+them to bytecode, then let the host decide which are legal and profitable.
+For each use, distinguish what JS can do, what the types predict, and how
+to store the value. For example, a Number may live in an Int32 register,
+a Float64 register or a tagged slot.
+
+| Evidence at an operation | What the optimizer can do |
+| --- | --- |
+| Constant, allocation or fact proved by control flow | Use the fact even if it contradicts a type assertion. |
+| Dominating check or validated dependency | Reuse the fact while its preconditions hold. |
+| Inferred type, annotation, `as T` or non-null assertion | Choose a candidate fast path and guard its unproved requirements. |
+| `any`, `unknown` or missing prediction | Use facts from JS operations and callers. Keep a generic operation where needed. |
+
+Extend the [call summaries](#function-specialization-across-calls) and V8's
+SSA analyses. Track constants, possible value kinds, small sets of values,
+numeric ranges, layouts, call targets and allocation identities. Track
+which aliases an operation can read, write or publish, whether it can
+throw and which callbacks it can invoke. A call may invalidate a field
+read while leaving the already loaded primitive unchanged.
+
+At joins retain facts true on every incoming path and merge possible
+values. Revisit affected uses when a summary changes. Bound work across
+loops and recursive groups by widening growing sets to a coarser fact,
+such as String. Share summaries within a build and limit specialization
+per function and image. If a budget runs out, discard precision and keep
+the ordinary JS path. Avoid repeating a whole-program scan per caller.
+
+### Type assertions and recovery
+
+An [assertion](https://www.typescriptlang.org/docs/handbook/2/everyday-types.html#type-assertions)
+performs no JS conversion. In `const x = "4" as unknown as number`,
+the bytecode proves that `x + 1` produces `"41"`. Discard the conflicting
+numeric prediction. With an unknown input the decision is different.
+
+```ts
+export function run(x: unknown) {
+    return (x as number) + 1;
+}
+```
+
+Check only what the operation needs. A Number check permits unboxed
+addition. On a miss, the original `+` may concatenate, invoke coercion or
+throw. Choose a continuation based on the cost and the live state.
+
+1. **Local fallback.** Run the generic operation with the already evaluated
+   operands. Merge its result, effects and control into the native graph.
+   Keep the exception edge. A joined result may need a tagged representation.
+2. **Alternative native path.** For a longer specialized region, share a
+   wider or more general implementation when it saves repeated checks.
+   [Loop versioning](#loop-analysis-and-native-fallback) is one precedent.
+3. **Deoptimization.** When a native continuation is too costly or cannot
+   represent the live state, reconstruct it in Ignition. Resume before
+   the first pending operation, preserving completed effects exactly once.
+
+For example, if a getter produced `x`, a failed check must use that value.
+If coercion has already run, resuming at the original addition could run
+it again. Place the check before coercion or provide a later continuation.
+
+### JavaScript and complex TypeScript types
+
+**Current behavior.** `--module` accepts `.js` and `.mjs` through `allowJs`.
+The checker can infer predictions without annotations. Both frontend modes
+reject reported semantic errors in [`checkProgram`](compiler/frontend.ts).
+An unpredicted operation can still execute in a native function.
+
+**Plan.** Use the same analysis for typed and untyped inputs. In a closed
+call to `square(5)` with a known `x * x` body, the caller supplies the
+numeric fact. In `10 * 20 + x` with `x: any`, fold the multiplication
+independently of the addition. Neither use requires a declared type.
+
+For `user.id + 1`, ask the checker for the relevant property and possible
+operand kinds. A handwritten interface, a mapped type and a type inferred
+from a TypeBox schema should have equivalent opportunities. Query resolved
+properties on demand, cache results by type identity and query within the
+live program, detect cycles and bound expansion of unions and intersections.
+An opaque result loses only the affected prediction. A validator's type
+predicate is a hint. Reuse an actual runtime check only if its success
+implies the required fact and intervening effects preserve it. Runtime
+package resolution remains a [separate limitation](#checking-the-compiler-frontend).
+
+Keep strict diagnostics by default. A proposed `--allow-type-errors` mode
+would report semantic errors, drop unreliable predictions and compile
+valid emitted modules. Syntax, binding, resolution and emit failures that
+prevent faithful execution still fail the build, as do unsupported runtime
+features. Measure the cost of checking separately before considering a
+mode that skips semantic diagnostics. Neither option exists today.
+
+### Large string literal unions
+
+Consider `HugeUnion` containing every string literal from `"string1"`
+through `"string10000"`. The [frontend](compiler/frontend.ts) already
+recognizes unions of string literals as string-like for selected operations.
+The type disappears during emit. Its size alone should add no runtime
+membership test, lookup table or specialized function to the image.
+
+| Use of `x: HugeUnion` | Proposed lowering |
+| --- | --- |
+| Forward `x` unchanged | Pass the value through. No membership check. |
+| `x === "string42"` | Compare with that one string by value. Any non-string gives `false` without coercion. |
+| `x.length` | Use a string fast path for any primitive string. Preserve ordinary property access on a miss. |
+| A switch testing three literals | Dispatch on the three tested values and keep the original unmatched path. |
+| A large switch over literal cases | Consider a shared lookup table if its cost beats ordinary dispatch. Verify exact equality on a hit and preserve fallthrough and default behavior. |
+
+Even a switch covering every declared member can receive `"outside"`.
+Only a proof about the incoming values can make that path unreachable.
+Preserve the order and effects of dynamic case expressions. Restrict table
+dispatch to cases where skipping comparisons is safe.
+
+Today [`moduleQueries`](compiler/typescript.ts) caches `typeToString`
+per type within a module. Binary and comparison sites still include the
+operand descriptions in `module.ir.json`. Formatting a type once does
+not prevent repeated traversal of its members by `isString`.
+
+**Plan.** Classify a large union once per checker type and reuse the
+result across sites and modules in that program. Bound diagnostic text
+per site and avoid copying member lists. When precise alternatives are
+too expensive, retain a cheap common prediction if available or use
+generic JS. Measure member count and use count independently. A large
+type used at one comparison and a large executable switch have different
+scaling costs.
+
+### Private encodings and discriminated objects
+
+```ts
+const Literals = { one: "literal1", two: "literal2" } as const;
+type T = { kind: typeof Literals.one; value: number }
+       | { kind: typeof Literals.two };
+```
+
+**Plan.** If the producer and consumer agree on the exact possible values,
+fold a known discriminant or encode `"literal1"` and `"literal2"` as
+private integer tags `0` and `1`. A branch can select a payload at a known
+offset. The second variant lacks `value`. Preserve that distinction from
+an own property containing `undefined` when reconstructing a JS object.
+
+`as const` leaves the table mutable through aliases. For example,
+`const alias: { one: string } = Literals` permits `alias.one = "other"`.
+Prove or guard the actual reads. A layout alone cannot prove a field's
+string value. Check incoming strings by UTF-16 content, including strings
+constructed at runtime. Keep unrecognized values on an ordinary path.
+Never expose a private tag to JS. Restore the exact string on publication,
+generic use or deoptimization. Across calls, use the same encoding or
+translate it. Compare conversion costs and table size with keeping ordinary
+string references. The same analysis can track small sets of numeric
+literals, enum values, booleans, nullable references and call targets.
+
+Object unions pose a separate problem. Today `ProgramPredictions` accepts
+up to 64 layouts for a field access. Above four, all must agree on field
+offset and representation. Group compatible accesses, validate the actual
+receiver and descriptors, and fall back on unexpected layouts or writes.
+Bound work early in `typeKeys` by deduplicating with a set and stopping
+once the distinct key budget is exceeded. These layout limits have no
+bearing on the number of strings in `HugeUnion`.
+
+### Direct and indirect eval
+
+The host already checks for `ResolvePossiblyDirectEval` when deciding
+whether linked exports are stable and foreign frames can be inlined.
+Direct eval can access local bindings. Preserve those restrictions when
+dynamic scope is possible. [Indirect eval](https://tc39.es/ecma262/multipage/global-object.html#sec-performeval)
+such as `(0, eval)(code)` or `eval?.(code)` uses the intrinsic's global
+environment. Code created by `Function` also lacks the caller's lexical
+environment. Verify the actual target before relying on intrinsic behavior,
+especially in `--compat`.
+
+Treat dynamic code as an effectful call. It may throw, mutate globals or
+invoke a closure that reaches local state. Invalidate affected facts while
+retaining independent local facts. Indirect eval alone should require
+neither deoptimization nor a ban on optimizing the caller.
+
 ## Allocation across function boundaries
 
 **Planned design.** The current runtime can reconstruct several inlined
@@ -124,14 +303,34 @@ part of priority 8. The next steps, in proposed implementation order, are
 
 ### Numeric representations across calls and storage
 
+V8 stores small integers (Smis) directly in tagged values. Machine
+Int32, Uint32 and Float64 values in registers or stack slots also need
+no per-value heap allocation. Packed double arrays store their elements
+inline in the backing store. Boxing can still occur at a tagged boundary
+or in a managed object's Double field. Measure those costs separately.
+
 **Plan.** Select the representation of each argument, return and field
-independently. Keep proven numbers in Float64 across linked calls, including
-recursive edges. Keep managed references tagged and visible at safepoints.
+independently. Use Float64 as the general unboxed Number representation
+across linked calls, including recursive edges. Keep managed references
+tagged and visible at safepoints.
 Solve signatures together for mutually recursive functions. Check external
 inputs and live targets after argument evaluation. Retain the ordinary JS
 entry and use it when the private contract cannot be established.
-Use narrower integers only when every operation preserves JS rounding,
-overflow and negative zero. Preserve NaN and infinities.
+
+Select Int32 or Uint32 from ranges and uses across the whole computation.
+An integer counter in `[0, 1000]` can use Int32. An accumulator starting at zero
+and adding `0.1` should start in Float64. An integral input alone says
+little about the result of `x / 2`. Keep operations in Float64 if checking,
+converting and maintaining two paths costs more than narrowing saves.
+
+For a speculative integer addition, check exact representability of the
+inputs and detect overflow. On overflow compute the Number result from
+the original operands in Float64. Converting a wrapped sum would turn
+`2147483647 + 1` into a negative number. Prefer a native continuation
+where feasible. Preserve JS rounding at each operation, NaN, infinities
+and signed zero, including `0 * -1`. Keep explicit JS bitwise truncation
+separate. A non-number can require [generic addition](#type-assertions-and-recovery)
+with observable coercion. Widening alone cannot handle that case.
 
 Extend the equality solver with facts about possible JS values, numeric
 ranges, allocation identities and nullability. Propagate these facts to
@@ -269,6 +468,41 @@ unknown use cannot be optimized on the strength of the annotations alone.
 Getters, spreads, computed keys, duplicate names and prototype overrides
 have no fixed-layout recipe. The site binder consumes the same field order
 as the escape analysis and private call lowering.
+
+### Virtual arrays and tuples
+
+**Plan.** Extend the [virtual object recipes](compiler/virtual-objects.ts)
+to array allocations, including those in plain JavaScript. A tuple type
+predicts positions and element kinds. Derive the actual length, present
+indices, element values and nested allocation identities from the producer
+and subsequent effects. Distinguish a hole from an own `undefined` element.
+
+```ts
+function read(x: number, y: any) {
+    const t: [number, string, [{ hi: any }]] = [x, "hello", [{ hi: y }]];
+    return t[0] + t[2][0].hi;
+}
+```
+
+With only these uses, forward `x` and `y` to the original JS addition.
+Neither array nor the object needs to be allocated on that path. The
+unknown type of `y` affects addition independently. Retain any initializer
+that can throw or cause effects, even for an unread element.
+
+Start with dense literals, fixed in-bounds indices, stores and `length`.
+For `const t: [number] = [0]` followed by `t.push(1)` and `return t.length`,
+the result can be the constant `2`. First establish the original method,
+ordinary extensible receiver, writable length, valid index and absence
+of interfering inherited properties. Update the virtual length and element
+values through all aliases. Bound the virtual state for growing arrays.
+
+Use [deferred materialization](#deferred-materialization) when only one
+branch passes `t` to unknown code. Reconstruct the array and reachable
+children once, sharing identities with existing aliases. Subsequent reads
+must observe callback mutations. Preserve the same state on exceptions
+and deoptimization. Materialize before unsupported operations such as
+untracked indexing, prototype-sensitive hole reads or a custom iterator,
+or keep the original allocation if cheaper.
 
 ### Nested results
 
@@ -554,6 +788,35 @@ protocol. Evaluate pinning or non-moving spaces separately using Map-heavy
 and allocation-heavy workloads, pause time, throughput, locality, fragmentation
 and peak memory. Scalar replacement needs neither stable addresses nor a
 different collector.
+
+#### Eliminating unused built-in results
+
+**Plan.** Extend [producer-consumer fusion](#producer-consumer-fusion)
+to operations whose result is only partially observed. For example, trace
+the result of `Object.keys(obj)` to uses of its length, including through
+a local alias. Prove that no other use or live deoptimization state needs
+the result array, or provide a valid reconstruction from the original
+enumeration. Re-enumerating after a mutation can change the result.
+
+Establish the actual intrinsic and preserve evaluation of the callee and
+all arguments in order. A frozen global does not rule out a local binding
+named `Object`. In `--compat` guard the captured target or keep the call.
+Count only [enumerable own string keys](https://tc39.es/ecma262/multipage/abstract-operations.html#sec-enumerableownproperties).
+
+1. Fold the count for a virtual object with proven keys and attributes.
+2. For an eligible ordinary object, reuse the pinned V8 `ObjectKeys`
+   builtin's checks for a valid enumeration count and empty indexed
+   elements. Read the count before the builtin would allocate and copy
+   the keys. A Map alone need not describe indexed properties.
+3. Otherwise preserve the original operation, including nullish input
+   errors, primitive conversion, proxy traps and their exceptions.
+
+`Object.keys` skips ordinary property getters. `Object.values` and
+`Object.entries` read values. Even when only length survives, getters can
+throw or change the enumeration. Similarly, preserve
+callback effects, holes and species construction in `map` and `filter`,
+and iterator behavior in `Array.from(set)`. Removing a temporary result
+requires proving which effects can be omitted or keeping them in order.
 
 #### Numeric array pipelines
 
