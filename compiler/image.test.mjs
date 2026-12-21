@@ -166,6 +166,89 @@ for (const profile of [[], ["--compat"]]) {
   }
 }
 
+for (const profile of [[], ["--compat"]]) {
+  const options = ["--explain", "--no-inline", ...profile];
+  const mode = profile.length ? "compat" : "frozen";
+  test(`scalar definitions compose across calls, recursion and fusion (${mode})`, async t => {
+    const { image, diagnostics, run } = compileFixture(t, `
+      export function pick(x: number, y: number) {
+        const d = x / y;
+        return d >= 1 ? -(d ** 2) : x - y;
+      }
+      export function again(n: number, x: number): number {
+        if (n <= 0) return x;
+        return again(--n, -(x ** 2));
+      }
+      export function run(x: number, y: number) {
+        const xs = [x, y];
+        const sum = xs.map(v => -(v ** 2)).reduce((a, b) => a - b, 0);
+        return [pick(x, y), 1 / again(2, x), sum].join(",");
+      }
+    `, "--module", "run", options);
+    assert.match(diagnostics, /unboxed-call=pick f64=2 result=f64/);
+    assert.match(diagnostics, /closed-call=again functions=1 record-bytes=0/);
+    assert.equal(diagnostics.includes("collection-fusion stages=1"), !profile.length, diagnostics);
+    const reference = await import(pathToFileURL(path.join(path.dirname(image), "module.mjs")).href);
+    const inputs = ["[0,0]", "[-0,1]", "[2,2]", "[3,2]", "[1,2]", "[1e308,2]", '["4",1]', "[1,-1]"];
+    const result = run(...inputs);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, inputs.map(input => reference.run(...JSON.parse(input)) + "\n").join(""));
+    const tiers = [...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(m => m[1]);
+    assert.deepEqual(tiers, ["1", "1", "1", "1", "1", "1", "0", "0"], result.stderr);
+  });
+
+  test(`dead arithmetic still requires a proof before a private call (${mode})`, t => {
+    const { diagnostics, run } = compileFixture(t, `
+      let log = "";
+      export function first(x: number, y: number) {
+        const ignored = -(y ** 2);
+        return x === 0 ? 1 / x : x;
+      }
+      export function run(fail: boolean) {
+        const arg = { valueOf() {
+          log += "v";
+          if (fail) throw new RangeError();
+          return 4;
+        }};
+        try {
+          const value = first(-0, (log += "a", arg as unknown as number));
+          return value + "/" + log;
+        } catch (e) {
+          return (e as Error).name + "/" + log;
+        }
+      }
+    `, "--module", "run", options);
+    assert.match(diagnostics, /unboxed-call=first f64=2 result=f64/);
+    for (const [input, expected] of [["[false]", "-Infinity/av"], ["[true]", "RangeError/av"]]) {
+      const result = run(input);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, expected + "\n");
+    }
+  });
+}
+
+test("a scalar proof rejects hidden effects and unsupported helper calls", t => {
+  const { diagnostics, run } = compileFixture(t, `
+    let count = 0;
+    export function leaf(x: number) { return x % 3; }
+    export function recur(n: number, x: number): number {
+      if (n <= 0) return x;
+      return recur(n - 1, x % n);
+    }
+    export function run(x: number, y: number) {
+      const xs = [x, y];
+      const sum = xs.map(v => { ++count; return -(v ** 2); }).reduce((a, b) => a + b, 0);
+      const mod = [x, y].map((v, i) => v % (i + 3)).reduce((a, b) => a + b, 0);
+      return [sum, count, mod, leaf(xs[0]), recur(2, xs[0])].join(",");
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.doesNotMatch(diagnostics, /unboxed-call=leaf|closed-call=recur/);
+  assert.equal(diagnostics.match(/collection-fusion stages=1/g)?.length, 1, diagnostics);
+  const result = run("[5,7]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "-74,2,5,2,0\n");
+});
+
 test("a private call follows bytecode definitions through locals and erased receivers", t => {
   const { run, diagnostics } = compileFixture(t, `
     export function pack(this: void, v: number) {
@@ -1779,6 +1862,50 @@ test("private loop groups handle a partial fill and restart after the tail", t =
   assert.equal(result.stdout, "0\n0\n0\n1.5\n9\n12.5\nNaN\n");
   assert.match(result.stderr, /buffers=0 restarts=1 zeroed=56/);
 });
+
+for (const { direction, step, inputs } of [
+  {
+    direction: "ascending", step: "i < end; i++",
+    inputs: ["[7,-0,7]", "[7,0,7]", "[7,1,6.25]", "[7,1,7]", "[7,2,7]",
+      "[7,2,2]", "[7,2147483648,1]", "[7,1,8]"],
+  },
+  {
+    direction: "descending", step: "i >= end; i--",
+    inputs: ["[7,-0,0]", "[7,0,0]", "[7,6,0.25]", "[7,6,1]", "[7,5,1]",
+      "[7,2,3]", "[7,2147483648,2147483649]", "[7,7,0]"],
+  },
+]) {
+  for (const profile of [[], ["--compat"]]) {
+    const mode = profile.length ? "compat" : "frozen";
+    test(`managed and private SIMD share ${direction} trip guards (${mode})`, async t => {
+      const source = `
+        export function run(n: number, start: number, end: number) {
+          const values = new Float64Array(n);
+          for (let i = start * 1; ${step}) values[i] = 1 / i;
+          let total = 0;
+          for (let i = 0; i < n; i++) total += values[i];
+          return total;
+        }`;
+      for (const storage of ["managed", "private"]) {
+        const flag = storage === "managed" ? "--no-private-buffers" : "--private-buffers";
+        const { image, diagnostics, run } = compileFixture(t, source, "--module", "run",
+          ["--explain", flag, ...profile]);
+        assert.ok(diagnostics.includes(storage + "-loop lanes=2 simd=f64x2"), diagnostics);
+        const reference = await import(pathToFileURL(path.join(path.dirname(image), "module.mjs")).href);
+        const result = run(...inputs);
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stdout, inputs.map(input => reference.run(...JSON.parse(input)) + "\n").join(""));
+        const tiers = [...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(m => m[1]);
+        assert.deepEqual(tiers, ["1", "1", "1", "1", "1", "1", "1", "0"], result.stderr);
+        if (storage === "private") {
+          assert.match(result.stderr, /buffers=0 restarts=1/);
+        } else {
+          assert.doesNotMatch(result.stderr, /restarts=1/);
+        }
+      }
+    });
+  }
+}
 
 test("packed private updates preserve signed zero and separate rounding", t => {
   const { diagnostics, run } = privateFixture(t, `

@@ -318,7 +318,7 @@ index 93f22899..3e5f7913 100644
        int const num_gp_parameters = ParamField::decode(param_counts);
        int const num_fp_parameters = FPParamField::decode(param_counts);
 diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
-index 2e589c6d..8d132858 100644
+index 2e589c6d..e41142cc 100644
 --- a/src/compiler/bytecode-graph-builder.cc
 +++ b/src/compiler/bytecode-graph-builder.cc
 @@ -5,7 +5,10 @@
@@ -386,7 +386,7 @@ index 2e589c6d..8d132858 100644
  
    // Generator merge environments are snapshots of the current resume
    // environment, tracing back through loop headers to the resume switch of a
-@@ -542,6 +564,144 @@ class BytecodeGraphBuilder {
+@@ -542,6 +564,146 @@ class BytecodeGraphBuilder {
  
    ObserveNodeInfo const observe_node_info_;
  
@@ -403,6 +403,8 @@ index 2e589c6d..8d132858 100644
 +    Node* storage = nullptr;
 +    const Operator* store = nullptr;
 +  };
++  void GuardScalarInputs(const TurbolightSites::ScalarCall& plan,
++                         std::vector<Node*>& inputs);
 +  Node* ReadArgumentPath(const TurbolightSites& sites, Node* root,
 +                         const std::vector<std::string>& path, PathAccess& access);
 +  Node* BuildAggregateResult(
@@ -531,7 +533,7 @@ index 2e589c6d..8d132858 100644
    static constexpr int kBinaryOperationHintIndex = 1;
    static constexpr int kCompareOperationHintIndex = 1;
    static constexpr int kCountOperationHintIndex = 0;
-@@ -602,6 +762,11 @@ class BytecodeGraphBuilder::Environment : public ZoneObject {
+@@ -602,6 +764,11 @@ class BytecodeGraphBuilder::Environment : public ZoneObject {
    void SetContext(Node* new_context) { context_ = new_context; }
  
    Environment* Copy();
@@ -543,7 +545,7 @@ index 2e589c6d..8d132858 100644
    void Merge(Environment* other, const BytecodeLivenessState* liveness);
  
    void FillWithOsrValues();
-@@ -1098,6 +1263,7 @@ BytecodeGraphBuilder::BytecodeGraphBuilder(
+@@ -1098,6 +1265,7 @@ BytecodeGraphBuilder::BytecodeGraphBuilder(
        skip_first_stack_and_tierup_check_(
            flags & BytecodeGraphBuilderFlag::kSkipFirstStackAndTierupCheck),
        merge_environments_(local_zone),
@@ -551,7 +553,7 @@ index 2e589c6d..8d132858 100644
        generator_merge_environments_(local_zone),
        cached_parameters_(local_zone),
        exception_handlers_(local_zone),
-@@ -1482,17 +1648,42 @@ void BytecodeGraphBuilder::VisitSingleBytecode() {
+@@ -1482,17 +1650,42 @@ void BytecodeGraphBuilder::VisitSingleBytecode() {
              current_offset);
    SwitchToMergeEnvironment(current_offset);
  
@@ -597,7 +599,7 @@ index 2e589c6d..8d132858 100644
    }
  }
  
-@@ -1521,6 +1712,84 @@ void BytecodeGraphBuilder::VisitBytecodes() {
+@@ -1521,6 +1714,82 @@ void BytecodeGraphBuilder::VisitBytecodes() {
      AdvanceToOsrEntryAndPeelLoops();
    } else {
      BuildFunctionEntryStackCheck();
@@ -630,9 +632,9 @@ index 2e589c6d..8d132858 100644
 +      const auto& plan = *sites->closed_entry;
 +      std::vector<Node*> inputs{jsgraph()->UndefinedConstant()};
 +      for (int i = 0; i < plan.arity; ++i) {
-+        inputs.push_back(NewNode(simplified()->CheckNumber(FeedbackSource()),
-+                                 GetParameter(i + 1)));
++        inputs.push_back(GetParameter(i + 1));
 +      }
++      GuardScalarInputs(plan, inputs);
 +      auto* desc = plan.Descriptor(graph_zone());
 +      DCHECK_EQ(desc->ParameterSlotCount(), 0);
 +      DCHECK_EQ(desc->ReturnSlotCount(), 0);
@@ -667,11 +669,9 @@ index 2e589c6d..8d132858 100644
 +        PrepareEagerCheckpoint();
 +        std::vector<Node*> inputs(plan.arity + 1);
 +        for (int i = 0; i < plan.arity; ++i) {
-+          Node* value = GetParameter(i + 1);
-+          inputs[i + 1] = plan.inputs[i] == 'D'
-+              ? NewNode(simplified()->CheckNumber(FeedbackSource()), value)
-+              : value;
++          inputs[i + 1] = GetParameter(i + 1);
 +        }
++        GuardScalarInputs(plan, inputs);
 +        environment()->BindAccumulator(BuildAggregateResult(
 +            nullptr, plan.tree.back().map, plan, inputs));
 +        BuildReturn(bytecode_analysis().GetInLivenessFor(
@@ -943,7 +943,7 @@ index 2e589c6d..8d132858 100644
    static_assert(JSCreateLiteralObjectNode::FeedbackVectorIndex() == 0);
    const Operator* op = javascript()->CreateLiteralObject(
        constant_properties, pair, literal_flags, number_of_properties);
-@@ -2640,6 +3062,376 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
+@@ -2640,6 +3062,361 @@ Node* const* BytecodeGraphBuilder::GetCallArgumentsFromRegisters(
    return all;
  }
  
@@ -989,6 +989,20 @@ index 2e589c6d..8d132858 100644
 +    }
 +  }
 +  return result;
++}
++
++// Called at the original call or function-entry checkpoint. Guard the full
++// public signature before dropping dead inputs, boxing results or committing
++// stores. Tagged transport does not discharge a Number requirement.
++void BytecodeGraphBuilder::GuardScalarInputs(
++    const TurbolightSites::ScalarCall& plan, std::vector<Node*>& inputs) {
++  DCHECK_EQ(inputs.size(), plan.inputs.size() + 1);
++  for (int i = 0; i < plan.arity; ++i) {
++    if (ScalarInputKind(plan.inputs[i]) == ScalarKind::kNumber) {
++      inputs[i + 1] = NewNode(simplified()->CheckNumber(FeedbackSource()),
++                              inputs[i + 1]);
++    }
++  }
 +}
 +
 +// Follow predictions only through known allocations. Recheck each map and
@@ -1100,34 +1114,9 @@ index 2e589c6d..8d132858 100644
 +  // nodes disappear with dead fields unless a frame state or escape needs
 +  // them. Never substitute dummy values in a deoptimization recipe.
 +  if (!call || !plan.demand.empty()) {
-+    using Value = TurbolightSites::LeafValue;
 +    auto used = plan.Needed(!call);
-+    std::vector<Node*> nodes(plan.values.size());
-+    for (size_t i = 0; i < nodes.size(); ++i) {
-+      if (!used[i]) continue;
-+      const auto& v = plan.values[i];
-+      switch (v.kind) {
-+        case Value::kInput:
-+          nodes[i] = inputs[1 + v.x];
-+          break;
-+        case Value::kConstant:
-+          nodes[i] = jsgraph()->ConstantNoHole(v.constant);
-+          break;
-+        case Value::kSqrt:
-+          nodes[i] = NewNode(simplified()->NumberSqrt(), nodes[v.x]);
-+          break;
-+        case Value::kSelect: {
-+          Node* test = NewNode(simplified()->NumberLessThan(), nodes[v.x], nodes[v.y]);
-+          nodes[i] = NewNode(common()->Select(MachineRepresentation::kTagged),
-+                             test, nodes[v.yes], nodes[v.no]);
-+          break;
-+        }
-+        case Value::kBinary:
-+          nodes[i] = NewNode(PureNumberOperator(simplified(), v.binary),
-+                             nodes[v.x], nodes[v.y]);
-+          break;
-+      }
-+    }
++    auto nodes = BindScalarExpression(jsgraph(), plan.expression,
++                                      inputs.data() + 1, &used);
 +    for (int i = 0; i < count; ++i) {
 +      if (!values[i]) values[i] = nodes[plan.roots[i]];
 +    }
@@ -1233,11 +1222,7 @@ index 2e589c6d..8d132858 100644
 +  if (plan->code.empty()) return false;
 +  inputs[0] = jsgraph()->UndefinedConstant();
 +  CallDescriptor* desc = plan->Descriptor(graph_zone());
-+  for (int i = 0; i < plan->arity; ++i) {
-+    if (plan->inputs[i] == 'D') {
-+      inputs[i + 1] = NewNode(simplified()->CheckNumber(FeedbackSource()), inputs[i + 1]);
-+    }
-+  }
++  GuardScalarInputs(*plan, inputs);
 +  if (plan->tagged_numbers) {
 +    // Allocate before the private call, where V8 can record a safepoint.
 +    // The box is unreachable by JS until the non-throwing leaf returns.
@@ -1320,7 +1305,7 @@ index 2e589c6d..8d132858 100644
  void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
                                       Node* const* args, size_t arg_count,
                                       FeedbackSource feedback) {
-@@ -2652,13 +3444,180 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
+@@ -2652,13 +3429,180 @@ void BytecodeGraphBuilder::BuildCall(ConvertReceiverMode receiver_mode,
    SpeculationMode speculation_mode = GetSpeculationMode(feedback);
    CallFeedbackRelation call_feedback_relation =
        ComputeCallFeedbackRelation(feedback);
@@ -1502,7 +1487,7 @@ index 2e589c6d..8d132858 100644
  }
  
  Node* const* BytecodeGraphBuilder::ProcessCallVarArgs(
-@@ -3232,37 +4191,42 @@ CallFeedbackRelation BytecodeGraphBuilder::ComputeCallFeedbackRelation(
+@@ -3232,37 +4176,42 @@ CallFeedbackRelation BytecodeGraphBuilder::ComputeCallFeedbackRelation(
  }
  
  void BytecodeGraphBuilder::VisitBitwiseNot() {
@@ -1555,7 +1540,7 @@ index 2e589c6d..8d132858 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->Add(hint));
  }
  
-@@ -3289,79 +4253,90 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
+@@ -3289,79 +4238,90 @@ void BytecodeGraphBuilder::VisitAdd_StringConstant_Internalize() {
  }
  
  void BytecodeGraphBuilder::VisitSub() {
@@ -1668,7 +1653,7 @@ index 2e589c6d..8d132858 100644
    BuildBinaryOpWithEmbeddedFeedback(javascript()->ShiftRightLogical(hint));
  }
  
-@@ -3389,86 +4364,98 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
+@@ -3389,86 +4349,98 @@ void BytecodeGraphBuilder::BuildBinarySmiOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitAddSmi() {
@@ -1791,7 +1776,7 @@ index 2e589c6d..8d132858 100644
    BuildBinarySmiOpWithEmbeddedFeedback(javascript()->ShiftRightLogical(hint));
  }
  
-@@ -3599,45 +4586,51 @@ void BytecodeGraphBuilder::BuildCompareOpWithEmbeddedFeedback(
+@@ -3599,45 +4571,51 @@ void BytecodeGraphBuilder::BuildCompareOpWithEmbeddedFeedback(
  }
  
  void BytecodeGraphBuilder::VisitTestEqual() {
@@ -1855,7 +1840,7 @@ index 2e589c6d..8d132858 100644
    BuildCompareOpWithEmbeddedFeedback(
        javascript()->GreaterThanOrEqual(type_hint));
  }
-@@ -4035,6 +5028,39 @@ void BytecodeGraphBuilder::VisitGetIterator() {
+@@ -4035,6 +5013,39 @@ void BytecodeGraphBuilder::VisitGetIterator() {
    PrepareEagerCheckpoint();
    Node* receiver =
        environment()->LookupRegister(bytecode_iterator().GetRegisterOperand(0));
@@ -1895,7 +1880,7 @@ index 2e589c6d..8d132858 100644
    FeedbackSource load_feedback = CreateFeedbackSourceForOperand(1);
    FeedbackSource call_feedback = CreateFeedbackSourceForOperand(2);
    const Operator* op = javascript()->GetIterator(load_feedback, call_feedback);
-@@ -4225,8 +5251,9 @@ void BytecodeGraphBuilder::VisitIllegal() {
+@@ -4225,8 +5236,9 @@ void BytecodeGraphBuilder::VisitIllegal() {
  }
  
  void BytecodeGraphBuilder::SwitchToMergeEnvironment(int current_offset) {
@@ -1907,7 +1892,7 @@ index 2e589c6d..8d132858 100644
      mark_as_needing_eager_checkpoint(true);
      if (environment() != nullptr) {
        it->second->Merge(environment(),
-@@ -4290,7 +5317,8 @@ void BytecodeGraphBuilder::MergeIntoSuccessorEnvironment(int target_offset) {
+@@ -4290,7 +5302,8 @@ void BytecodeGraphBuilder::MergeIntoSuccessorEnvironment(int target_offset) {
      PrepareEagerCheckpoint();
    }
    BuildLoopExitsForBranch(target_offset);
@@ -2930,7 +2915,7 @@ index dac06ff4..9e15426c 100644
                     IndirectHandle<String>::equal_to>
        created_strings_;
 diff --git a/src/compiler/pipeline.cc b/src/compiler/pipeline.cc
-index 9c2d3510..254af373 100644
+index 9c2d3510..30eeb00f 100644
 --- a/src/compiler/pipeline.cc
 +++ b/src/compiler/pipeline.cc
 @@ -3,6 +3,11 @@
@@ -3134,7 +3119,7 @@ index 9c2d3510..254af373 100644
      return ReturnType{};
    }
  
-@@ -3407,6 +3506,159 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
+@@ -3407,6 +3506,168 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
  
  }  // namespace
  
@@ -3145,16 +3130,18 @@ index 9c2d3510..254af373 100644
 +  // stack areas are consecutive, separated by the usual argument padding.
 +  int fp = 0, gp = 0, slot = 0;
 +  auto location = [&](char rep) {
++    bool fp_value =
++        !tagged_numbers && ScalarInputKind(rep) == ScalarKind::kNumber;
 +    constexpr Register regs[] = {rax, rdx, rcx, r8};
-+    auto type = rep == 'D' ? MachineType::Float64() : MachineType::AnyTagged();
-+    if (rep == 'D' && fp < 8) return LinkageLocation::ForRegister(fp++, type);
-+    if (rep == 'T' && gp < 4) {
++    auto type = fp_value ? MachineType::Float64() : MachineType::AnyTagged();
++    if (fp_value && fp < 8) return LinkageLocation::ForRegister(fp++, type);
++    if (!fp_value && gp < 4) {
 +      return LinkageLocation::ForRegister(regs[gp++].code(), type);
 +    }
 +    return LinkageLocation::ForCallerFrameSlot(-(++slot), type);
 +  };
 +  for (int i = 0; i < parameters(); ++i) {
-+    sig.AddParam(location(tagged_numbers ? 'T' : inputs[demand.empty() ? i : arguments[i]]));
++    sig.AddParam(location(inputs[demand.empty() ? i : arguments[i]]));
 +  }
 +  if (tagged_numbers) sig.AddParam(location('T'));
 +  int params = slot;
@@ -3162,7 +3149,7 @@ index 9c2d3510..254af373 100644
 +  slot = base;
 +  fp = gp = 0;
 +  for (int i = 0; i < fields(); ++i) {
-+    if (live(i)) sig.AddReturn(location(tagged_numbers ? 'T' : outputs[i]));
++    if (live(i)) sig.AddReturn(location(outputs[i]));
 +  }
 +  return zone->New<CallDescriptor>(
 +      CallDescriptor::kCallCodeObject, kInvalidEntrypointTag,
@@ -3179,6 +3166,8 @@ index 9c2d3510..254af373 100644
 +  Zone zone(isolate->allocator(), ZONE_NAME);
 +  TFGraph graph(&zone);
 +  std::vector<int> parameter(arity, -1);
++  using LeafValue = ScalarExpression::Value;
++  const auto& values = expression.values;
 +  auto used = Needed(true);
 +  if (!demand.empty()) {
 +    result_count = static_cast<int>(std::count(demand.begin(), demand.end(), '1'));
@@ -3238,24 +3227,29 @@ index 9c2d3510..254af373 100644
 +        break;
 +      case LeafValue::kSelect: {
 +        RawMachineLabel yes, no, join;
-+        m.Branch(m.Float64LessThan(nodes[v.x], nodes[v.y]), &yes, &no);
++        m.Branch(nodes[v.x], &yes, &no);
 +        m.Bind(&yes);
 +        m.Goto(&join);
 +        m.Bind(&no);
 +        m.Goto(&join);
 +        m.Bind(&join);
-+        nodes[i] = m.Phi(MachineRepresentation::kFloat64, nodes[v.yes], nodes[v.no]);
++        nodes[i] = m.Phi(MachineRepresentation::kFloat64, nodes[v.y], nodes[v.z]);
 +        break;
 +      }
 +      case LeafValue::kBinary: {
 +        auto* x = nodes[v.x];
 +        auto* y = nodes[v.y];
 +        switch (v.binary) {
-+          case NumericBinary::kAdd: nodes[i] = m.Float64Add(x, y); break;
-+          case NumericBinary::kSub: nodes[i] = m.Float64Sub(x, y); break;
-+          case NumericBinary::kMul: nodes[i] = m.Float64Mul(x, y); break;
-+          case NumericBinary::kDiv: nodes[i] = m.Float64Div(x, y); break;
-+          default: UNREACHABLE();
++#define LOWER_BINARY(name, simplified) \
++          case NumericBinary::k##name: nodes[i] = m.Float64##name(x, y); break;
++          TURBOLIGHT_FLOAT_BINOPS(LOWER_BINARY)
++#undef LOWER_BINARY
++          case NumericBinary::kLess: nodes[i] = m.Float64LessThan(x, y); break;
++          case NumericBinary::kLessEqual:
++            nodes[i] = m.Float64LessThanOrEqual(x, y);
++            break;
++          case NumericBinary::kEqual: nodes[i] = m.Float64Equal(x, y); break;
++          case NumericBinary::kMod: UNREACHABLE();
 +        }
 +        break;
 +      }
@@ -3294,7 +3288,7 @@ index 9c2d3510..254af373 100644
  // static
  MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
      OptimizedCompilationInfo* info, Isolate* isolate,
-@@ -3415,7 +3667,7 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
+@@ -3415,7 +3676,7 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
  #if V8_ENABLE_WEBASSEMBLY
    DCHECK(!info->IsWasm() && !info->IsWasmBuiltin());
  #endif
@@ -3303,7 +3297,7 @@ index 9c2d3510..254af373 100644
        info, isolate, call_descriptor, graph, options, schedule,
        [](turboshaft::Pipeline& turboshaft_pipeline, turboshaft::PipelineData&) {
          return turboshaft_pipeline.FinalizeCode();
-@@ -3430,7 +3682,7 @@ wasm::WasmCompilationResult Pipeline::GenerateWasmCodeForTesting(
+@@ -3430,7 +3691,7 @@ wasm::WasmCompilationResult Pipeline::GenerateWasmCodeForTesting(
      Schedule* schedule) {
    DCHECK(info->IsWasm());
    options.is_wasm = true;
@@ -4512,10 +4506,10 @@ index 00000000..1f054c45
 +#endif
 diff --git a/src/compiler/turbolight-buffers.h b/src/compiler/turbolight-buffers.h
 new file mode 100644
-index 00000000..664e0991
+index 00000000..86671a62
 --- /dev/null
 +++ b/src/compiler/turbolight-buffers.h
-@@ -0,0 +1,364 @@
+@@ -0,0 +1,396 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_BUFFERS_H_
 +#define V8_COMPILER_TURBOLIGHT_BUFFERS_H_
 +
@@ -4524,9 +4518,53 @@ index 00000000..664e0991
 +#include <vector>
 +
 +#include "src/compiler/access-builder.h"
++#include "src/compiler/turbolight-scalar.h"
 +#include "src/compiler/turboshaft/use-map.h"
 +
 +namespace v8::internal::compiler::turboshaft {
++
++// Only these arithmetic operations can be repeated in a private region
++// and projected lane by lane by the packed backend.
++inline bool SupportsTurbolightArithmetic(FloatBinopOp::Kind kind) {
++  switch (kind) {
++#define ACCEPT_OP(name, simplified) case FloatBinopOp::Kind::k##name:
++    TURBOLIGHT_FLOAT_BINOPS(ACCEPT_OP)
++#undef ACCEPT_OP
++      return true;
++    default:
++      return false;
++  }
++}
++
++// A typed access records its storage identity separately from its view.
++// The retain operand alone need not be a JSTypedArray. Prove provenance
++// before inspecting metadata or replacing the pointers with private spans.
++struct TurbolightAccess {
++  OpIndex operation;
++  OpIndex view;
++  OpIndex base;
++  OpIndex external;
++  OpIndex index;  // Canonical induction variable or checked affine term.
++  ExternalArrayType type;
++  bool write;
++  int width = ElementSizeInBytes(
++      AccessBuilder::ForTypedArrayElement(type, true).machine_type.representation());
++
++  static bool Field(const Graph& graph, OpIndex value, OpIndex object,
++                    int offset) {
++    auto* load = graph.Get(value).TryCast<LoadOp>();
++    return load && load->kind.tagged_base && load->base() == object &&
++           !load->index().valid() && load->offset == offset;
++  }
++
++  static bool HasViewPointers(const Graph& graph, OpIndex view, OpIndex base,
++                              OpIndex external) {
++    return Field(graph, base, view,
++                 AccessBuilder::ForJSTypedArrayBasePointer().offset) &&
++           Field(graph, external, view,
++                 AccessBuilder::ForJSTypedArrayExternalPointer().offset);
++  }
++};
 +
 +struct TurbolightBufferCandidate {
 +  OpIndex view;
@@ -4559,20 +4597,11 @@ index 00000000..664e0991
 +    }
 +  }
 +
-+  static bool Field(const Graph& graph, OpIndex value, OpIndex object,
-+                    int offset) {
-+    auto* load = graph.Get(value).TryCast<LoadOp>();
-+    return load && load->kind.tagged_base && load->base() == object &&
-+           !load->index().valid() && load->offset == offset;
-+  }
-+
 +  template <typename Access>
 +  bool Matches(const Graph& graph, const Access& access) const {
 +    return access.buffer() == view && access.array_type == type &&
-+           Field(graph, access.base(), view,
-+                 AccessBuilder::ForJSTypedArrayBasePointer().offset) &&
-+           Field(graph, access.external(), view,
-+                 AccessBuilder::ForJSTypedArrayExternalPointer().offset);
++           TurbolightAccess::HasViewPointers(graph, view, access.base(),
++                                              access.external());
 +  }
 +
 +  bool PointerUses(const Graph& graph, const UseMap& uses, OpIndex pointer,
@@ -4614,12 +4643,12 @@ index 00000000..664e0991
 +      } else if (auto* size = op.TryCast<TypedArrayLengthOp>()) {
 +        if (size->elements_kind != kind) rejection = "length";
 +      } else if (op.Is<LoadOp>()) {
-+        if (Field(graph, user, view,
-+                  AccessBuilder::ForJSTypedArrayByteLength().offset)) continue;
-+        bool external = Field(graph, user, view,
-+                              AccessBuilder::ForJSTypedArrayExternalPointer().offset);
-+        if ((!external && !Field(graph, user, view,
-+                                AccessBuilder::ForJSTypedArrayBasePointer().offset)) ||
++        auto field = [&](int offset) {
++          return TurbolightAccess::Field(graph, user, view, offset);
++        };
++        if (field(AccessBuilder::ForJSTypedArrayByteLength().offset)) continue;
++        bool external = field(AccessBuilder::ForJSTypedArrayExternalPointer().offset);
++        if ((!external && !field(AccessBuilder::ForJSTypedArrayBasePointer().offset)) ||
 +            !PointerUses(graph, uses, user, external)) rejection = "metadata";
 +      } else if (auto* load = op.TryCast<LoadTypedElementOp>()) {
 +        if (!Matches(graph, *load)) rejection = "element";
@@ -4774,13 +4803,10 @@ index 00000000..664e0991
 +            }
 +            break;
 +          }
-+          case Opcode::kFloatBinop: {
-+            using Kind = FloatBinopOp::Kind;
-+            auto kind = op.Cast<FloatBinopOp>().kind;
-+            if (kind != Kind::kAdd && kind != Kind::kSub && kind != Kind::kMul &&
-+                kind != Kind::kDiv) return "arithmetic";
++          case Opcode::kFloatBinop:
++            if (!SupportsTurbolightArithmetic(op.Cast<FloatBinopOp>().kind))
++              return "arithmetic";
 +            break;
-+          }
 +          case Opcode::kWordBinopDeoptOnOverflow: {
 +            using Checked = WordBinopDeoptOnOverflowOp;
 +            const auto& checked = op.Cast<Checked>();
@@ -4882,10 +4908,10 @@ index 00000000..664e0991
 +#endif
 diff --git a/src/compiler/turbolight-closed.h b/src/compiler/turbolight-closed.h
 new file mode 100644
-index 00000000..486a8828
+index 00000000..fd81dbef
 --- /dev/null
 +++ b/src/compiler/turbolight-closed.h
-@@ -0,0 +1,541 @@
+@@ -0,0 +1,527 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -5033,32 +5059,32 @@ index 00000000..486a8828
 +        target = -1;
 +      }
 +      BC bc = it.current_bytecode();
-+      if (interpreter::Bytecodes::IsAnyStar(bc)) {
-+        regs[it.GetStarTargetRegister().index()] = acc;
-+        continue;
-+      }
-+      auto instruction = NumericInstruction::Decode(bc);
-+      if (instruction || bc == BC::kJumpIfNotNull) {
-+        if (!instruction) {
-+          Link(acc, kReference);
-+          emit(IfNonNull, acc);
-+        } else {
-+          NumericBinary binary = instruction->op;
-+          if (binary == NumericBinary::kMod || binary == NumericBinary::kLessEqual)
-+            return false;
-+          auto [left, right] = instruction->Operands(it, acc, reg, constant);
-+          Link(left, kNumber);
-+          Link(right, kNumber);
-+          if (NumberResult(binary) == ScalarRep::kNumber) {
-+            acc = emit(Arithmetic, left, right, static_cast<uint64_t>(binary));
-+            Link(acc, kNumber);
-+            continue;
-+          }
-+          emit(Unless, left, right, static_cast<uint64_t>(binary));
++      bool comparison = false;
++      auto step = VisitScalarBytecode(
++          it, isolate, ScalarTarget::kNoCalls, regs, acc, reg, constant,
++          [&](int id) {
++            Link(id, kNumber);
++            return valid_;
++          },
++          [&](NumericBinary op, int left, int right) {
++            comparison = NumberResult(op) == ScalarKind::kBoolean;
++            int id = emit(comparison ? Unless : Arithmetic, left, right,
++                          static_cast<uint64_t>(op));
++            if (!comparison) Link(id, kNumber);
++            return id;
++          });
++      if (step == ScalarStep::kReject) return false;
++      if (step == ScalarStep::kHandled && !comparison) continue;
++      if (comparison || bc == BC::kJumpIfNotNull) {
++        if (comparison) {
++          // A Boolean is only live as the immediately following branch.
 +          it.Advance();
 +          if (it.done() || it.current_bytecode() != BC::kJumpIfFalse)
 +            return false;
 +          acc = -1;
++        } else {
++          Link(acc, kReference);
++          emit(IfNonNull, acc);
 +        }
 +        if (target >= 0 || !pending.empty()) return false;
 +        target = it.GetJumpTargetOffset();
@@ -5067,27 +5093,9 @@ index 00000000..486a8828
 +        continue;
 +      }
 +      switch (bc) {
-+        case BC::kLdar:
-+          acc = reg(0);
-+          break;
-+        case BC::kMov:
-+          regs[it.GetRegisterOperand(1).index()] = reg(0);
-+          break;
-+        case BC::kLdaZero:
-+          acc = constant(0);
-+          break;
-+        case BC::kLdaSmi:
-+          acc = constant(it.GetImmediateOperand(0));
-+          break;
 +        case BC::kLdaNull:
 +          acc = constant(0, kReference);
 +          break;
-+        case BC::kLdaConstant: {
-+          auto value = it.GetConstantForOperand(0, isolate);
-+          if (!IsNumber(*value)) return false;
-+          acc = constant(Object::NumberValue(*value));
-+          break;
-+        }
 +        case BC::kLdaModuleVariable: {
 +          if (it.GetUnsignedImmediateOperand(1)) return false;
 +          int cell = it.GetImmediateOperand(0);
@@ -5314,8 +5322,12 @@ index 00000000..486a8828
 +            a.movsd(xmm0, slot(op.x));
 +            a.ucomisd(xmm0, slot(op.y));
 +            a.j(parity_even, &next);
-+            a.j(op.binary() == NumericBinary::kEqual ? not_equal : above_equal,
-+                &next);
++            switch (op.binary()) {
++              case NumericBinary::kLess: a.j(above_equal, &next); break;
++              case NumericBinary::kLessEqual: a.j(above, &next); break;
++              case NumericBinary::kEqual: a.j(not_equal, &next); break;
++              default: UNREACHABLE();
++            }
 +            break;
 +          case IfNonNull:
 +            a.cmpl(slot(op.x), Immediate(0));
@@ -5429,10 +5441,10 @@ index 00000000..486a8828
 +#endif  // V8_COMPILER_TURBOLIGHT_CLOSED_H_
 diff --git a/src/compiler/turbolight-collection-fusion.h b/src/compiler/turbolight-collection-fusion.h
 new file mode 100644
-index 00000000..5b867bf0
+index 00000000..64832f47
 --- /dev/null
 +++ b/src/compiler/turbolight-collection-fusion.h
-@@ -0,0 +1,592 @@
+@@ -0,0 +1,533 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -5537,32 +5549,12 @@ index 00000000..5b867bf0
 +  // pure TurboFan operators over numeric inputs. Delay creating graph nodes
 +  // until the entire region is legal. No JSCall or lazy exit in the loop.
 +  struct Expression {
-+    struct Operation {
-+      const Operator* op;
-+      int left, right;
-+      ScalarRep rep;
-+    };
-+    std::vector<Operation> operations;
++    ScalarExpression code;
 +    int result = -1;
 +
-+    ScalarRep Rep(int slot) const {
-+      if (slot < 0) return ScalarRep::kTagged;
-+      return slot < 2 ? ScalarRep::kNumber : operations[slot - 2].rep;
-+    }
-+
-+    int Add(const Operator* op, int left = -1, int right = -1,
-+            ScalarRep rep = ScalarRep::kNumber) {
-+      operations.push_back({op, left, right, rep});
-+      return static_cast<int>(operations.size()) + 1;
-+    }
-+    Node* Bind(TFGraph* graph, Node* a, Node* b) const {
-+      std::vector<Node*> values{a, b};
-+      for (auto [op, left, right, rep] : operations) {
-+        values.push_back(left < 0
-+                             ? graph->NewNode(op)
-+                             : graph->NewNode(op, values[left], values[right]));
-+      }
-+      return values[result];
++    Node* Bind(JSGraph* jsgraph, Node* a, Node* b) const {
++      Node* inputs[] = {a, b};
++      return BindScalarExpression(jsgraph, code, inputs)[result];
 +    }
 +  };
 +
@@ -5583,70 +5575,31 @@ index 00000000..5b867bf0
 +    using BC = interpreter::Bytecode;
 +    interpreter::BytecodeArrayIterator it(code.object());
 +    Expression expr;
-+    auto* ops = jsgraph_->simplified();
-+    auto constant = [&](double value) {
-+      return expr.Add(jsgraph_->common()->NumberConstant(value));
-+    };
 +    std::unordered_map<int, int> regs;
 +    int arity = code.parameter_count_without_receiver();
-+    if (arity > 0) regs[it.GetParameter(0).index()] = 0;
-+    if (allow_second && arity > 1) regs[it.GetParameter(1).index()] = 1;
++    for (int i = 0; i < arity && (i == 0 || allow_second); ++i) {
++      regs[it.GetParameter(i).index()] =
++          expr.code.Input(i, ScalarKind::kNumber);
++    }
 +    auto reg = [&](int operand) {
 +      auto pos = regs.find(it.GetRegisterOperand(operand).index());
 +      return pos == regs.end() ? -1 : pos->second;
 +    };
 +    int acc = -1;
 +    for (; !it.done(); it.Advance()) {
-+      BC bc = it.current_bytecode();
-+      if (bc == BC::kReturn) {
-+        if (acc < 0 || (!predicate && expr.Rep(acc) != ScalarRep::kNumber))
-+          return {};
++      if (it.current_bytecode() == BC::kReturn) {
++        if (acc < 0 || (!predicate && !expr.code.IsNumber(acc))) return {};
 +        expr.result = acc;
 +        return expr;
 +      }
-+      if (interpreter::Bytecodes::IsAnyStar(bc)) {
-+        regs[it.GetStarTargetRegister().index()] = acc;
-+        continue;
-+      }
-+      switch (bc) {
-+        case BC::kLdar:
-+          acc = reg(0);
-+          break;
-+        case BC::kMov:
-+          regs[it.GetRegisterOperand(1).index()] = reg(0);
-+          break;
-+        case BC::kLdaZero:
-+          acc = constant(0);
-+          break;
-+        case BC::kLdaSmi:
-+          acc = constant(it.GetImmediateOperand(0));
-+          break;
-+        case BC::kLdaConstant: {
-+          auto value = it.GetConstantForOperand(0, broker_->isolate());
-+          if (!IsNumber(*value)) return {};
-+          acc = constant(Object::NumberValue(*value));
-+          break;
-+        }
-+        case BC::kToNumber:
-+          if (expr.Rep(acc) != ScalarRep::kNumber) return {};
-+          break;
-+        case BC::kNegate:
-+          if (expr.Rep(acc) != ScalarRep::kNumber) return {};
-+          acc = expr.Add(PureNumberOperator(ops, NumericBinary::kMul), acc,
-+                         constant(-1));
-+          break;
-+        default: {
-+          auto instruction = NumericInstruction::Decode(bc);
-+          if (!instruction) return {};
-+          auto [left, right] = instruction->Operands(it, acc, reg, constant);
-+          auto rep = PureBinaryResult(instruction->op, expr.Rep(left),
-+                                      expr.Rep(right));
-+          if (!rep) return {};
-+          acc = expr.Add(PureNumberOperator(ops, instruction->op), left, right,
-+                         *rep);
-+          break;
-+        }
-+      }
++      auto step = VisitScalarBytecode(
++          it, broker_->isolate(), ScalarTarget::kSimplified, regs, acc, reg,
++          [&](double n) { return expr.code.Constant(n); },
++          [&](int id) { return expr.code.IsNumber(id); },
++          [&](NumericBinary op, int a, int b) {
++            return expr.code.Binary(op, a, b);
++          });
++      if (step != ScalarStep::kHandled) return {};
 +    }
 +    return {};
 +  }
@@ -5936,7 +5889,7 @@ index 00000000..5b867bf0
 +    }
 +
 +    for (const auto& s : stages) {
-+      Node* res = s.expression.Bind(graph, val, cur_idx);
++      Node* res = s.expression.Bind(jsgraph_, val, cur_idx);
 +      if (s.kind == Builtin::kArrayFilter) {
 +        Node* truthy = graph->NewNode(simplified->ToBoolean(), res);
 +        Node* fbranch = graph->NewNode(common->Branch(), truthy, body_ctrl);
@@ -5956,7 +5909,7 @@ index 00000000..5b867bf0
 +      }
 +    }
 +
-+    cur_acc = reducer->Bind(graph, cur_acc, val);
++    cur_acc = reducer->Bind(jsgraph_, cur_acc, val);
 +
 +    Node* latch_ctrl = body_ctrl;
 +    Node* latch_eff = body_eff;
@@ -6027,10 +5980,10 @@ index 00000000..5b867bf0
 +#endif  // V8_COMPILER_TURBOLIGHT_COLLECTION_FUSION_H_
 diff --git a/src/compiler/turbolight-dependencies.h b/src/compiler/turbolight-dependencies.h
 new file mode 100644
-index 00000000..0f80a786
+index 00000000..fd8d7b93
 --- /dev/null
 +++ b/src/compiler/turbolight-dependencies.h
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,130 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_DEPENDENCIES_H_
 +#define V8_COMPILER_TURBOLIGHT_DEPENDENCIES_H_
 +
@@ -6040,21 +5993,16 @@ index 00000000..0f80a786
 +    int32_t scale;
 +    int32_t offset;
 +  };
-+  struct Access {
-+    OpIndex operation;
-+    OpIndex view;
-+    OpIndex base;
-+    OpIndex external;
-+    int width;
-+    bool write;
-+    std::optional<Affine> index;
-+  };
++  // Only a validated private region owns every write since entry. Otherwise
++  // a poll must preserve completed stores and resume at the next iteration.
++  enum class Recovery { kResume, kRestart };
++  Recovery recovery;
 +  struct Pair {
 +    OpIndex first;
 +    OpIndex second;
 +    Relation relation;
 +  };
-+  std::vector<Access> accesses;
++  size_t access_count;
 +  std::vector<Pair> pairs;
 +
 +  static std::optional<Affine> Normalize(const Graph& graph, const TurbolightLoopPlan& loop,
@@ -6090,16 +6038,19 @@ index 00000000..0f80a786
 +    return Affine{static_cast<int32_t>(scale), static_cast<int32_t>(offset)};
 +  }
 +
-+  static Relation Compare(const Access& left, const Access& right, int32_t step,
-+                          bool private_spans) {
++  static Relation Compare(const TurbolightAccess& left,
++                          const TurbolightAccess& right,
++                          std::optional<Affine> a, std::optional<Affine> b,
++                          int32_t step, bool private_spans) {
 +    if (private_spans && left.view != right.view) return Relation::kDisjoint;
-+    if (!private_spans && (left.base != right.base || left.external != right.external)) {
++    if (!private_spans &&
++        (left.base != right.base || left.external != right.external)) {
 +      return Relation::kMayAlias;
 +    }
-+    if (left.width != right.width || !left.index || !right.index ||
-+        left.index->scale != right.index->scale) return Relation::kUnknown;
-+    int64_t stride = static_cast<int64_t>(left.index->scale) * step;
-+    int64_t delta = static_cast<int64_t>(left.index->offset) - right.index->offset;
++    if (!a || !b || left.width != right.width || a->scale != b->scale)
++      return Relation::kUnknown;
++    int64_t stride = static_cast<int64_t>(a->scale) * step;
++    int64_t delta = static_cast<int64_t>(a->offset) - b->offset;
 +    if (!stride) return delta ? Relation::kDisjoint : Relation::kCarried;
 +    if (!delta) return Relation::kSameIteration;
 +    return delta % stride ? Relation::kDisjoint : Relation::kCarried;
@@ -6107,28 +6058,25 @@ index 00000000..0f80a786
 +
 +  TurbolightDependencies(const Graph& graph, const TurbolightLoopPlan& loop,
 +                         const TurbolightPrivateRegion<TurbolightLoopPlan>* region,
-+                         bool guarded_counter = false) {
-+    const Block* body = graph.Get(graph.BlockOf(loop.counter)).LastPredecessor();
-+    for (OpIndex id : graph.OperationIndices(*body)) {
-+      const auto& op = graph.Get(id);
-+      auto* store = op.TryCast<StoreTypedElementOp>();
-+      auto* load = op.TryCast<LoadTypedElementOp>();
-+      if (!store && !load) continue;
-+      auto type = store ? store->array_type : load->array_type;
-+      auto rep = AccessBuilder::ForTypedArrayElement(type, true).machine_type.representation();
-+      auto index = loop.Index(graph, op.input(3));
++                         bool guarded_counter = false)
++      : recovery(region ? Recovery::kRestart : Recovery::kResume),
++        access_count(loop.accesses.size()) {
++    std::vector<std::optional<Affine>> indices;
++    for (size_t i = 0; i < access_count; ++i) {
++      const auto& current = loop.accesses[i];
++      DCHECK(!region || region->Owns(current.view));
++      auto index = current.index;
 +      bool ranged = index == loop.counter ||
 +          std::any_of(loop.bounds.begin(), loop.bounds.end(),
 +                      [&](const auto& bound) { return bound.first == index; });
-+      bool exact = region ? (!loop.floating || (guarded_counter && index == loop.counter)) : ranged;
-+      auto affine = exact ? Normalize(graph, loop, index) : std::nullopt;
-+      accesses.push_back({id, op.input(0), op.input(1), op.input(2), ElementSizeInBytes(rep),
-+                          store != nullptr, affine});
-+      const auto& current = accesses.back();
-+      for (const auto& previous : accesses) {
++      bool exact = region ? (!loop.floating || guarded_counter) : ranged;
++      indices.push_back(exact ? Normalize(graph, loop, index) : std::nullopt);
++      for (size_t j = 0; j <= i; ++j) {
++        const auto& previous = loop.accesses[j];
 +        if (!previous.write && !current.write) continue;
-+        bool owned = region && region->Owns(previous.view) && region->Owns(current.view);
-+        pairs.push_back({previous.operation, id, Compare(previous, current, loop.step, owned)});
++        pairs.push_back({previous.view, current.view,
++                         Compare(previous, current, indices[j], indices[i],
++                                 loop.step, region != nullptr)});
 +      }
 +    }
 +  }
@@ -6146,7 +6094,7 @@ index 00000000..0f80a786
 +    return true;
 +  }
 +
-+  void Explain(const char* storage, bool guarded = false) const {
++  void Explain(bool guarded = false) const {
 +    int disjoint = 0, same = 0, carried = 0, alias = 0, unknown = 0;
 +    for (const auto& pair : pairs) {
 +      switch (pair.relation) {
@@ -6157,7 +6105,8 @@ index 00000000..0f80a786
 +        case Relation::kUnknown: ++unknown; break;
 +      }
 +    }
-+    std::cerr << "typed-memory storage=" << storage << " accesses=" << accesses.size()
++    const char* storage = recovery == Recovery::kRestart ? "private" : "managed";
++    std::cerr << "typed-memory storage=" << storage << " accesses=" << access_count
 +              << " disjoint=" << disjoint << " same-iteration=" << same
 +              << " carried=" << carried << " may-alias=" << alias
 +              << " unknown=" << unknown << (guarded ? " domain=guarded" : "") << '\n';
@@ -7487,23 +7436,25 @@ index 00000000..9489536c
 +#endif
 diff --git a/src/compiler/turbolight-groups.h b/src/compiler/turbolight-groups.h
 new file mode 100644
-index 00000000..02aa6db1
+index 00000000..20e3a137
 --- /dev/null
 +++ b/src/compiler/turbolight-groups.h
-@@ -0,0 +1,258 @@
+@@ -0,0 +1,252 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_GROUPS_H_
 +#define V8_COMPILER_TURBOLIGHT_GROUPS_H_
 +
 +// A schedule in original operation order. Each operation runs for every
 +// lane before the next operation starts. The original loop handles the tail.
 +struct TurbolightGroupPlan {
++  using Recovery = TurbolightDependencies::Recovery;
++  Recovery recovery = Recovery::kResume;
 +  bool descending = false;
 +  std::vector<OpIndex> broadcasts;
 +  std::vector<OpIndex> operations;
 +
 +  // Managed storage requires checks at the original loop entry. Only
 +  // views involved in a possible write conflict need a range comparison.
-+  std::map<OpIndex, TurbolightDependencies::Access> views;
++  std::map<OpIndex, TurbolightAccess> views;
 +  std::vector<std::pair<OpIndex, OpIndex>> guards;
 +
 +  static bool Supports(ExternalArrayType type) {
@@ -7511,15 +7462,15 @@ index 00000000..02aa6db1
 +  }
 +
 +  bool Analyze(const Graph& graph, const TurbolightLoopPlan& loop,
-+               const TurbolightDependencies& memory, bool managed = false) {
++               const TurbolightDependencies& memory) {
++    recovery = memory.recovery;
++    bool managed = recovery == Recovery::kResume;
 +    // The caller must guard the integer range before entering the group.
 +    // Direct indexing lets that range cover every lane, including loads.
 +    descending = loop.step == -1;
 +    if ((loop.step != 1 && loop.step != -1) || !loop.terms.empty()) return false;
-+    auto require_disjoint = [&](OpIndex first, OpIndex second) {
++    auto require_disjoint = [&](OpIndex left, OpIndex right) {
 +      if (!managed) return false;
-+      OpIndex left = graph.Get(first).input(0);
-+      OpIndex right = graph.Get(second).input(0);
 +      if (left == right) return false;
 +      if (right < left) std::swap(left, right);
 +      auto key = std::make_pair(left, right);
@@ -7529,21 +7480,15 @@ index 00000000..02aa6db1
 +      return true;
 +    };
 +    if (!memory.IndependentIterations(require_disjoint)) return false;
-+    for (const auto& access : memory.accesses) {
++    for (const auto& access : loop.accesses) {
 +      if (managed) {
-+        // The retain operand can be a buffer instead of the actual view.
-+        // Require matching metadata loads before reading view fields.
-+        if (!TurbolightBufferCandidate::Field(graph, access.base, access.view,
-+                AccessBuilder::ForJSTypedArrayBasePointer().offset) ||
-+            !TurbolightBufferCandidate::Field(graph, access.external, access.view,
-+                AccessBuilder::ForJSTypedArrayExternalPointer().offset)) return false;
++        if (!TurbolightAccess::HasViewPointers(graph, access.view, access.base,
++                                               access.external)) return false;
 +        const auto& origin = views.emplace(access.view, access).first->second;
 +        if (origin.base != access.base || origin.external != access.external ||
 +            origin.width != access.width) return false;
 +      }
-+      if (loop.Index(graph, graph.Get(access.operation).input(3)) != loop.counter) {
-+        return false;
-+      }
++      if (access.index != loop.counter || !Supports(access.type)) return false;
 +    }
 +    const Block& header = graph.Get(graph.BlockOf(loop.counter));
 +    const Block* body = header.LastPredecessor();
@@ -7578,12 +7523,10 @@ index 00000000..02aa6db1
 +          polled = true;
 +        }
 +        if (auto* store = op.TryCast<StoreTypedElementOp>()) {
-+          if (!Supports(store->array_type) || !available(store->value())) {
-+            return false;
-+          }
++          if (!available(store->value())) return false;
 +          writes = true;
-+        } else if (auto* load = op.TryCast<LoadTypedElementOp>()) {
-+          if (!Supports(load->array_type)) return false;
++        } else if (op.Is<LoadTypedElementOp>()) {
++          // The access plan proved type and index for every load and store.
 +        } else if (auto* change = op.TryCast<ChangeOp>()) {
 +          using Rep = RegisterRepresentation;
 +          if (change->kind == ChangeOp::Kind::kFloatConversion) {
@@ -7597,9 +7540,7 @@ index 00000000..02aa6db1
 +            continue;
 +          }
 +        } else if (auto* binary = op.TryCast<FloatBinopOp>()) {
-+          using Kind = FloatBinopOp::Kind;
-+          if (binary->kind != Kind::kAdd && binary->kind != Kind::kSub &&
-+              binary->kind != Kind::kMul && binary->kind != Kind::kDiv) return false;
++          if (!SupportsTurbolightArithmetic(binary->kind)) return false;
 +          if (binary->rep != FloatRepresentation::Float64() ||
 +              !available(binary->left()) || !available(binary->right())) continue;
 +        } else {
@@ -7626,10 +7567,9 @@ index 00000000..02aa6db1
 +    using Scalar = FloatBinopOp::Kind;
 +    using Packed = Simd128BinopOp::Kind;
 +    switch (kind) {
-+      case Scalar::kAdd: return Packed::kF64x2Add;
-+      case Scalar::kSub: return Packed::kF64x2Sub;
-+      case Scalar::kMul: return Packed::kF64x2Mul;
-+      case Scalar::kDiv: return Packed::kF64x2Div;
++#define PACK_OP(name, simplified) case Scalar::k##name: return Packed::kF64x2##name;
++      TURBOLIGHT_FLOAT_BINOPS(PACK_OP)
++#undef PACK_OP
 +      default: UNREACHABLE();  // Checked by TurbolightGroupPlan.
 +    }
 +  }
@@ -7638,8 +7578,11 @@ index 00000000..02aa6db1
 +  V<Word32> Emit(const TurbolightGroupPlan& group, V<Word32> start, V<Word32> end,
 +                 Address address, Block* restart) {
 +    const Graph& graph = __ input_graph();
-+    // Only private groups have a restart target. Managed groups resume
-+    // scalar execution and retain ArrayBuffer memory effects.
++    bool replay = group.recovery == TurbolightGroupPlan::Recovery::kRestart;
++    CHECK_EQ(replay, restart != nullptr);
++    // Always leave an original iteration and its stack check after a
++    // managed prefix. Private groups can exhaust the trip and restart.
++    if (!replay) end = __ Word32Add(end, group.descending ? 1 : -1);
 +    using Packed = Simd128BinopOp::Kind;
 +    auto splat = [&](V<Float64> scalar) {
 +      return __ Simd128Splat(scalar, Simd128SplatOp::Kind::kF64x2);
@@ -7674,7 +7617,7 @@ index 00000000..02aa6db1
 +      }
 +      auto pending = __ template LoadIsolateField<
 +          IsolateFieldId::kNoHeapWriteInterruptRequest>();
-+      if (restart) {
++      if (replay) {
 +        __ GotoIf(UNLIKELY(pending), restart);
 +      } else {
 +        // Earlier managed stores are observable. Hand the first pending
@@ -7690,7 +7633,7 @@ index 00000000..02aa6db1
 +      constexpr int float_shift = Mem::Float32().SizeInBytesLog2();
 +      auto kind = LoadOp::Kind::MaybeUnaligned(Mem::Simd128());
 +      auto half = LoadOp::Kind::MaybeUnaligned(Mem::Uint64());
-+      if (!restart) {
++      if (!replay) {
 +        kind = kind.NotLoadEliminable();
 +        half = half.NotLoadEliminable();
 +      }
@@ -7737,7 +7680,7 @@ index 00000000..02aa6db1
 +    }
 +    BIND(tail, next);
 +    if (std::getenv("TURBOLIGHT_EXPLAIN")) {
-+      std::cerr << (restart ? "private" : "managed")
++      std::cerr << (replay ? "private" : "managed")
 +                << "-loop lanes=2 simd=f64x2 operations=" << group.operations.size() << '\n';
 +    }
 +    return next;
@@ -8161,10 +8104,10 @@ index 00000000..082dfae8
 +}  // namespace v8
 diff --git a/src/compiler/turbolight-hints.h b/src/compiler/turbolight-hints.h
 new file mode 100644
-index 00000000..057c6fa8
+index 00000000..202fc9ea
 --- /dev/null
 +++ b/src/compiler/turbolight-hints.h
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,209 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -8178,6 +8121,7 @@ index 00000000..057c6fa8
 +#include <unordered_set>
 +#include <vector>
 +
++#include "src/compiler/turbolight-scalar.h"
 +#include "src/handles/handles.h"
 +#include "src/objects/type-hints.h"
 +
@@ -8198,7 +8142,6 @@ index 00000000..057c6fa8
 +
 +class CallDescriptor;
 +class Node;
-+enum class NumericBinary;
 +
 +// Only active during one synchronous emission. The owner handle survives GC.
 +// Later graph reducers see feedback slots rather than bytecode offsets.
@@ -8239,14 +8182,6 @@ index 00000000..057c6fa8
 +  int cell_index = 0;
 +  Handle<JSFunction> target;
 +  std::vector<TurbolightSites> callees;
-+  // Definitions are in dominance order. Both machine lowering and recovery
-+  // consume the same value IDs, including earlier versions of mutated fields.
-+  struct LeafValue {
-+    enum Kind { kInput, kConstant, kBinary, kSqrt, kSelect } kind;
-+    int x = -1, y = -1, yes = -1, no = -1;
-+    NumericBinary binary{};
-+    double constant = 0;
-+  };
 +  struct ObjectRecipe {
 +    // Leaf indices are nonnegative. Negative references name earlier objects.
 +    static constexpr int kTrue = -253;
@@ -8273,22 +8208,15 @@ index 00000000..057c6fa8
 +    // Number guards dominate the tagged ABI. A hidden last argument is
 +    // a fresh HeapNumber for the return value, allocated by the caller.
 +    bool tagged_numbers = false;
-+    std::vector<LeafValue> values;
++    ScalarExpression expression;
 +    std::vector<int> roots;
 +    // Visit just the definitions needed by the private call or by recovery.
 +    std::vector<bool> Needed(bool transported) const {
-+      std::vector<bool> used(values.size());
++      std::vector<bool> used(expression.values.size());
 +      for (int i = 0; i < fields(); ++i) {
 +        if (live(i) == transported) used[roots[i]] = true;
 +      }
-+      for (int i = static_cast<int>(values.size()) - 1; i >= 0; --i) {
-+        if (!used[i]) continue;
-+        auto& v = values[i];
-+        if (v.kind == LeafValue::kInput) continue;
-+        for (int id : {v.x, v.y, v.yes, v.no}) {
-+          if (id >= 0) used[id] = true;
-+        }
-+      }
++      expression.MarkInputs(used);
 +      return used;
 +    }
 +    std::string inputs, outputs;
@@ -8391,15 +8319,16 @@ index 00000000..057c6fa8
 +#endif  // V8_COMPILER_TURBOLIGHT_HINTS_H_
 diff --git a/src/compiler/turbolight-indices.h b/src/compiler/turbolight-indices.h
 new file mode 100644
-index 00000000..4aec38a6
+index 00000000..a810d4c5
 --- /dev/null
 +++ b/src/compiler/turbolight-indices.h
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,140 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_INDICES_H_
 +#define V8_COMPILER_TURBOLIGHT_INDICES_H_
 +
 +#include <cstdlib>
 +#include <iostream>
++#include <optional>
 +
 +#include "src/compiler/all-nodes.h"
 +#include "src/compiler/js-graph.h"
@@ -8407,6 +8336,7 @@ index 00000000..4aec38a6
 +#include "src/compiler/node-properties.h"
 +#include "src/compiler/simplified-operator.h"
 +#include "src/compiler/turbofan-graph.h"
++#include "src/compiler/turbolight-scalar.h"
 +#include "src/numbers/conversions-inl.h"
 +
 +namespace v8::internal::compiler {
@@ -8416,36 +8346,55 @@ index 00000000..4aec38a6
 +  return value.HasResolvedValue() && IsInt32Double(value.ResolvedValue());
 +}
 +
++// Use the same candidate set going backward from a checked access and
++// forward from a counter. These operators retain their original effects
++// and checkpoints. Only the later range proof can discard overflow checks.
++inline std::optional<NumericBinary> TurbolightIndexOp(IrOpcode::Value op) {
++  switch (op) {
++#define INDEX_OP(name, simplified) \
++    case IrOpcode::kSpeculativeNumber##simplified: return NumericBinary::k##name;
++    TURBOLIGHT_INDEX_BINOPS(INDEX_OP)
++#undef INDEX_OP
++    default: return {};
++  }
++}
++
++inline const Operator* CheckedIndexOperator(SimplifiedOperatorBuilder* ops,
++                                            NumericBinary op) {
++  constexpr auto hint = NumberOperationHint::kSignedSmall;
++  switch (op) {
++    case NumericBinary::kAdd: return ops->SpeculativeSmallIntegerAdd(hint);
++    case NumericBinary::kSub: return ops->SpeculativeSmallIntegerSubtract(hint);
++    case NumericBinary::kMul: return ops->SpeculativeNumberMultiply(hint);
++    default: UNREACHABLE();
++  }
++}
++
 +inline bool SpecializeTurbolightCounter(JSGraph* jsgraph, Node* phi) {
 +  if (phi->op()->ValueInputCount() != 2 ||
 +      NodeProperties::GetControlInput(phi)->opcode() != IrOpcode::kLoop ||
 +      !TurbolightIndexConstant(phi->InputAt(0))) return false;
 +  Node* update = phi->InputAt(1);
 +  if (update->InputCount() == 0 || update->InputAt(0) != phi) return false;
-+  Node* stride;
++  if (NodeProperties::IsExceptionalCall(update)) return false;
++  auto binary = TurbolightIndexOp(update->opcode());
++  bool unit = false;
 +  switch (update->opcode()) {
 +    case IrOpcode::kJSIncrement:
 +    case IrOpcode::kJSDecrement:
-+      stride = jsgraph->OneConstant();
++      unit = true;
++      binary = update->opcode() == IrOpcode::kJSIncrement
++                   ? NumericBinary::kAdd : NumericBinary::kSub;
 +      break;
-+    case IrOpcode::kJSAdd:
-+    case IrOpcode::kJSSubtract:
-+    case IrOpcode::kSpeculativeNumberAdd:
-+    case IrOpcode::kSpeculativeNumberSubtract:
-+      stride = update->InputAt(1);
-+      if (!TurbolightIndexConstant(stride)) return false;
-+      break;
-+    default:
-+      return false;
++    case IrOpcode::kJSAdd: binary = NumericBinary::kAdd; break;
++    case IrOpcode::kJSSubtract: binary = NumericBinary::kSub; break;
++    default: break;
 +  }
-+  if (NodeProperties::IsExceptionalCall(update)) return false;
-+  bool add = update->opcode() == IrOpcode::kJSIncrement ||
-+             update->opcode() == IrOpcode::kJSAdd ||
-+             update->opcode() == IrOpcode::kSpeculativeNumberAdd;
-+  constexpr auto hint = NumberOperationHint::kSignedSmall;
-+  auto* simplified = jsgraph->simplified();
-+  const Operator* op = add ? simplified->SpeculativeSmallIntegerAdd(hint)
-+                           : simplified->SpeculativeSmallIntegerSubtract(hint);
++  if (binary != NumericBinary::kAdd && binary != NumericBinary::kSub)
++    return false;
++  Node* stride = unit ? jsgraph->OneConstant() : update->InputAt(1);
++  if (!TurbolightIndexConstant(stride)) return false;
++  auto* op = CheckedIndexOperator(jsgraph->simplified(), *binary);
 +  Node* control = NodeProperties::GetControlInput(update);
 +  Node* step = jsgraph->graph()->NewNode(
 +      op, phi, stride, NodeProperties::GetEffectInput(update), control);
@@ -8469,7 +8418,6 @@ index 00000000..4aec38a6
 +  if (pending.empty()) return;
 +
 +  auto* simplified = jsgraph->simplified();
-+  constexpr auto hint = NumberOperationHint::kSignedSmall;
 +  BitVector demand(static_cast<int>(graph->NodeCount()), zone);
 +  NodeVector indices(zone);
 +  while (!pending.empty()) {
@@ -8477,18 +8425,11 @@ index 00000000..4aec38a6
 +    pending.pop_back();
 +    if (demand.Contains(node->id())) continue;
 +    demand.Add(node->id());
-+    switch (node->opcode()) {
-+      case IrOpcode::kSpeculativeNumberAdd:
-+      case IrOpcode::kSpeculativeNumberSubtract:
-+      case IrOpcode::kSpeculativeNumberMultiply:
-+        pending.push_back(node->InputAt(0));
-+        pending.push_back(node->InputAt(1));
-+        break;
-+      case IrOpcode::kPhi:
-+        indices.push_back(node);
-+        break;
-+      default:
-+        break;
++    if (TurbolightIndexOp(node->opcode())) {
++      pending.push_back(node->InputAt(0));
++      pending.push_back(node->InputAt(1));
++    } else if (node->opcode() == IrOpcode::kPhi) {
++      indices.push_back(node);
 +    }
 +  }
 +
@@ -8505,22 +8446,10 @@ index 00000000..4aec38a6
 +      Node* user = edge.from();
 +      if (!NodeProperties::IsValueEdge(edge) || !nodes.IsLive(user) ||
 +          !demand.Contains(user->id())) continue;
-+      const Operator* op;
-+      switch (user->opcode()) {
-+        case IrOpcode::kSpeculativeNumberAdd:
-+          op = simplified->SpeculativeSmallIntegerAdd(hint);
-+          break;
-+        case IrOpcode::kSpeculativeNumberSubtract:
-+          op = simplified->SpeculativeSmallIntegerSubtract(hint);
-+          break;
-+        case IrOpcode::kSpeculativeNumberMultiply:
-+          op = simplified->SpeculativeNumberMultiply(hint);
-+          break;
-+        default:
-+          continue;
-+      }
++      auto op = TurbolightIndexOp(user->opcode());
++      if (!op) continue;
 +      demand.Remove(user->id());
-+      NodeProperties::ChangeOp(user, op);
++      NodeProperties::ChangeOp(user, CheckedIndexOperator(simplified, *op));
 +      pending.push_back(user);
 +      ++arithmetic;
 +    }
@@ -8536,10 +8465,10 @@ index 00000000..4aec38a6
 +#endif
 diff --git a/src/compiler/turbolight-initialization.h b/src/compiler/turbolight-initialization.h
 new file mode 100644
-index 00000000..4c9d9051
+index 00000000..07a1db26
 --- /dev/null
 +++ b/src/compiler/turbolight-initialization.h
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,99 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_INITIALIZATION_H_
 +#define V8_COMPILER_TURBOLIGHT_INITIALIZATION_H_
 +
@@ -8610,14 +8539,10 @@ index 00000000..4c9d9051
 +    const Block* forward = body->NeighboringPredecessor();
 +    if (!CoversStart(loop, *forward)) return false;
 +    bool writes = false;
-+    for (OpIndex id : graph.OperationIndices(*body)) {
-+      const auto& op = graph.Get(id);
-+      if (auto* load = op.TryCast<LoadTypedElementOp>();
-+          load && load->buffer() == buffer.view) return false;
-+      if (auto* store = op.TryCast<StoreTypedElementOp>()) {
-+        if (buffer.Matches(graph, *store) &&
-+            loop.Index(graph, store->index()) == loop.counter) writes = true;
-+      }
++    for (const auto& access : loop.accesses) {
++      if (access.view != buffer.view) continue;
++      if (!access.write) return false;
++      if (access.index == loop.counter) writes = true;
 +    }
 +    if (!writes) return false;
 +    std::vector<const Block*> pending{&graph.Get(graph.BlockOf(buffer.view))};
@@ -10352,10 +10277,10 @@ index 00000000..cd940cc3
 +#endif  // V8_COMPILER_TURBOLIGHT_LAYOUT_H_
 diff --git a/src/compiler/turbolight-leaf.h b/src/compiler/turbolight-leaf.h
 new file mode 100644
-index 00000000..2470e009
+index 00000000..0d476a26
 --- /dev/null
 +++ b/src/compiler/turbolight-leaf.h
-@@ -0,0 +1,510 @@
+@@ -0,0 +1,457 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -10385,7 +10310,6 @@ index 00000000..2470e009
 +class BytecodeLeaf {
 +  using BC = interpreter::Bytecode;
 +  using Iterator = interpreter::BytecodeArrayIterator;
-+  using Def = TurbolightSites::LeafValue;
 +  using Plan = TurbolightSites::ScalarCall;
 +  using Recipe = TurbolightSites::ObjectRecipe;
 +  using Path = std::vector<std::string>;
@@ -10393,19 +10317,16 @@ index 00000000..2470e009
 +  struct Value {
 +    enum Kind {
 +      kUnknown,
-+      kNumber,
-+      kTagged,
++      kScalar,
 +      kPath,
 +      kObject,
 +      kTrue,
 +      kFalse,
 +      kUndefined,
 +      kMath,
-+      kSqrt,
-+      kLess
++      kSqrt
 +    } kind = kUnknown;
 +    int id = -1;
-+    int right = -1;
 +    bool operator==(const Value&) const = default;
 +  };
 +
@@ -10429,15 +10350,18 @@ index 00000000..2470e009
 +  std::unordered_map<int, Value> regs_;
 +  Value acc_;
 +
-+  Value Define(Def def, Value::Kind kind = Value::kNumber) {
-+    plan_.values.push_back(def);
-+    return {kind, static_cast<int>(plan_.values.size()) - 1};
++  static Value Scalar(int id) {
++    return id < 0 ? Value{} : Value{Value::kScalar, id};
 +  }
 +
-+  Value Constant(double n) {
-+    Def def{Def::kConstant};
-+    def.constant = n;
-+    return Define(def);
++  bool IsScalar(Value v, ScalarKind type) const {
++    return v.kind == Value::kScalar && plan_.expression.values[v.id].type == type;
++  }
++
++  Value Constant(double n) { return Scalar(plan_.expression.Constant(n)); }
++
++  Value Parameter(int i, char rep) {
++    return Scalar(plan_.expression.Input(i, ScalarInputKind(rep)));
 +  }
 +
 +  // Paths are interned before choosing numeric or tagged transport. Only
@@ -10447,7 +10371,7 @@ index 00000000..2470e009
 +    Path path;
 +    if (base.kind == Value::kPath) {
 +      path = paths_[base.id];
-+    } else if (base.kind != Value::kTagged || plan_.inputs != "T") {
++    } else if (!IsScalar(base, ScalarKind::kOpaque) || plan_.inputs != "T") {
 +      return {};
 +    }
 +    if (key.empty() || path.size() >= 64) return {};
@@ -10465,25 +10389,14 @@ index 00000000..2470e009
 +    if (plan_.paths.size() >= 252) return {};
 +    int index = static_cast<int>(plan_.paths.size());
 +    plan_.paths.push_back(paths_[v.id]);
-+    auto input = Define({Def::kInput, index},
-+                        rep == 'D' ? Value::kNumber : Value::kTagged);
++    auto input = Parameter(index, rep);
 +    inputs_.emplace(v.id, input);
 +    return input;
 +  }
 +
-+  Value Number(Value v) {
-+    Value value = Input(v, 'D');
-+    return value.kind == Value::kNumber ? value : Value{};
-+  }
-+
-+  Value Binary(NumericBinary op, Value left, Value right) {
-+    left = Number(left);
-+    right = Number(right);
-+    if (left.kind != Value::kNumber || right.kind != Value::kNumber) return {};
-+    if (op == NumericBinary::kLess) return {Value::kLess, left.id, right.id};
-+    if (op == NumericBinary::kMod || NumberResult(op) != ScalarRep::kNumber)
-+      return {};
-+    return Define({Def::kBinary, left.id, right.id, -1, -1, op});
++  bool RequireNumber(Value& v) {
++    v = Input(v, 'D');
++    return IsScalar(v, ScalarKind::kNumber);
 +  }
 +
 +  Value Literal(Handle<ObjectBoilerplateDescription> boiler, int flags,
@@ -10533,12 +10446,12 @@ index 00000000..2470e009
 +  }
 +
 +  bool Store(Value path) {
-+    if (path.kind != Value::kPath || Number(path).kind != Value::kNumber)
-+      return false;
-+    auto value = Number(acc_);
-+    if (value.kind != Value::kNumber) return false;
++    if (path.kind != Value::kPath) return false;
++    Value original = path;
++    Value value = acc_;
++    if (!RequireNumber(original) || !RequireNumber(value)) return false;
 +    if (!latest_.contains(path.id)) {
-+      plan_.writebacks.push_back(plan_.values[inputs_.at(path.id).id].x);
++      plan_.writebacks.push_back(plan_.expression.values[original.id].x);
 +    }
 +    latest_[path.id] = value;
 +    return true;
@@ -10555,9 +10468,7 @@ index 00000000..2470e009
 +  bool Analyze(Handle<BytecodeArray> code) {
 +    Iterator it(code);
 +    for (int i = 0; i < static_cast<int>(plan_.inputs.size()); ++i) {
-+      regs_[it.GetParameter(i).index()] =
-+          Define({Def::kInput, i},
-+                 plan_.inputs[i] == 'D' ? Value::kNumber : Value::kTagged);
++      regs_[it.GetParameter(i).index()] = Parameter(i, plan_.inputs[i]);
 +    }
 +    auto reg = [&](int operand) {
 +      auto it_reg = regs_.find(it.GetRegisterOperand(operand).index());
@@ -10570,12 +10481,12 @@ index 00000000..2470e009
 +    std::optional<Diamond> branch;
 +    int branch_budget = 4096;
 +    for (; !it.done(); it.Advance()) {
-+      if (plan_.values.size() > 4096 || paths_.size() > 1024) return false;
++      if (plan_.expression.values.size() > 4096 || paths_.size() > 1024) return false;
 +      if (branch && it.current_offset() == branch->join) {
-+        auto no = Number(acc_);
-+        if (no.kind != Value::kNumber) return false;
-+        acc_ = Define({Def::kSelect, branch->test.id, branch->test.right,
-+                       branch->yes.id, no.id});
++        if (!RequireNumber(acc_)) return false;
++        acc_ = Scalar(plan_.expression.Select(branch->test.id, branch->yes.id,
++                                              acc_.id));
++        if (acc_.kind == Value::kUnknown) return false;
 +        for (auto& [index, value] : regs_) {
 +          auto other = branch->left.find(index);
 +          if (other == branch->left.end() || other->second != value) value = {};
@@ -10583,60 +10494,21 @@ index 00000000..2470e009
 +        branch.reset();
 +      }
 +      BC bc = it.current_bytecode();
-+      if (interpreter::Bytecodes::IsAnyStar(bc)) {
-+        regs_[it.GetStarTargetRegister().index()] = acc_;
-+        continue;
-+      }
-+      if (auto op = NumericInstruction::Decode(bc)) {
-+        auto [a, b] =
-+            op->Operands(it, acc_, reg, [&](double n) { return Constant(n); });
-+        acc_ = Binary(op->op, a, b);
-+        if (acc_.kind == Value::kUnknown) return false;
-+        continue;
-+      }
++      auto step = VisitScalarBytecode(
++          it, isolate_, ScalarTarget::kNoCalls, regs_, acc_, reg,
++          [&](double n) { return Constant(n); },
++          [&](Value& v) { return RequireNumber(v); },
++          [&](NumericBinary op, Value a, Value b) {
++            return Scalar(plan_.expression.Binary(op, a.id, b.id));
++          });
++      if (step == ScalarStep::kReject) return false;
++      if (step == ScalarStep::kHandled) continue;
 +      switch (bc) {
-+        case BC::kMov:
-+          regs_[it.GetRegisterOperand(1).index()] = reg(0);
-+          break;
-+        case BC::kLdar:
-+          acc_ = reg(0);
-+          break;
 +        case BC::kLdaUndefined:
 +          acc_ = {Value::kUndefined};
 +          break;
-+        case BC::kLdaZero:
-+          acc_ = Constant(0);
-+          break;
-+        case BC::kLdaSmi:
-+          acc_ = Constant(it.GetImmediateOperand(0));
-+          break;
-+        case BC::kLdaConstant: {
-+          auto value = it.GetConstantForOperand(0, isolate_);
-+          if (!IsNumber(*value)) return false;
-+          acc_ = Constant(Object::NumberValue(*value));
-+          break;
-+        }
-+        case BC::kToNumber:
-+        case BC::kToNumeric:
-+          acc_ = Number(acc_);
-+          if (acc_.kind != Value::kNumber) return false;
-+          break;
-+        case BC::kInc:
-+        case BC::kDec:
-+        case BC::kNegate:
-+        case BC::kExpSmi: {
-+          if (bc == BC::kExpSmi && it.GetImmediateOperand(0) != 2) return false;
-+          auto op = bc == BC::kInc   ? NumericBinary::kAdd
-+                    : bc == BC::kDec ? NumericBinary::kSub
-+                                     : NumericBinary::kMul;
-+          acc_ = Binary(
-+              op, acc_,
-+              bc == BC::kExpSmi ? acc_ : Constant(bc == BC::kNegate ? -1 : 1));
-+          if (acc_.kind != Value::kNumber) return false;
-+          break;
-+        }
 +        case BC::kJumpIfFalse: {
-+          if (branch || acc_.kind != Value::kLess ||
++          if (branch || !IsScalar(acc_, ScalarKind::kBoolean) ||
 +              (branch_budget -= static_cast<int>(regs_.size()) + 1) < 0)
 +            return false;
 +          branch.emplace();
@@ -10650,8 +10522,8 @@ index 00000000..2470e009
 +              it.next_offset() != branch->alternative)
 +            return false;
 +          branch->join = it.GetJumpTargetOffset();
-+          branch->yes = Number(acc_);
-+          if (branch->yes.kind != Value::kNumber) return false;
++          branch->yes = acc_;
++          if (!RequireNumber(branch->yes)) return false;
 +          branch->left = std::move(regs_);
 +          regs_ = std::move(branch->entry);
 +          acc_ = branch->test;
@@ -10675,10 +10547,10 @@ index 00000000..2470e009
 +        case BC::kCallProperty1: {
 +          if (reg(0).kind != Value::kSqrt || reg(1).kind != Value::kMath)
 +            return false;
-+          Value arg = Number(reg(2));
-+          if (arg.kind != Value::kNumber) return false;
++          Value arg = reg(2);
++          if (!RequireNumber(arg)) return false;
 +          plan_.needs_sqrt = true;
-+          acc_ = Define({Def::kSqrt, arg.id});
++          acc_ = Scalar(plan_.expression.Sqrt(arg.id));
 +          break;
 +        }
 +        case BC::kSetNamedProperty:
@@ -10714,15 +10586,15 @@ index 00000000..2470e009
 +    // value. Computed and stored values must always have number guards.
 +    if (v.kind == Value::kPath) {
 +      v = Input(v, !field && latest_.empty() ? 'T' : 'D');
-+    } else if (v.kind == Value::kTagged && !paths_.empty()) {
++    } else if (IsScalar(v, ScalarKind::kOpaque) && !paths_.empty()) {
 +      // The public receiver isn't one of the private path arguments.
 +      return false;
 +    }
-+    if ((v.kind != Value::kNumber && v.kind != Value::kTagged) ||
-+        plan_.roots.size() >= 252)
-+      return false;
++    if (v.kind != Value::kScalar || plan_.roots.size() >= 252) return false;
++    auto type = plan_.expression.values[v.id].type;
++    if (type == ScalarKind::kBoolean) return false;
 +    plan_.roots.push_back(v.id);
-+    plan_.outputs += v.kind == Value::kNumber ? 'D' : 'T';
++    plan_.outputs += type == ScalarKind::kNumber ? 'D' : 'T';
 +    return true;
 +  }
 +
@@ -10760,7 +10632,7 @@ index 00000000..2470e009
 +      }
 +      if (acc_.kind == Value::kUndefined) {
 +        plan_.return_kind = Plan::ReturnKind::kUndefined;
-+      } else if (acc_.kind == Value::kTagged) {
++      } else if (IsScalar(acc_, ScalarKind::kOpaque)) {
 +        plan_.return_kind = Plan::ReturnKind::kArgument;
 +      } else if (!Output(acc_)) {
 +        return false;
@@ -10789,7 +10661,7 @@ index 00000000..2470e009
 +      if (covered.size() != paths_.size()) return false;
 +      plan_.inputs.assign(plan_.paths.size(), 'D');
 +      if (plan_.outputs == "T") {
-+        int index = plan_.values[plan_.roots.front()].x;
++        int index = plan_.expression.values[plan_.roots.front()].x;
 +        plan_.inputs[index] = 'T';
 +      }
 +    }
@@ -10868,10 +10740,10 @@ index 00000000..2470e009
 +#endif  // V8_COMPILER_TURBOLIGHT_LEAF_H_
 diff --git a/src/compiler/turbolight-loops.h b/src/compiler/turbolight-loops.h
 new file mode 100644
-index 00000000..933c1040
+index 00000000..491ccca3
 --- /dev/null
 +++ b/src/compiler/turbolight-loops.h
-@@ -0,0 +1,621 @@
+@@ -0,0 +1,664 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_LOOPS_H_
 +#define V8_COMPILER_TURBOLIGHT_LOOPS_H_
 +
@@ -10900,19 +10772,38 @@ index 00000000..933c1040
 +  int32_t step = 0;
 +  bool floating = false;
 +  using Checked = WordBinopDeoptOnOverflowOp;
++  std::vector<TurbolightAccess> accesses;
 +  std::vector<OpIndex> terms;
 +  std::vector<std::pair<OpIndex, OpIndex>> bounds;
 +  std::vector<OpIndex> proven_checks;
 +
++  // The final update can overshoot the exclusive limit by step - 1.
++  uint32_t MaxLimit() const {
++    return step > 0 ? INT32_MAX - (step - 1) : INT32_MAX;
++  }
++
 +  bool IsBoundedByLength(const Graph& graph, OpIndex length,
 +                         uint32_t maximum) const {
 +    if (floating || step <= 0 || !terms.empty() ||
-+        maximum > static_cast<uint32_t>(INT32_MAX - (step - 1))) return false;
++        maximum > MaxLimit()) return false;
 +    auto* first = graph.Get(start).TryCast<ConstantOp>();
 +    auto* end = graph.Get(limit).TryCast<ConvertJSPrimitiveToUntaggedOrDeoptOp>();
 +    return first && first->kind == ConstantOp::Kind::kWord32 &&
 +           first->word32() <= INT32_MAX && end && end->input() == length &&
 +           end->to_kind == ConvertJSPrimitiveToUntaggedOrDeoptOp::UntaggedKind::kFloat64;
++  }
++
++  // Once guarded, the same term is evaluated in Word64 at both
++  // endpoints and in Word32 inside the fast loop. The admission and both
++  // lowerings must agree even if V8 introduces new checked opcodes.
++  static bool SupportsTerm(Checked::Kind kind) {
++    switch (kind) {
++#define INDEX_KIND(name, simplified) case Checked::Kind::kSigned##name:
++      TURBOLIGHT_INDEX_BINOPS(INDEX_KIND)
++#undef INDEX_KIND
++        return true;
++      default: return false;
++    }
 +  }
 +
 +  static bool SupportsElement(ExternalArrayType type) {
@@ -11029,7 +10920,6 @@ index 00000000..933c1040
 +    }
 +    if (!step || (step < 0) != descending) return false;
 +
-+    int accesses = 0;
 +    for (const Block* block : {header, body}) {
 +      for (OpIndex id : graph.OperationIndices(*block)) {
 +        const Operation& op = graph.Get(id);
@@ -11058,9 +10948,7 @@ index 00000000..933c1040
 +            if (floating || block != body || terms.size() >= 8 ||
 +                term.rep != WordRepresentation::Word32() ||
 +                term.mode != CheckForMinusZeroMode::kDontCheckForMinusZero ||
-+                (term.kind != Checked::Kind::kSignedAdd &&
-+                 term.kind != Checked::Kind::kSignedSub &&
-+                 term.kind != Checked::Kind::kSignedMul)) return false;
++                !SupportsTerm(term.kind)) return false;
 +            int varying = 0;
 +            for (OpIndex input : {op.input(0), op.input(1)}) {
 +              if (IsTerm(input)) {
@@ -11093,24 +10981,86 @@ index 00000000..933c1040
 +          }
 +          case Opcode::kLoadTypedElement:
 +          case Opcode::kStoreTypedElement: {
-+            auto type = op.Is<LoadTypedElementOp>()
-+                            ? op.Cast<LoadTypedElementOp>().array_type
-+                            : op.Cast<StoreTypedElementOp>().array_type;
-+            if (!SupportsElement(type) || block != body ||
-+                !Index(graph, op.input(3)).valid() || !invariant(op.input(0)) ||
-+                !invariant(op.input(1)) || !invariant(op.input(2))) return false;
-+            ++accesses;
++            auto* store = op.TryCast<StoreTypedElementOp>();
++            auto type = store ? store->array_type
++                              : op.Cast<LoadTypedElementOp>().array_type;
++            auto index = Index(graph, op.input(3));
++            if (!SupportsElement(type) || block != body || !index.valid() ||
++                !invariant(op.input(0)) || !invariant(op.input(1)) ||
++                !invariant(op.input(2))) return false;
++            accesses.push_back({id, op.input(0), op.input(1), op.input(2),
++                                index, type, store != nullptr});
 +            break;
 +          }
 +          default: return false;
 +        }
 +      }
 +    }
-+    return accesses > 0 && !bounds.empty();
++    return !accesses.empty() && !bounds.empty();
 +  }
 +};
 +
 +#include "src/compiler/turboshaft/define-assembler-macros.inc"
++
++// Check exact Int32 endpoints once. The extent is an exclusive upper
++// bound in elements for *both* directions. Managed loops can hoist the
++// trip and individual view guards separately. Private loops can instead
++// discharge them statically using the checked allocation length.
++struct TurbolightTrip {
++  V<Word32> eligible;
++  V<Word32> first;
++  V<Word32> limit32;
++  V<Word64> extent;
++
++  template <class Assembler>
++  void Guard(Assembler& a, const TurbolightLoopPlan& loop) {
++    eligible = a.Word32Constant(1);
++    auto require = [&](V<Word32> condition) {
++      eligible = a.Word32BitwiseAnd(eligible, condition);
++    };
++    auto exact = [&](V<Float64> value) {
++      auto word = a.TruncateWord64ToWord32(
++          a.TruncateFloat64ToInt64OverflowToMin(value));
++      require(a.Float64Equal(a.ChangeInt32ToFloat64(word), value));
++      return word;
++    };
++    limit32 = exact(a.MapToNewGraph(loop.limit));
++    if (loop.floating) {
++      first = exact(a.MapToNewGraph(loop.start));
++    } else if (auto* initial =
++                   a.input_graph().Get(loop.start).template TryCast<ConstantOp>()) {
++      first = a.Word32Constant(initial->word32());
++    } else {
++      first = a.MapToNewGraph(loop.start);
++    }
++    require(a.Uint32LessThanOrEqual(first, INT32_MAX));
++    require(a.Uint32LessThanOrEqual(limit32, loop.MaxLimit()));
++    // A descending start of INT32_MAX needs an exclusive extent of
++    // 2^31. Zero-extend before comparing bounds or scaling by width.
++    extent = a.ChangeUint32ToUint64(
++        loop.step > 0 ? limit32 : a.Word32Add(first, 1));
++  }
++
++  template <class Assembler>
++  void GuardBounds(Assembler& a, const TurbolightLoopPlan& loop) {
++    for (auto [index, bound] : loop.bounds) {
++      if (index != loop.counter) continue;
++      eligible = a.Word32BitwiseAnd(
++          eligible, a.Uint64LessThanOrEqual(extent, a.MapToNewGraph(bound)));
++    }
++  }
++
++  // The scalar path retains the original Float64 counter. Packed lanes
++  // synthesize it from integers, so they must exclude a -0 start.
++  template <class Assembler>
++  V<Word32> CanPack(Assembler& a, const TurbolightLoopPlan& loop) const {
++    auto multiple = loop.step < 0 ? a.Uint32LessThan(limit32, first)
++                                  : a.Uint32LessThan(first, limit32);
++    if (!loop.floating) return multiple;
++    auto high = a.Float64ExtractHighWord32(a.MapToNewGraph(loop.start));
++    return a.Word32BitwiseAnd(multiple, a.Int32LessThanOrEqual(0, high));
++  }
++};
 +
 +#include "src/compiler/turbolight-initialization.h"
 +#include "src/compiler/turbolight-dependencies.h"
@@ -11120,10 +11070,7 @@ index 00000000..933c1040
 +template <class Next>
 +class TurbolightLoopReducer : public Next {
 +  struct ScheduledLoop : TurbolightLoopPlan {
-+    V<Word32> eligible;
-+    V<Word32> first;
-+    V<Word32> limit32;
-+    V<Word64> extent;
++    TurbolightTrip trip;
 +    std::optional<TurbolightGroupPlan> group;
 +    OpIndex tail_phi;
 +    int trip_depth = 0;
@@ -11148,10 +11095,10 @@ index 00000000..933c1040
 +      ScheduledLoop candidate;
 +      if (!candidate.Analyze(graph, &header, info.end)) continue;
 +      TurbolightDependencies memory(graph, candidate, nullptr);
-+      if (std::getenv("TURBOLIGHT_EXPLAIN")) memory.Explain("managed");
++      if (std::getenv("TURBOLIGHT_EXPLAIN")) memory.Explain();
 +#ifdef V8_ENABLE_SIMD128
 +      TurbolightGroupPlan group;
-+      if (group.Analyze(graph, candidate, memory, true)) candidate.group = std::move(group);
++      if (group.Analyze(graph, candidate, memory)) candidate.group = std::move(group);
 +#endif
 +      auto& plan = plans_.emplace(&header, std::move(candidate)).first->second;
 +      const Block* trip = &header;
@@ -11193,32 +11140,6 @@ index 00000000..933c1040
 +    }
 +  }
 +
-+  void EmitTrip(ScheduledLoop& plan) {
-+    plan.eligible = __ Word32Constant(1);
-+    auto require = [&](V<Word32> condition) {
-+      plan.eligible = __ Word32BitwiseAnd(plan.eligible, condition);
-+    };
-+    auto exact = [&](V<Float64> value) {
-+      auto result = __ TruncateWord64ToWord32(
-+          __ TruncateFloat64ToInt64OverflowToMin(value));
-+      require(__ Float64Equal(__ ChangeInt32ToFloat64(result), value));
-+      return result;
-+    };
-+    plan.limit32 = exact(__ MapToNewGraph(plan.limit));
-+    if (plan.floating) {
-+      plan.first = exact(__ MapToNewGraph(plan.start));
-+    } else if (auto* initial = __ input_graph().Get(plan.start).template TryCast<ConstantOp>()) {
-+      plan.first = __ Word32Constant(initial->word32());
-+    } else {
-+      plan.first = __ MapToNewGraph(plan.start);
-+    }
-+    require(__ Uint32LessThanOrEqual(plan.first, INT32_MAX));
-+    require(__ Uint32LessThanOrEqual(plan.limit32,
-+        plan.step > 0 ? INT32_MAX - (plan.step - 1) : INT32_MAX));
-+    plan.extent = __ ChangeUint32ToUint64(
-+        plan.step > 0 ? plan.limit32 : __ Word32Add(plan.first, 1));
-+  }
-+
 +  bool IsTranslatedRange(const ScheduledLoop& plan) {
 +    const Graph& graph = __ input_graph();
 +    for (auto term : plan.terms) {
@@ -11232,13 +11153,9 @@ index 00000000..933c1040
 +
 +  void EmitRange(ScheduledLoop& plan) {
 +    auto require = [&](V<Word32> condition) {
-+      plan.eligible = __ Word32BitwiseAnd(plan.eligible, condition);
++      plan.trip.eligible = __ Word32BitwiseAnd(plan.trip.eligible, condition);
 +    };
-+    for (auto [index, bound] : plan.bounds) {
-+      if (index == plan.counter) {
-+        require(__ Uint64LessThanOrEqual(plan.extent, __ MapToNewGraph(bound)));
-+      }
-+    }
++    plan.trip.GuardBounds(Asm(), plan);
 +    if (plan.terms.empty()) return;
 +    if (IsTranslatedRange(plan)) {
 +      for (auto term : plan.terms) {
@@ -11247,15 +11164,15 @@ index 00000000..933c1040
 +        auto* constant = __ input_graph().Get(base).template TryCast<ConstantOp>();
 +        V<Word32> offset = constant ? __ Word32Constant(constant->word32())
 +                                    : V<Word32>::Cast(__ MapToNewGraph(base));
-+        auto end = __ Word64Add(__ ChangeUint32ToUint64(offset), plan.extent);
++        auto end = __ Word64Add(__ ChangeUint32ToUint64(offset), plan.trip.extent);
 +        require(__ Uint64LessThanOrEqual(end, uint64_t{1} << 31));
 +        for (auto [index, bound] : plan.bounds) {
 +          if (index == term) require(__ Uint64LessThanOrEqual(end, __ MapToNewGraph(bound)));
 +        }
 +      }
 +    } else {
-+      auto end = plan.step > 0 ? __ Word32Sub(plan.limit32, 1) : plan.limit32;
-+      for (auto endpoint : {plan.first, end}) {
++      auto end = plan.step > 0 ? __ Word32Sub(plan.trip.limit32, 1) : plan.trip.limit32;
++      for (auto endpoint : {plan.trip.first, end}) {
 +        std::vector<std::pair<OpIndex, V<Word64>>> values;
 +        values.emplace_back(plan.counter, __ ChangeInt32ToInt64(endpoint));
 +        auto evaluate = [&](OpIndex input) -> V<Word64> {
@@ -11273,9 +11190,14 @@ index 00000000..933c1040
 +          auto left = evaluate(op.input(0));
 +          auto right = evaluate(op.input(1));
 +          using Kind = WordBinopDeoptOnOverflowOp::Kind;
-+          auto result = op.kind == Kind::kSignedAdd ? __ Word64Add(left, right)
-+                      : op.kind == Kind::kSignedSub ? __ Word64Sub(left, right)
-+                                                    : __ Word64Mul(left, right);
++          V<Word64> result;
++          switch (op.kind) {
++#define EVALUATE_TERM(name, simplified) \
++            case Kind::kSigned##name: result = __ Word64##name(left, right); break;
++            TURBOLIGHT_INDEX_BINOPS(EVALUATE_TERM)
++#undef EVALUATE_TERM
++            default: UNREACHABLE();
++          }
 +          require(__ Word64Equal(result, __ ChangeInt32ToInt64(
 +              __ TruncateWord64ToWord32(result))));
 +          values.emplace_back(term, result);
@@ -11294,16 +11216,7 @@ index 00000000..933c1040
 +  V<Word32> EmitManagedGroups(const ScheduledLoop& plan) {
 +    const auto& group = *plan.group;
 +    Label<Word32> scalar(this);
-+    if (plan.floating) {
-+      // Integer equality cannot distinguish +0 from -0. Only -0 needs
-+      // the original scalar counter when the body consumes its value.
-+      auto start = __ MapToNewGraph(plan.start);
-+      GOTO_IF(__ Int32LessThan(__ Float64ExtractHighWord32(start), 0),
-+              scalar, plan.first);
-+    }
-+    auto nonempty = group.descending ? __ Uint32LessThan(plan.limit32, plan.first)
-+                                     : __ Uint32LessThan(plan.first, plan.limit32);
-+    GOTO_IF_NOT(nonempty, scalar, plan.first);
++    GOTO_IF_NOT(plan.trip.CanPack(Asm(), plan), scalar, plan.trip.first);
 +    std::map<OpIndex, V<WordPtr>> pointers;
 +    std::map<OpIndex, V<WordPtr>> lengths;
 +    for (const auto& [id, access] : group.views) {
@@ -11311,17 +11224,17 @@ index 00000000..933c1040
 +      // prefix independently of which scalar bounds checks survived.
 +      V<JSArrayBufferView> view = __ MapToNewGraph(id);
 +      GOTO_IF_NOT(__ TaggedEqual(__ MapToNewGraph(access.base), __ SmiConstant(Smi::zero())),
-+                  scalar, plan.first);
++                  scalar, plan.trip.first);
 +      auto buffer = __ template LoadField<HeapObject>(
 +          view, AccessBuilder::ForJSArrayBufferViewBuffer());
 +      auto flags = __ template LoadField<Word32>(buffer, AccessBuilder::ForJSArrayBufferBitField());
 +      constexpr uint32_t mask = JSArrayBuffer::kIsShared | JSArrayBuffer::kIsResizableByJs |
 +                                JSArrayBuffer::kWasDetached | JSArrayBuffer::kIsImmutable;
-+      GOTO_IF(__ Word32BitwiseAnd(flags, mask), scalar, plan.first);
++      GOTO_IF(__ Word32BitwiseAnd(flags, mask), scalar, plan.trip.first);
 +      auto bytes = __ template LoadField<WordPtr>(
 +          view, AccessBuilder::ForJSArrayBufferViewByteLength());
-+      auto needed = __ WordPtrMul(plan.extent, access.width);
-+      GOTO_IF_NOT(__ UintPtrLessThanOrEqual(needed, bytes), scalar, plan.first);
++      auto needed = __ WordPtrMul(plan.trip.extent, access.width);
++      GOTO_IF_NOT(__ UintPtrLessThanOrEqual(needed, bytes), scalar, plan.trip.first);
 +      pointers[id] = __ MapToNewGraph(access.external);
 +      lengths[id] = needed;
 +    }
@@ -11330,13 +11243,11 @@ index 00000000..933c1040
 +      auto b = pointers.at(right);
 +      // Check both unsigned distances. The smaller-address range must
 +      // end by the other start. No end pointer arithmetic can overflow.
-+      GOTO_IF(__ UintPtrLessThan(__ WordPtrSub(b, a), lengths.at(left)), scalar, plan.first);
-+      GOTO_IF(__ UintPtrLessThan(__ WordPtrSub(a, b), lengths.at(right)), scalar, plan.first);
++      GOTO_IF(__ UintPtrLessThan(__ WordPtrSub(b, a), lengths.at(left)), scalar, plan.trip.first);
++      GOTO_IF(__ UintPtrLessThan(__ WordPtrSub(a, b), lengths.at(right)), scalar, plan.trip.first);
 +    }
 +    TurbolightGroupEmitter emitter(Asm());
-+    // Leave at least one original iteration and its interrupt check.
-+    auto end = __ Word32Add(plan.limit32, group.descending ? 1 : -1);
-+    auto next = emitter.Emit(group, plan.first, end,
++    auto next = emitter.Emit(group, plan.trip.first, plan.trip.limit32,
 +                             [&](OpIndex id) { return pointers.at(id); }, nullptr);
 +    for (const auto& entry : group.views) __ Retain(__ MapToNewGraph(entry.first));
 +    GOTO(scalar, next);
@@ -11365,7 +11276,7 @@ index 00000000..933c1040
 +      return Next::ReduceInputGraphGoto(id, jump);
 +    }
 +    if (auto entry = schedule_.find(header); entry != schedule_.end()) {
-+      for (auto* plan : entry->second.trips) EmitTrip(*plan);
++      for (auto* plan : entry->second.trips) plan->trip.Guard(Asm(), *plan);
 +      for (auto* plan : entry->second.ranges) EmitRange(*plan);
 +    }
 +    auto found = plans_.find(header);
@@ -11375,16 +11286,16 @@ index 00000000..933c1040
 +    }
 +    auto& plan = found->second;
 +    auto blocks = finder_.GetLoopBody(header);
-+    IF (LIKELY(plan.eligible)) {
++    IF (LIKELY(plan.trip.eligible)) {
 +      fast_ = &plan;
-+      auto tail = plan.first;
++      auto tail = plan.trip.first;
 +#ifdef V8_ENABLE_SIMD128
 +      if (plan.group) {
 +        tail = EmitManagedGroups(plan);
 +        plan.tail_phi = tail;
 +        if (plan.floating) {
 +          // A zero-trip prefix must preserve the original sign of zero.
-+          plan.tail_phi = __ Float64Select(__ Word32Equal(tail, plan.first),
++          plan.tail_phi = __ Float64Select(__ Word32Equal(tail, plan.trip.first),
 +              V<Float64>::Cast(__ MapToNewGraph(plan.start)), __ ChangeInt32ToFloat64(tail));
 +        }
 +      }
@@ -11411,8 +11322,8 @@ index 00000000..933c1040
 +  OpIndex REDUCE_INPUT_GRAPH(Comparison)(OpIndex id, const ComparisonOp& op) {
 +    if (fast_ && id == fast_->comparison) {
 +      current_ = induction_ ? __ GetVariable(*induction_) : __ MapToNewGraph(fast_->counter);
-+      return fast_->step > 0 ? __ Int32LessThan(current_, fast_->limit32)
-+                             : __ Int32LessThanOrEqual(fast_->limit32, current_);
++      return fast_->step > 0 ? __ Int32LessThan(current_, fast_->trip.limit32)
++                             : __ Int32LessThanOrEqual(fast_->trip.limit32, current_);
 +    }
 +    return Next::ReduceInputGraphComparison(id, op);
 +  }
@@ -11438,9 +11349,13 @@ index 00000000..933c1040
 +      OpIndex left = __ MapToNewGraph(op.input(0));
 +      OpIndex right = __ MapToNewGraph(op.input(1));
 +      using Kind = WordBinopDeoptOnOverflowOp::Kind;
-+      if (op.kind == Kind::kSignedAdd) return __ Word32Add(left, right);
-+      if (op.kind == Kind::kSignedSub) return __ Word32Sub(left, right);
-+      return __ Word32Mul(left, right);
++      switch (op.kind) {
++#define LOWER_TERM(name, simplified) \
++        case Kind::kSigned##name: return __ Word32##name(left, right);
++        TURBOLIGHT_INDEX_BINOPS(LOWER_TERM)
++#undef LOWER_TERM
++        default: UNREACHABLE();
++      }
 +    }
 +    return Next::ReduceInputGraphWordBinopDeoptOnOverflow(id, op);
 +  }
@@ -11853,93 +11768,112 @@ index 00000000..cf2b5cd1
 +#endif  // V8_COMPILER_TURBOLIGHT_MODULE_H_
 diff --git a/src/compiler/turbolight-numeric.h b/src/compiler/turbolight-numeric.h
 new file mode 100644
-index 00000000..4c5f65cd
+index 00000000..6a37e8f8
 --- /dev/null
 +++ b/src/compiler/turbolight-numeric.h
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,150 @@
++// Copyright 2026 Turbolight. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
 +#ifndef V8_COMPILER_TURBOLIGHT_NUMERIC_H_
 +#define V8_COMPILER_TURBOLIGHT_NUMERIC_H_
 +
-+#include <optional>
-+#include <utility>
-+
++#include "src/compiler/js-graph.h"
 +#include "src/compiler/simplified-operator.h"
-+#include "src/interpreter/bytecodes.h"
++#include "src/compiler/turbolight-scalar.h"
++#include "src/interpreter/bytecode-array-iterator.h"
++#include "src/objects/objects-inl.h"
 +
 +namespace v8::internal::compiler {
 +
-+enum class NumericBinary { kAdd, kSub, kMul, kDiv, kMod, kLess, kLessEqual, kEqual };
++// Every consumer must account for *all* instructions, including dead
++// computations. Only kOther may be handled by the enclosing effect analysis.
++// Number() resolves a guarded path, verifies an SSA fact or adds a constraint
++// to the recursive signature solver. It must reject observable coercions.
++enum class ScalarStep { kHandled, kReject, kOther };
++enum class ScalarTarget { kSimplified, kNoCalls };
 +
-+enum class ScalarRep : char { kNumber = 'D', kTagged = 'T', kBoolean = 'B' };
-+
-+inline ScalarRep NumberResult(NumericBinary op) {
-+  switch (op) {
-+    case NumericBinary::kAdd:
-+    case NumericBinary::kSub:
-+    case NumericBinary::kMul:
-+    case NumericBinary::kDiv:
-+    case NumericBinary::kMod: return ScalarRep::kNumber;
-+    case NumericBinary::kLess:
-+    case NumericBinary::kLessEqual:
-+    case NumericBinary::kEqual: return ScalarRep::kBoolean;
++template <typename Registers, typename Value, typename Read, typename Constant,
++          typename Number, typename Binary>
++ScalarStep VisitScalarBytecode(const interpreter::BytecodeArrayIterator& it,
++                               Isolate* isolate, ScalarTarget target,
++                               Registers& regs, Value& acc, Read reg,
++                               Constant constant, Number number, Binary binary) {
++  using BC = interpreter::Bytecode;
++  using enum ScalarStep;
++  using enum NumericBinary;
++  BC bc = it.current_bytecode();
++  if (interpreter::Bytecodes::IsAnyStar(bc)) {
++    regs[it.GetStarTargetRegister().index()] = acc;
++    return kHandled;
 +  }
-+  UNREACHABLE();
-+}
-+
-+inline std::optional<ScalarRep> PureBinaryResult(NumericBinary op,
-+                                                 ScalarRep left,
-+                                                 ScalarRep right) {
-+  if (left != ScalarRep::kNumber || right != ScalarRep::kNumber) return {};
-+  return NumberResult(op);
-+}
-+
-+struct NumericInstruction {
-+  NumericBinary op;
-+  bool swap = false;
-+
-+  static std::optional<NumericInstruction> Decode(interpreter::Bytecode bc) {
-+    using BC = interpreter::Bytecode;
-+    using enum NumericBinary;
-+    switch (bc) {
-+      case BC::kAdd:
-+      case BC::kAddSmi: return NumericInstruction{kAdd};
-+      case BC::kSub:
-+      case BC::kSubSmi: return NumericInstruction{kSub};
-+      case BC::kMul:
-+      case BC::kMulSmi: return NumericInstruction{kMul};
-+      case BC::kDiv:
-+      case BC::kDivSmi: return NumericInstruction{kDiv};
-+      case BC::kMod:
-+      case BC::kModSmi: return NumericInstruction{kMod};
-+      case BC::kTestLessThan: return NumericInstruction{kLess};
-+      case BC::kTestGreaterThan: return NumericInstruction{kLess, true};
-+      case BC::kTestLessThanOrEqual: return NumericInstruction{kLessEqual};
-+      case BC::kTestGreaterThanOrEqual: return NumericInstruction{kLessEqual, true};
-+      case BC::kTestEqualStrict: return NumericInstruction{kEqual};
-+      default: return {};
++  auto apply = [&](NumericBinary op, Value left, Value right) {
++    if (!number(left) || !number(right)) return kReject;
++    acc = binary(op, left, right);
++    return kHandled;
++  };
++  auto immediate = [&](NumericBinary op) {
++    return apply(op, acc, constant(it.GetImmediateOperand(0)));
++  };
++  switch (bc) {
++    case BC::kMov:
++      regs[it.GetRegisterOperand(1).index()] = reg(0);
++      return kHandled;
++    case BC::kLdar:
++      acc = reg(0);
++      return kHandled;
++    case BC::kLdaZero:
++      acc = constant(0);
++      return kHandled;
++    case BC::kLdaSmi:
++      acc = constant(it.GetImmediateOperand(0));
++      return kHandled;
++    case BC::kLdaConstant: {
++      auto value = it.GetConstantForOperand(0, isolate);
++      if (!IsNumber(*value)) return kReject;
++      acc = constant(Object::NumberValue(*value));
++      return kHandled;
 +    }
++    case BC::kToNumber:
++    case BC::kToNumeric:
++      return number(acc) ? kHandled : kReject;
++    case BC::kInc: return apply(kAdd, acc, constant(1));
++    case BC::kDec: return apply(kSub, acc, constant(1));
++    case BC::kNegate: return apply(kMul, acc, constant(-1));
++    case BC::kExpSmi:
++      if (it.GetImmediateOperand(0) != 2) return kReject;
++      return apply(kMul, acc, acc);
++#define VISIT_BINARY(name, simplified)                   \
++    case BC::k##name: return apply(k##name, reg(0), acc); \
++    case BC::k##name##Smi: return immediate(k##name);
++    TURBOLIGHT_FLOAT_BINOPS(VISIT_BINARY)
++#undef VISIT_BINARY
++    case BC::kMod:
++    case BC::kModSmi:
++      // Floating remainder can require a runtime helper and a relocation.
++      if (target == ScalarTarget::kNoCalls) return kReject;
++      return bc == BC::kMod ? apply(kMod, reg(0), acc) : immediate(kMod);
++    // Swap only proven numeric operands. Negating the inverse comparison
++    // would change the result for unordered inputs.
++    case BC::kTestLessThan: return apply(kLess, reg(0), acc);
++    case BC::kTestGreaterThan: return apply(kLess, acc, reg(0));
++    case BC::kTestLessThanOrEqual: return apply(kLessEqual, reg(0), acc);
++    case BC::kTestGreaterThanOrEqual: return apply(kLessEqual, acc, reg(0));
++    case BC::kTestEqualStrict: return apply(kEqual, reg(0), acc);
++    default: return kOther;
 +  }
-+
-+  template <typename Iterator, typename Register, typename Constant, typename Value>
-+  std::pair<Value, Value> Operands(const Iterator& it, Value acc, Register reg,
-+                               Constant constant) const {
-+    if (interpreter::Bytecodes::GetOperandType(it.current_bytecode(), 0) ==
-+        interpreter::OperandType::kImm) {
-+      return {acc, constant(it.GetImmediateOperand(0))};
-+    }
-+    return swap ? std::pair{acc, reg(0)} : std::pair{reg(0), acc};
-+  }
-+};
++}
 +
 +inline const Operator* PureNumberOperator(SimplifiedOperatorBuilder* ops,
 +                                          NumericBinary op) {
 +  using enum NumericBinary;
 +  const Operator* result;
 +  switch (op) {
-+    case kAdd: result = ops->NumberAdd(); break;
-+    case kSub: result = ops->NumberSubtract(); break;
-+    case kMul: result = ops->NumberMultiply(); break;
-+    case kDiv: result = ops->NumberDivide(); break;
++#define SIMPLIFIED_OP(name, simplified) \
++    case k##name: result = ops->Number##simplified(); break;
++    TURBOLIGHT_FLOAT_BINOPS(SIMPLIFIED_OP)
++#undef SIMPLIFIED_OP
 +    case kMod: result = ops->NumberModulus(); break;
 +    case kLess: result = ops->NumberLessThan(); break;
 +    case kLessEqual: result = ops->NumberLessThanOrEqual(); break;
@@ -11949,9 +11883,45 @@ index 00000000..4c5f65cd
 +  return result;
 +}
 +
++// Recovery and fusion both lower the original definitions. Only pure nodes
++// may be rebuilt without threading a new effect or frame state through them.
++inline std::vector<Node*> BindScalarExpression(
++    JSGraph* jsgraph, const ScalarExpression& expression, Node* const* inputs,
++    const std::vector<bool>* used = nullptr) {
++  using Value = ScalarExpression::Value;
++  auto* graph = jsgraph->graph();
++  auto* ops = jsgraph->simplified();
++  std::vector<Node*> nodes(expression.values.size());
++  for (size_t i = 0; i < nodes.size(); ++i) {
++    if (used && !(*used)[i]) continue;
++    const auto& v = expression.values[i];
++    switch (v.kind) {
++      case Value::kInput:
++        nodes[i] = inputs[v.x];
++        break;
++      case Value::kConstant:
++        nodes[i] = jsgraph->ConstantNoHole(v.constant);
++        break;
++      case Value::kSqrt:
++        nodes[i] = graph->NewNode(ops->NumberSqrt(), nodes[v.x]);
++        break;
++      case Value::kSelect:
++        nodes[i] = graph->NewNode(
++            jsgraph->common()->Select(MachineRepresentation::kTagged),
++            nodes[v.x], nodes[v.y], nodes[v.z]);
++        break;
++      case Value::kBinary:
++        nodes[i] = graph->NewNode(PureNumberOperator(ops, v.binary),
++                                  nodes[v.x], nodes[v.y]);
++        break;
++    }
++  }
++  return nodes;
++}
++
 +}  // namespace v8::internal::compiler
 +
-+#endif
++#endif  // V8_COMPILER_TURBOLIGHT_NUMERIC_H_
 diff --git a/src/compiler/turbolight-object-uses.h b/src/compiler/turbolight-object-uses.h
 new file mode 100644
 index 00000000..58734a41
@@ -12258,10 +12228,10 @@ index 00000000..58734a41
 +#endif  // V8_COMPILER_TURBOLIGHT_OBJECT_USES_H_
 diff --git a/src/compiler/turbolight-private.h b/src/compiler/turbolight-private.h
 new file mode 100644
-index 00000000..1e2de99a
+index 00000000..b14a7fe6
 --- /dev/null
 +++ b/src/compiler/turbolight-private.h
-@@ -0,0 +1,427 @@
+@@ -0,0 +1,408 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_PRIVATE_H_
 +#define V8_COMPILER_TURBOLIGHT_PRIVATE_H_
 +
@@ -12359,14 +12329,11 @@ index 00000000..1e2de99a
 +        memory = TurbolightDependencies(graph, loop, &plan_);
 +      }
 +#endif
-+      if (std::getenv("TURBOLIGHT_EXPLAIN")) memory.Explain("private", guarded);
++      if (std::getenv("TURBOLIGHT_EXPLAIN")) memory.Explain(guarded);
 +      if (!bounded) continue;
 +      bounded_.emplace(&header, &loop);
-+      for (OpIndex id : graph.OperationIndices(*header.LastPredecessor())) {
-+        const Operation& op = graph.Get(id);
-+        if (op.Is<LoadTypedElementOp>() || op.Is<StoreTypedElementOp>()) {
-+          if (loop.Index(graph, op.input(3)) == loop.counter) direct_.push_back(id);
-+        }
++      for (const auto& access : loop.accesses) {
++        if (access.index == loop.counter) direct_.push_back(access.operation);
 +      }
 +    }
 +  }
@@ -12404,29 +12371,13 @@ index 00000000..1e2de99a
 +    // endpoints, negative zero, empty trips and out-of-range indices.
 +    V<Float64> original = __ MapToNewGraph(loop.start);
 +    Label<Float64> scalar(this);
-+    auto exact = [&](V<Float64> value) {
-+      auto word = __ TruncateWord64ToWord32(__ TruncateFloat64ToInt64OverflowToMin(value));
-+      GOTO_IF_NOT(__ Float64Equal(__ ChangeInt32ToFloat64(word), value), scalar, original);
-+      return word;
-+    };
-+    auto first = exact(original);
-+    auto end = exact(__ MapToNewGraph(loop.limit));
-+    // Reject negative starts, including -0, before synthesizing lane values.
-+    GOTO_IF(__ Int32LessThan(__ Float64ExtractHighWord32(original), 0),
-+            scalar, original);
-+    if (group.descending) {
-+      GOTO_IF_NOT(__ Int32LessThanOrEqual(0, end), scalar, original);
-+      GOTO_IF_NOT(__ Int32LessThan(end, first), scalar, original);
-+    } else {
-+      GOTO_IF_NOT(__ Int32LessThan(first, end), scalar, original);
-+    }
-+    auto highest = __ ChangeUint32ToUint64(group.descending ? first : __ Word32Sub(end, 1));
-+    GOTO_IF_NOT(__ UintPtrLessThan(highest, length_), scalar, original);
-+    for (auto [index, bound] : loop.bounds) {
-+      DCHECK_EQ(index, loop.counter);
-+      GOTO_IF_NOT(__ UintPtrLessThan(highest, __ MapToNewGraph(bound)), scalar, original);
-+    }
-+    auto next = emitter.Emit(group, first, end, address, restart_);
++    TurbolightTrip trip;
++    trip.Guard(Asm(), loop);
++    trip.GuardBounds(Asm(), loop);
++    GOTO_IF_NOT(trip.eligible, scalar, original);
++    GOTO_IF_NOT(trip.CanPack(Asm(), loop), scalar, original);
++    GOTO_IF_NOT(__ UintPtrLessThanOrEqual(trip.extent, length_), scalar, original);
++    auto next = emitter.Emit(group, trip.first, trip.limit32, address, restart_);
 +    GOTO(scalar, __ ChangeInt32ToFloat64(next));
 +    BIND(scalar, tail);
 +    tails_.emplace(loop.counter, tail);
@@ -12778,6 +12729,131 @@ index 00000000..fb6d5409
 +}
 +
 +#endif
+diff --git a/src/compiler/turbolight-scalar.h b/src/compiler/turbolight-scalar.h
+new file mode 100644
+index 00000000..c49e79db
+--- /dev/null
++++ b/src/compiler/turbolight-scalar.h
+@@ -0,0 +1,119 @@
++// Copyright 2026 Turbolight. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_COMPILER_TURBOLIGHT_SCALAR_H_
++#define V8_COMPILER_TURBOLIGHT_SCALAR_H_
++
++#include <vector>
++
++#include "src/base/logging.h"
++
++namespace v8::internal::compiler {
++
++// The two spellings are Ignition/Turboshaft and TurboFan respectively.
++// Index operations may also run on checked Int32s. Multiplication requires
++// an invariant operand before it can participate in an affine range proof.
++#define TURBOLIGHT_INDEX_BINOPS(V) \
++  V(Add, Add)                     \
++  V(Sub, Subtract)                \
++  V(Mul, Multiply)
++
++#define TURBOLIGHT_FLOAT_BINOPS(V) \
++  TURBOLIGHT_INDEX_BINOPS(V)       \
++  V(Div, Divide)
++
++enum class NumericBinary {
++#define DECLARE_OP(name, simplified) k##name,
++  TURBOLIGHT_FLOAT_BINOPS(DECLARE_OP)
++#undef DECLARE_OP
++  kMod,
++  kLess,
++  kLessEqual,
++  kEqual
++};
++
++// Facts *after* satisfying the input requirements. A Number may still
++// travel in a tagged slot. An opaque JS value cannot authorize arithmetic.
++enum class ScalarKind { kOpaque, kNumber, kBoolean };
++
++inline ScalarKind NumberResult(NumericBinary op) {
++  switch (op) {
++    case NumericBinary::kLess:
++    case NumericBinary::kLessEqual:
++    case NumericBinary::kEqual:
++      return ScalarKind::kBoolean;
++#define NUMBER_RESULT(name, simplified) case NumericBinary::k##name:
++    TURBOLIGHT_FLOAT_BINOPS(NUMBER_RESULT)
++#undef NUMBER_RESULT
++    case NumericBinary::kMod:
++      return ScalarKind::kNumber;
++  }
++  UNREACHABLE();
++}
++
++// The private signature records the required value kind even with tagged
++// transport. Only the ABI may override the natural storage for a Number.
++inline ScalarKind ScalarInputKind(char code) {
++  DCHECK(code == 'D' || code == 'T');
++  return code == 'D' ? ScalarKind::kNumber : ScalarKind::kOpaque;
++}
++
++// Pure definitions in dominance order. Inputs name guarded arguments or
++// loop values. Loads, alias checks, calls and writebacks stay outside this
++// graph. A select consumes a Boolean and two Numbers, never JS truthiness.
++struct ScalarExpression {
++  struct Value {
++    enum Kind { kInput, kConstant, kBinary, kSqrt, kSelect } kind;
++    ScalarKind type;
++    int x = -1, y = -1, z = -1;
++    NumericBinary binary{};
++    double constant = 0;
++  };
++  std::vector<Value> values;
++
++  bool IsNumber(int id) const {
++    return id >= 0 && values[id].type == ScalarKind::kNumber;
++  }
++  int Input(int index, ScalarKind type) {
++    return Define({Value::kInput, type, index});
++  }
++  int Constant(double n) {
++    Value value{Value::kConstant, ScalarKind::kNumber};
++    value.constant = n;
++    return Define(value);
++  }
++  int Binary(NumericBinary op, int x, int y) {
++    if (!IsNumber(x) || !IsNumber(y)) return -1;
++    return Define({Value::kBinary, NumberResult(op), x, y, -1, op});
++  }
++  int Sqrt(int x) {
++    if (!IsNumber(x)) return -1;
++    return Define({Value::kSqrt, ScalarKind::kNumber, x});
++  }
++  int Select(int test, int yes, int no) {
++    if (test < 0 || values[test].type != ScalarKind::kBoolean ||
++        !IsNumber(yes) || !IsNumber(no)) return -1;
++    return Define({Value::kSelect, ScalarKind::kNumber, test, yes, no});
++  }
++
++  void MarkInputs(std::vector<bool>& used) const {
++    for (int i = static_cast<int>(values.size()) - 1; i >= 0; --i) {
++      const auto& v = values[i];
++      if (!used[i] || v.kind == Value::kInput) continue;
++      for (int id : {v.x, v.y, v.z}) {
++        if (id >= 0) used[id] = true;
++      }
++    }
++  }
++
++ private:
++  int Define(Value value) {
++    values.push_back(value);
++    return static_cast<int>(values.size()) - 1;
++  }
++};
++
++}  // namespace v8::internal::compiler
++
++#endif  // V8_COMPILER_TURBOLIGHT_SCALAR_H_
 diff --git a/src/d8/d8.cc b/src/d8/d8.cc
 index 330a6381..9fcec405 100644
 --- a/src/d8/d8.cc

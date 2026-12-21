@@ -1,5 +1,32 @@
 # Ongoing work
 
+## Shared numeric analysis
+
+**Status** — [Implemented](ARCHITECTURE.md#shared-numeric-specialization)
+and compared with `1e155b3`. Gemini 4 Neon approved the changes and
+the follow-up on 21 December 2026.
+
+- [x] Share scalar bytecode interpretation, typed definitions and pure
+  lowering across private calls, reconstruction, fusion and closed groups.
+- [x] Share arithmetic capabilities, loop range guards and memory effects
+  across typed indices, private storage and managed and private SIMD.
+  Keep the recovery decision tied to ownership of prior writes.
+- [x] Rebuild, type-check and pass seven build tests and the native
+  artifact check. Verify the exported V8 patch against the pin and
+  compare the applied sources with the build checkout.
+- [x] Compare [build scaling, runtime and memory](benchmarks/optimization/SHARED.md).
+  The default reverse private loop grew by 78 bytes. The two targeted
+  probes qualified for fusion and private calls with inlining disabled.
+- [x] Verify numeric guards, omitted-field reconstruction, aliasing,
+  effect order and ascending and descending trip guards in both profiles.
+  All 267 compiler tests passed. All 1,329 differential cases agreed
+  across Node 26.15.0, Bun 1.4.5 and both Turbolight profiles.
+
+**Next step** — Use the shared transfer for new scalar operations.
+Keep generic JS on unsupported effects and track image growth when
+enabling additional specializations. The [native fallback work](#speculation-and-representation)
+remains separate.
+
 ## Frontend and executable optimization decisions
 
 **Status** — The [bytecode analysis](ARCHITECTURE.md#scalar-calls-across-module-functions)

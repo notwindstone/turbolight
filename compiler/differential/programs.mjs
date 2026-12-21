@@ -64,6 +64,46 @@ function numericView(type) {
 const tree = fs.readFileSync(new URL("../../benchmarks/trees/fixture.ts", import.meta.url), "utf8");
 
 const fixtures = [
+  // Feed the same operands to guarded private code and a callback lowered
+  // into the caller. Include a NaN comparison and an unordered recursion exit.
+  {
+    name: "shared-scalar-definitions", flags: ["--no-inline"], marker: "unboxed-call=choose ",
+    source: `export function choose(x: number, y: number) {
+        const d = x / y;
+        return d >= 1 ? -(d ** 2) : x - y;
+      }
+      export function square(n: number, value: number): number {
+        if (n >= 1) return square(0, -(value ** 2));
+        return +value;
+      }
+      export function run(x: number, y: number) {
+        const values = [x, y];
+        const filtered = values.filter(v => v / v <= 1)
+          .map(v => -(v ** 2)).reduce((a, b) => a - b, 0);
+        return observe(choose(x, y), square(x / y, x), filtered);
+      }`,
+    batches: pairs,
+  },
+  {
+    name: "shared-scalar-recovery", flags: ["--no-inline"],
+    marker: "field-demand=10 parameters=1 results=1",
+    source: `export function pack(x: number, y: number) {
+        return {live: x, omitted: x === y ? 1 / y : -(y ** 2)};
+      }
+      export function read(p: ReturnType<typeof pack>) { return p.live; }
+      export function run(x: number, y: number, replace: boolean) {
+        if (replace) {
+          // @ts-expect-error Replace the live binding after demand analysis.
+          read = (p: ReturnType<typeof pack>) => p.omitted;
+        }
+        const p = pack(x, y);
+        return observe(read(p));
+      }`,
+    batches: [
+      { calls: ["[2,3,false]", "[0,-0,true]", "[1,2,false]"], nativePrefix: 1 },
+      ...independent(["[1,2,true]", "[1,1,true]", '[0,"0",true]', "[1,-0,true]"]),
+    ],
+  },
   ...["x + 1", "x + 1 as number", "x + 1 satisfies number", "<number>x + 1"].map((expr, i) => ({
     name: `erased-private-call-${i}`, flags: ["--no-inline"], marker: "unboxed-call=inc ",
     source: `export function inc(x: number) { return ${expr}; }

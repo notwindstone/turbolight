@@ -821,9 +821,9 @@ the method.
 When graph construction encounters a closure, the frozen profile can
 run the fusion pass. The reducer checks the actual closure kind, arity
 and available bytecode from eager module compilation. It follows locals
-and the accumulator to build a straight-line numeric expression using
-TurboFan operators. Parameters and numeric
-constants are the only inputs. Comparisons can terminate a predicate.
+and the accumulator with the [shared scalar analysis](#shared-numeric-specialization).
+Parameters and numeric constants are the only inputs. Comparisons can
+terminate a predicate.
 The initial accumulator must be a numeric constant. Reversing the traversal
 also requires that preceding callbacks ignore their index. Unsupported
 operations leave the original calls in place.
@@ -913,34 +913,74 @@ An object that escaped only through the log call can then stay virtual.
 
 ### Shared numeric specialization
 
-`turbolight-numeric.h` separates the meaning of an operation from its
-encoding and from the proof that a particular use is safe. The bytecode
-decoder preserves register/accumulator order and puts an immediate on the
-right. It expresses `>` and `>=` by swapping the inputs of `<` and `<=`,
-not by negating a comparison (which would change the result for NaN).
-Private leaves and collection callbacks use this decoder directly.
+**Implemented subset.** The compiler host shares the meaning of scalar
+bytecodes, the facts needed to use them and the range and memory proofs
+for typed loops. V8 still handles general JS operators and their ordinary
+feedback, effects and frame states. The [broader analysis proposal](#shared-value-and-effect-analysis)
+includes facts that these bounded analyses do not infer.
 
-The shared rule is deliberately narrow: two proven numbers give a pure
-numeric operation with a Number or Boolean result. A tagged value is not a
-proof of Number. Failure means **no specialization**, not that the original
-JavaScript operation necessarily has an effect. Each consumer supplies the
-proof in its own IR:
+**From bytecode to values.** `VisitScalarBytecode` in
+`v8/src/compiler/turbolight-numeric.h` follows register copies, the
+accumulator and numeric constants for private leaves, collection callbacks
+and closed groups. Each consumer must prove a Number for each operand,
+even when the computed result is dead. An unsupported scalar operation
+rejects the candidate. A non-scalar bytecode passes to the enclosing
+analysis, which must account for its effects or reject it.
 
-* Fusion tracks the representation of each expression slot. Only predicates
-  may return a Boolean. Numeric operators cannot consume one. The loop's
-  element guards, index and accumulator establish the input facts.
-* A private leaf tracks a representation for each bytecode definition.
-  The caller checks every numeric input, even when field demand removes
-  it from the private signature. Reconstruction and fusion use the same
-  pure TurboFan operators. Opaque tagged values can only be forwarded.
-* Closed groups impose Number constraints on both operands and solve them
-  together with call signatures and field layouts. Comparisons feed branches
-  directly. The x64 emitter supports neither remainder nor `<=` and declines
-  those groups before emission.
+The transfer keeps immediates on the right, implements negation by
+multiplication by −1 and accepts an immediate exponent of two as a square.
+It implements `>` and `>=` by exchanging the inputs of `<` and `<=`.
+Negating the inverse comparison would change the result for NaN.
+Remainder is available to TurboFan. The private backends decline it
+because it can require an external helper.
 
-This contract does not prove that a surrounding call, field read, allocation
-or store is replayable. The enclosing pass still owns those proofs, the
-guards and the bailout continuation.
+`ScalarExpression` in `turbolight-scalar.h` records each definition once,
+in dominance order. Number, Boolean and opaque JS values have distinct
+uses. Comparisons produce Booleans for predicates or selects. Arithmetic
+cannot consume those Booleans or an opaque value. A Number can travel
+through the tagged ABI and still requires its guard. The machine graph
+and the caller walk the same definitions from complementary sets of
+result roots. `BindScalarExpression` emits the pure TurboFan nodes for
+both omitted fields and fused callbacks. The closed-group solver instead
+links Number requirements across recursive signatures and fields before
+emitting any x64 instructions. It consumes comparisons at the next branch.
+
+**Guards and recovery.** An arithmetic proof covers only the scalar
+operation. The surrounding transformation owns the effects and chooses a
+point from which execution can continue.
+
+| Region | Required evidence | On failure |
+| --- | --- | --- |
+| [Private call](#scalar-calls-across-module-functions) | Check captured target, current field owners, maps, write aliases and the full numeric signature before pruning arguments or committing stores. | Resume at the original call after argument evaluation. Rebuild omitted fields from guarded values. |
+| [Closed group](#closed-recursive-calls-on-x64) | Check transitive targets and numeric inputs at entry. Confine all writes to private records. | Entry guards can deoptimize. After private exhaustion unwind and restart the original graph. |
+| [Fused callbacks](#numeric-array-pipelines) | Validate maps, protectors, numeric inputs and a replayable effect chain. | An eager exit can repeat pure iterations from the first eliminated call. |
+| [Typed loop](#loop-analysis-and-native-fallback) | Prove or guard the counter range and every participating view. Prove independence before grouping iterations. | Keep scalar execution on a guard miss. A poll resumes after completed managed stores. Only a validated private region can discard its writes and restart. |
+
+**From scalar indices to packed loops.** The common arithmetic list
+connects Ignition, simplified operators, Float64 machine operations,
+private buffer eligibility and packed lowering. Its checked index subset
+drives both walks in `turbolight-indices.h` and the Word64 endpoint and
+Word32 loop operations in `turbolight-loops.h`. A predicted integer is
+still speculative until the checks or range proof succeed.
+
+`TurbolightLoopPlan` records each access in program order with its view,
+pointers, element type, width, canonical index and read or write effect.
+Initialization, dependency analysis, direct addressing and SIMD consume
+those records. `TurbolightTrip` derives a common exclusive extent and
+guards exact endpoints, overflow, direct bounds and signed zero. Managed
+loops may hoist available checks. A private region can also prove a bound
+from its checked allocation length. The dependency analysis supplies the
+restart or resume policy to the packed emitter.
+
+Constructing the scalar definitions and walking backward from result
+roots take linear work and space in the definition count. Register lookup,
+path interning, branch merges and recursive signature constraints belong
+to the enclosing, separately bounded analyses. Fusion limits a callback
+to 256 bytecode bytes. A loop admits at most 128 operations by V8's upper
+bound and eight affine terms. Dependence analysis compares at most
+`A × (A + 1) / 2` pairs for `A` accesses, including store self-pairs.
+The shared facts live only during compilation. They add no serialized
+records or extra loop versions. See the [build and runtime measurements](benchmarks/optimization/SHARED.md).
 
 ### Recursive groups in Turboshaft
 
