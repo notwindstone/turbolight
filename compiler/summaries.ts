@@ -20,9 +20,3 @@ export class SummaryGraph<Fact, Context> {
     }
   }
 }
-
-export function merge<T>(into: Set<T>, from: Iterable<T>) {
-  const size = into.size;
-  for (const value of from) into.add(value);
-  return size !== into.size;
-}

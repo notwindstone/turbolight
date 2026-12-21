@@ -113,65 +113,26 @@ test("escape summaries propagate through aliases and recursive calls", t => {
     assert.deepEqual(info.writes, ["x"]);
     assert.deepEqual(info.effects, ["publish"]);
   }
-  assert.equal(ir.allocations[0].reason, "publish");
   for (const [fn, effect] of Object.entries({ capture: "capture", identity: "identity",
     forward: "return", fail: "throw", opaque: "unknown-call" }))
     assert.deepEqual(summary(fn).effects, [effect]);
 });
 
-test("observable objects and open helper expressions keep ordinary calls", t => {
-  const { ir } = compileUnit(source(t, `
-    type P = { x: number };
-    let bias = 1;
-    export function mutate(p: P) { return p.x++; }
-    export function read(p: P) { return p.x; }
-    export function open(p: P) { return p.x + bias; }
-    export function run(x: number) {
-      const p = { x: x };
-      const a = read(p) + read(p);
-      const q = { x: x };
-      const b = { q };
-      return mutate({x: x}) + open({x: x}) + read(q) + a + b.q.x;
-    }
-  `));
-  assert.deepEqual(ir.allocations.map(a => a.reason),
-    ["not-single-call", "unknown", "not-single-call", "mutation", "unsupported-expression"]);
-});
-
-test("the private numeric ABI excludes JS effects and unbounded expressions", t => {
+test("function declarations carry predictions even for unsupported bodies", t => {
   const { ir } = compileUnit(source(t, `
     let captured = 3;
-    export function safe(x: number) { return x * 1_000 + 0.125; }
+    export function safe(this: void, x: number) { return x * 1_000 + 0.125; }
     export function state(x: number) { return x + captured; }
     export function nested(x: number) { return safe(x); }
     export function defaults(x = 1) { return x + 1; }
     export function object(x: {y:number}) { return x.y; }
     export async function suspend(x: number) { return x; }
     export function* generate(x: number) { return x; }
-    export function deep(x: number) { return x+(x+(x+(x+(x+(x+x))))); }
   `));
-  assert.deepEqual(ir.functions.filter(f => f.numericLeaf).map(f => f.name), ["safe"]);
-  const { arity, program } = ir.functions[0].numericLeaf;
-  assert.equal(arity, 1);
-  assert.deepEqual(program.map(op => typeof op === "string" ?
-    Buffer.from(op, "hex").readDoubleLE() : op), [0, 1000, 11, 0.125, 9]);
-});
-
-test("return plans require a closed pair of own numeric data properties", t => {
-  const { ir } = compileUnit(source(t, `
-    let captured = 1;
-    export function direct(x: number, y: number) { return {y, x}; }
-    export function state(x: number) { return {a: x, b: captured}; }
-    export function getter(x: number) { return {a: x, get b() { return x; }}; }
-    export function key(x: number) { return {a: x, ["b"]: x}; }
-    export function triple(x: number) { return {a: x, b: x, c: x}; }
-    export function alias(x: number) { const p = {a: x, b: x}; return p; }
-    export function effect(x: number) { return {a: x, b: ++captured}; }
-  `));
-  const eligible = ir.functions.filter(f => f.numericLeaf?.result);
-  assert.deepEqual(eligible.map(f => f.name), ["direct"]);
-  assert.deepEqual(eligible[0].numericLeaf.program, [1, 0]);
-  assert.deepEqual(eligible[0].numericLeaf.result.fields, ["y", "x"]);
+  assert.deepEqual(ir.functions.map(f => f.parameterTypes), [
+    ["Number"], ["Number"], ["Number"], ["Number"], ["Unknown"], ["Number"], ["Number"],
+  ]);
+  assert.doesNotMatch(JSON.stringify(ir), /"program"|"\w+Leaf"|"writebacks"/);
 });
 
 test("virtual sites preserve field order, identity, aliases and original effect spans", t => {
@@ -200,8 +161,9 @@ test("virtual sites preserve field order, identity, aliases and original effect 
   assert.notEqual(a.shape, c.shape);
   assert.deepEqual(shapes[a.shape].keys, ["x", "tag", "active", "ref"]);
   assert.deepEqual(a.fields.map(v => values[v].type), ["number", "string", "boolean", "reference"]);
-  assert.deepEqual(a.fields.map(v => values[v].index), [0, 1, 2, 3]);
-  assert.equal(values[returned.fields[0]].op, "binary");
+  for (const id of [...a.fields, ...returned.fields]) {
+    assert.deepEqual(Object.keys(values[id]).sort(), ["span", "type"]);
+  }
   assert.equal(a.aliases.length, 2);
   assert.deepEqual(a.uses.map(u => u.op), ["store", "argument"]);
   assert.equal(a.uses[1].target, ir.functions[1].id);
@@ -223,25 +185,11 @@ test("unknown values keep bytecode evaluation and dynamic shapes have no recipe"
   `));
   const { objects, values } = ir.virtualObjects;
   assert.equal(objects.length, 1);
-  assert.equal(values[objects[0].fields[0]].op, "evaluate");
+  assert.equal(values[objects[0].fields[0]].type, "number");
   assert.deepEqual(ir.allocations.map(a => a.object), [0, undefined, undefined, undefined]);
 });
 
-test("result demand joins reads within a caller and isolates escapes", t => {
-  const { ir } = compileUnit(source(t, `
-    export function pack(x: number) { return { a:x, b:x+1, c:x+2 }; }
-    export function one(x: number) { return pack(x).a + pack(x).c; }
-    export function two(x: number) { return pack(x).b; }
-    export function all(x: number) { return pack(x); }
-    export function effect(x: number) { return {a:x, b:Math.random()}; }
-    export function use(x: number) { return effect(x).a; }
-  `));
-  const [pack, one, two, , effect] = ir.functions;
-  assert.deepEqual(pack.resultDemand, [{ caller: one.id, mask: "101" }, { caller: two.id, mask: "010" }]);
-  assert.equal(effect.aggregateLeaf, undefined);
-});
-
-test("recursive summaries propagate nested reads and writes to result demands", t => {
+test("recursive summaries propagate nested reads and writes across aliases", t => {
   const { ir } = compileUnit(source(t, `
     export function make(x: number) { return {a: {x, y: x}, b: x}; }
     type Item = ReturnType<typeof make>;
@@ -255,8 +203,6 @@ test("recursive summaries propagate nested reads and writes to result demands", 
   const fn = name => ir.functions.find(f => f.name === name);
   assert.deepEqual(fn("relay").parameters[0].readPaths, ["a.x"]);
   assert.deepEqual(fn("bump").parameters[0].writePaths, ["a.y"]);
-  assert.deepEqual(fn("make").resultDemand, [{ caller: fn("run").id, mask: "100" }]);
-  assert.equal(fn("relay").pathLeaf, undefined);
 });
 
 test("summaries retain the path to a mutated child and bound recursive paths", t => {
@@ -275,23 +221,8 @@ test("summaries retain the path to a mutated child and bound recursive paths", t
   assert.deepEqual(fn("grandparent").parameters[0].writePaths, ["child.child.x"]);
   assert.deepEqual(fn("grandparent").parameters[0].writes, ["child"]);
   assert.deepEqual(fn("recurse").parameters[0].effects, ["unknown-path"]);
-  assert.deepEqual(fn("increment").mutationLeaf.writebacks, [0]);
-  for (const name of ["unsafe", "capture", "unknown", "recurse"])
-    assert.equal(fn(name).mutationLeaf, undefined);
-});
-
-test("conditional publication declines untracked identities and unbounded continuations", t => {
-  const { ir } = compileUnit(source(t, `
-    declare function send(p:{x:number}):void;
-    export function safe(x:number) { const p = {x}; if (x) send(p); return p.x; }
-    export function always(x:number) { const p = {x}; send(p); return p.x; }
-    export function closure(x:number) { const p = {x}; if (x) send(p); return () => p; }
-    export function leak(x:number) { const p = {x}; if (x) send(p); return p; }
-    export function loop(x:number) { const p = {x}; while (x--) { if (x) send(p); } }
-    export function handlers(x:number) { const p = {x}; try { if (x) send(p); } finally { x++; } }
-    export async function suspend(x:number) { const p = {x}; if (x) send(p); await x; return p.x; }
-  `));
-  assert.deepEqual(ir.allocations.map(a => !!a.deferred), [true, false, false, false, false, false, false]);
+  assert.deepEqual(fn("increment").parameters[0].writes, ["x"]);
+  assert.deepEqual(fn("capture").parameters[0].reads, ["x"]);
 });
 
 test("typed-array element accesses and extended numeric ops emit predictions safely", t => {
@@ -434,6 +365,7 @@ test("anonymous inline object types collect physical layouts by structural key",
   const unit = compileUnit(source(t, `
     export function makeA(x: number, y: number) { return { x, y }; }
     export function makeB(x: number, y: number) { return { y, x }; }
+    export function nested(x: number, y: number) { return { point: { x, y } }; }
     export function sum(p: { x: number; y: number }): number { return p.x + p.y; }
     export function check(v: string | null | undefined | { success: boolean }): number {
       if (v == null || typeof v === "string") return 0;

@@ -1,9 +1,7 @@
 import * as ts from "./typescript.ts";
-import { unwrap, type FunctionId, type Numeric } from "./ast.ts";
+import { type FunctionId, type Numeric } from "./ast.ts";
 import type { UseInfo } from "./escape.ts";
-import { at, type AggregateLeaf, type ModuleIR, type NumericLeaf, type ObjectUse, type ObjectRecipe,
-  type Recipe, type Span, type ValueType, type VirtualObject } from "./ir.ts";
-import { binaryOpFor, isBinaryOperator, LeafLimit, LeafProgramBuilder, RecipeRef } from "./leaf-isa.ts";
+import { at, type ModuleIR, type ObjectUse, type Span, type ValueType, type VirtualObject } from "./ir.ts";
 
 type Owner = ts.FunctionDeclaration | undefined;
 
@@ -12,7 +10,6 @@ type Owner = ts.FunctionDeclaration | undefined;
 export function createVirtualObjects(source: ts.SourceFile, checker: ts.ModuleQueries,
                                      ir: ModuleIR, id: FunctionId, numeric: Numeric) {
   const { shapes, objects, values } = ir.virtualObjects;
-  const expressions: ts.Expression[] = [];
   const layouts = new Map<string, number>();
   const byNode = new Map<ts.ObjectLiteralExpression, VirtualObject>();
   const span = (n: ts.Node): Span => [n.getStart(source), n.end];
@@ -26,39 +23,6 @@ export function createVirtualObjects(source: ts.SourceFile, checker: ts.ModuleQu
       if (members.every(t => t.flags & mask)) return kind;
     }
     return "unknown";
-  }
-
-  function parameterIndex(n: ts.Expression, owner: Owner) {
-    if (!ts.isIdentifier(n) || !owner) return -1;
-    const symbol = ts.isShorthandPropertyAssignment(n.parent)
-      ? checker.getShorthandAssignmentValueSymbol(n.parent) : checker.getSymbolAtLocation(n);
-    const declaration = symbol?.valueDeclaration?.resolve();
-    return owner.parameters.findIndex(p => p === declaration);
-  }
-
-  function value(node: ts.Expression, owner: Owner): number {
-    const n = unwrap(node);
-    const type = typeOf(n);
-    const index = parameterIndex(n, owner);
-    let operation: Recipe;
-    const operator = ts.isBinaryExpression(n) ? n.operatorToken.getText(source) : "";
-    const child = ts.isObjectLiteralExpression(n) && byNode.get(n);
-    if (child) operation = { op: "object", object: child.id };
-    else if (index >= 0) operation = { op: "parameter", index };
-    else if (ts.isNumericLiteral(n)) operation = { op: "number", text: n.text };
-    else if (ts.isStringLiteral(n)) operation = { op: "string", text: n.text };
-    else if (n.kind === ts.SyntaxKind.TrueKeyword || n.kind === ts.SyntaxKind.FalseKeyword)
-      operation = { op: "boolean", value: n.kind === ts.SyntaxKind.TrueKeyword };
-    else if (ts.isBinaryExpression(n) && type === "number" &&
-        numeric(n.left) && numeric(n.right) && isBinaryOperator(operator)) {
-      operation = { op: "binary", operator,
-        left: value(n.left, owner), right: value(n.right, owner) };
-    } else {
-      // Preserve the actual bytecode value even for expressions with effects.
-      operation = { op: "evaluate" };
-    }
-    expressions.push(node);
-    return values.push({ type, span: span(node), ...operation }) - 1;
   }
 
   function declare(node: ts.ObjectLiteralExpression, owner: Owner) {
@@ -79,7 +43,7 @@ export function createVirtualObjects(source: ts.SourceFile, checker: ts.ModuleQu
       shapes.push({ prototype: "Object", keys });
     }
     const object: VirtualObject = { id: objects.length, owner: owner ? id(owner) : ir.moduleId,
-      span: span(node), shape, fields: initializers.map(n => value(n, owner)),
+      span: span(node), shape, fields: initializers.map(n => values.push({ span: span(n), type: typeOf(n) }) - 1),
       aliases: [], uses: [] };
     objects.push(object);
     byNode.set(node, object);
@@ -123,76 +87,5 @@ export function createVirtualObjects(source: ts.SourceFile, checker: ts.ModuleQu
     object.effects = [...info.effects].sort();
   }
 
-  return { declare, expression: (i: number) => at(expressions, i), lookup: (node: ts.ObjectLiteralExpression) => byNode.get(node), fields, recordUses };
-}
-
-// Postorder preserves separate identities for siblings with the same shape.
-// Negative references name earlier objects, nonnegative ones name scalars.
-export function flatten(ir: ModuleIR, root: VirtualObject) {
-  const { values, shapes, objects } = ir.virtualObjects;
-  const tree: ObjectRecipe[] = [];
-  const scalars: number[] = [];
-  const paths: string[] = [];
-  let budget: number = LeafLimit.MaxTreeFields;
-  function collect(object: VirtualObject, prefix: string, depth: number): number | undefined {
-    const keys = at(shapes, object.shape).keys;
-    if (!keys.length || keys.length > LeafLimit.MaxAggregateFields ||
-        depth > LeafLimit.MaxPathDepth || (budget -= keys.length) < 0) return;
-    const refs: number[] = [];
-    for (const [i, index] of object.fields.entries()) {
-      const field = at(values, index);
-      const path = prefix + at(keys, i);
-      if (field.op === "object") {
-        const child = collect(at(objects, field.object), path + ".", depth + 1);
-        if (child === undefined) return;
-        refs.push(child);
-      } else if (field.op === "boolean") {
-        refs.push(field.value ? RecipeRef.True : RecipeRef.False);
-      } else {
-        refs.push(scalars.length);
-        paths.push(path);
-        scalars.push(index);
-      }
-    }
-    if (tree.length >= LeafLimit.MaxAggregateFields) return;
-    return -tree.push({ keys, refs });
-  }
-  if (collect(root, "", 0) === undefined || !scalars.length || scalars.length > LeafLimit.MaxAggregateFields) return;
-  const structured = tree.length > 1 || scalars.length !== root.fields.length;
-  return { tree: structured ? tree : undefined, scalars, paths };
-}
-
-// Lower closed return recipes to the compact numeric ABI or typed TLS5.
-// Tagged fields may only forward existing inputs. Computations that could
-// need a JS conversion or a heap reference keep their original JS call.
-export function returnLeaf(ir: ModuleIR, object: VirtualObject, inputs: string,
-                           layout: NonNullable<ReturnType<typeof flatten>>, specialize: boolean):
-    AggregateLeaf | Omit<NumericLeaf, "arity"> | undefined {
-  const { scalars, tree } = layout;
-  const { values, shapes } = ir.virtualObjects;
-  const outputs = scalars.map(i => at(values, i).type === "number" ? "D" : "T").join("");
-  const compact = !tree && !specialize && inputs.length <= LeafLimit.MaxCompactInputs && !inputs.includes("T") && outputs === "DD";
-  const builder = new LeafProgramBuilder(compact);
-  function emit(index: number): boolean {
-    const value = at(values, index);
-    if (value.type !== "number" && value.op !== "parameter") return false;
-    if (value.op === "binary") {
-      return emit(value.left) && emit(value.right) && builder.pushBinary(binaryOpFor(value.operator));
-    }
-    if (value.op === "parameter") {
-      return inputs[value.index] === (value.type === "number" ? "D" : "T") && builder.pushInput(value.index);
-    }
-    if (value.op === "number") {
-      return builder.pushConstant(Number(value.text));
-    }
-    return false;
-  }
-  for (const index of scalars) {
-    if (!emit(index)) return;
-    if (!compact && !builder.pushResult()) return;
-  }
-  const program = builder.finish();
-  if (!program) return;
-  const result = { object: object.id, fields: at(shapes, object.shape).keys, span: object.span };
-  return compact ? { program, result } : { program, inputs, outputs, result, ...(tree && { tree }) };
+  return { declare, lookup: (node: ts.ObjectLiteralExpression) => byNode.get(node), fields, recordUses };
 }

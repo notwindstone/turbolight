@@ -8,7 +8,7 @@ import { compileUnit } from "../frontend.ts";
 // Transitional lowering for the existing d8 reader. Never merge facts
 // from distinct declarations with the same debug name.
 export function legacyHints(ir: ModuleIR, input: string) {
-  if (ir.version !== 1) throw new Error("Unsupported frontend IR version");
+  if (ir.version !== 2) throw new Error("Unsupported frontend IR version");
   const lines = [
     "# Turbolight TypeScript-derived static hints (speculative; not proven types)",
     "# Source: " + path.resolve(input).replace(/[\r\n]/g, " "),

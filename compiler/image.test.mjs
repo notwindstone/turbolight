@@ -136,6 +136,112 @@ function compileFixture(t, source, mode, names, options = []) {
   return { image, ir, run, diagnostics: build.stderr };
 }
 
+for (const profile of [[], ["--compat"]]) {
+  for (const policy of [[], ["--no-inline"]]) {
+    const flags = [...profile, ...policy, "--explain"];
+    test(`erased assertions preserve private call selection and recovery ${flags.join(" ")}`, t => {
+      const probe = expression => {
+        const { run, image, diagnostics, ir } = compileFixture(t, `
+          export function inc(x: number) { return ${expression}; }
+          export function run(x: number) {
+            const result = inc(x);
+            return typeof result + ":" + result;
+          }
+        `, "--module", "run", flags);
+        const result = run("[1]", '["4"]', "[2]");
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stdout, "number:2\nstring:41\nnumber:3\n");
+        const tiers = [...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(m => m[1]);
+        assert.equal(tiers.length, 3);
+        assert.equal(tiers[0], "1");
+        const specialized = /unboxed-call=inc f64=1 result=f64/.test(diagnostics);
+        assert.equal(specialized, policy.length > 0, diagnostics);
+        return { javascript: fs.readFileSync(path.join(path.dirname(image), "module.mjs"), "utf8"),
+          hints: ir.callHints, specialized, tiers, inlinees: result.stderr.match(/inlinees=\d+/)?.[0] };
+      };
+      const plain = probe("x + 1");
+      assert.deepEqual(probe("x + 1 as number"), plain);
+      assert.deepEqual(probe("x + 1 satisfies number"), plain);
+    });
+  }
+}
+
+test("a private call follows bytecode definitions through locals and erased receivers", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    export function pack(this: void, v: number) {
+      const twice = v! * 2;
+      const pair = {a: twice, b: twice - (v as number)};
+      return pair;
+    }
+    export function use(p: ReturnType<typeof pack>) {
+      const x = p.a;
+      return x + p["b"];
+    }
+    export function run(v: number) { return (use as typeof use)(pack(v)!); }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /unboxed-call=pack f64=1 result=f64,f64/);
+  assert.match(diagnostics, /unboxed-call=use f64=2 result=f64/);
+  const result = run("[4]", '["5"]', "[6]");
+  assert.equal(result.stdout, "12\n15\n18\n", result.stderr);
+});
+
+test("private arguments and returns use bytecode when literal hints are absent", t => {
+  const { run, diagnostics, ir } = compileFixture(t, `
+    export function pack(x: number) { return {"x": x, "y": x + 1}; }
+    export function sum(p: ReturnType<typeof pack>) { return p.x + p.y; }
+    export function run(x: number) {
+      const other = {"x": x, "y": x + 1};
+      return sum(pack(x)) + sum(other);
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.ok(!ir.generatedSites.some(s => s.operation.startsWith("literal:")));
+  assert.match(diagnostics, /unboxed-call=pack f64=1 result=f64,f64/);
+  assert.equal(diagnostics.match(/unboxed-call=sum f64=2 result=f64/g)?.length, 2, diagnostics);
+  const result = run("[1]", '["4"]', "[2]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "6\n441441\n10\n");
+});
+
+test("bytecode rejects hidden effects, unsupported control flow and shared result identities", t => {
+  const { run, diagnostics } = compileFixture(t, `
+    let captured = 1;
+    export function state(x: number) { return x + captured; }
+    export function hidden(x: number) { ++captured; return x * 2; }
+    export function defaults(x = 1) { return x + 1; }
+    export function nested(x: number) { return hidden(x); }
+    export function pair(x: number) { const a = {x}; return {a, b: a}; }
+    export function branch(x: number) { if (x < 0) ++captured; return x; }
+    export function run(x: number) {
+      const p = pair(x);
+      return [state(x), defaults(x), nested(x), branch(x), captured, p.a === p.b].join();
+    }
+  `, "--module", "run", ["--no-inline", "--explain"]);
+  assert.doesNotMatch(diagnostics, /unboxed-call=|aggregate-call=/);
+  const result = run("[2]", "[-1]");
+  assert.equal(result.stdout, "3,3,4,2,2,true\n1,0,-2,-1,4,true\n", result.stderr);
+});
+
+test("over-budget paths and unguarded dead property reads keep the JS call", t => {
+  const fields = Array.from({ length: 253 }, (_, i) => `k${i}`);
+  const { diagnostics, run } = compileFixture(t, `
+    export function wide(p: { ${fields.map(f => f + ": number").join(";")} }) {
+      return ${fields.map(f => "p." + f).join(" + ")};
+    }
+    export function unsafe(p: {x:number, child:object}) {
+      const discarded = p.child;
+      p.x++;
+      return p.x;
+    }
+    export function run(x: number) {
+      const p = {x, child: {}};
+      return unsafe(p) + wide({${fields.map(f => f + ": x").join(",")}});
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.doesNotMatch(diagnostics, /unboxed-call=|aggregate-call=|writebacks=/);
+  const result = run("[2]");
+  assert.equal(result.stdout, "509\n", result.stderr);
+});
+
 test("a relocated dispatch handle follows the helper through deoptimization", t => {
   const { image } = compileFixture(t, `
     export function make() {
@@ -430,7 +536,7 @@ test("non-inlined scalar calls preserve field order, original entry and deopt st
     }
   `, "--module", "run", ["--explain", "--no-inline"]);
   assert.match(diagnostics, /unboxed-call=score f64=2 result=f64/);
-  assert.equal(ir.generatedScalarCalls.length, 1);
+  assert.equal(ir.callHints.mode, "unboxed");
   const result = run("[3]", '["4"]', "[5]");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "31\n42\n53\n");
@@ -476,7 +582,7 @@ for (const abi of ["tagged", "unboxed", "pair-return", "wide", "wide-pruned", "n
     const input = path.join(dir, "module.mjs");
     const sites = path.join(dir, "sites");
     fs.writeFileSync(sites, encodeSites(fs.readFileSync(input, "utf8"),
-      ir.generatedSites, ir.generatedScalarCalls));
+      ir.generatedSites, ir.callHints));
     // Check the final x64 caller. A redirect in the graph alone does not
     // prove that TurboFan removed the allocation and its field stores.
     const dump = execFileSync(host, ["--print-opt-code", "--no-turbo-inlining",
@@ -491,7 +597,7 @@ for (const abi of ["tagged", "unboxed", "pair-return", "wide", "wide-pruned", "n
     if (abi === "tagged") {
       assert.doesNotMatch(fs.readFileSync(input, "utf8"), /__tl_scalar_/);
       assert.deepEqual(ir.nativeEntries, ["run", "score"]);
-      assert.equal(ir.generatedScalarCalls[0].tagged, true);
+      assert.equal(ir.callHints.mode, "tagged");
       assert.match(caller, /call 0x[0-9a-f]+ +<\+0x[0-9a-f]+>/);
       assert.match(caller, /mulsd[\s\S]*addsd/);
     } else {
@@ -890,7 +996,7 @@ test("generalizing a private prefix invalidates its compiled reader on the first
   assert.equal(output, "6 8 true true\nfalse a2\nfalse b3\ntrue 9\nfalse c4\n");
 });
 
-test("a single-use mixed literal passes stack fields to a numeric consumer", t => {
+test("a mixed literal passes only the two fields read by the numeric consumer", t => {
   const { run, diagnostics } = compileFixture(t, `
     export function sum(p: {a:number, b:number, c:number, d:number, e:number,
                              f:number, g:number, h:number, i:number, name:string}) {
@@ -901,7 +1007,7 @@ test("a single-use mixed literal passes stack fields to a numeric consumer", t =
       return sum(point);
     }
   `, "--module", "run", ["--explain", "--no-inline"]);
-  assert.match(diagnostics, /aggregate-call=sum inputs=DDDDDDDDDT outputs=D stack-in=1 stack-out=0/);
+  assert.match(diagnostics, /unboxed-call=sum f64=2 result=f64/);
   const result = run("[9]", '["7"]');
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "11\n72\n");
@@ -922,7 +1028,7 @@ test("single tagged results forward references without a numeric conversion", t 
     }
   `, "--module", "run", ["--explain", "--no-inline"]);
   assert.match(diagnostics, /aggregate-call=wrap inputs=T outputs=T/);
-  assert.match(diagnostics, /aggregate-call=pick inputs=TTTTT outputs=T stack-in=1/);
+  assert.match(diagnostics, /aggregate-call=pick inputs=T outputs=T stack-in=0/);
   const result = run("[3]");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "true\n");
@@ -945,13 +1051,30 @@ test("the largest in-object return preserves the last stack slot", t => {
   assert.equal(result.stderr.match(/native=1 feedback=0 unchanged=1/g)?.length, 2);
 });
 
-function rejectPlans(image, ir, plans) {
+test("site input rejects corrupt predictions and retired executable formats", t => {
+  const { image, ir } = compileFixture(t, `
+    export function pack(x: number, tag: string) { return {x, tag}; }
+    export function run(x: number) { return pack(x, "ok").x; }
+  `, "--module", "run", ["--no-inline"]);
   const dir = path.dirname(image);
   const input = path.join(dir, "module.mjs");
   const source = fs.readFileSync(input, "utf8");
   const sites = path.join(dir, "bad-sites");
-  for (const plan of plans) {
-    fs.writeFileSync(sites, encodeSites(source, ir.generatedSites, [plan]));
+  const [decl] = ir.callHints.declarations;
+  assert.equal(decl.parameters, "DT");
+  const encode = (declarations, mode = "unboxed") =>
+    encodeSites(source, ir.generatedSites, { declarations, mode, prune: false });
+  const valid = encode([decl]);
+  assert.equal(valid.subarray(0, 4).toString(), "TLSC");
+  const stale = encodeSites(source, ir.generatedSites);
+  stale.write("TLSB");
+  for (const bytes of [
+    Buffer.concat([stale, Buffer.alloc(4)]), valid.subarray(0, -1), Buffer.concat([valid, Buffer.alloc(1)]),
+    encode([decl], "unsafe"), encode([decl, decl]), encode([{ ...decl, end: 0 }]),
+    encode([{ ...decl, parameters: "" }]), encode([{ ...decl, parameters: "DX" }]),
+    encode([{ ...decl, end: source.length + 1 }]),
+  ]) {
+    fs.writeFileSync(sites, bytes);
     const child = spawnSync(host, ["--no-enable-lazy-source-positions", "-e", `
       const app = Turbolight.cacheModule(read(arguments[0]), arguments[1]);
       Turbolight.emitAot(app.run, arguments[2]);
@@ -961,21 +1084,6 @@ function rejectPlans(image, ir, plans) {
     assert.notEqual(child.status, 0);
     assert.match(child.stdout + child.stderr, /Invalid Turbolight sites/);
   }
-}
-
-test("the compiler rejects ill-typed and incomplete aggregate recipes", t => {
-  const { image, ir } = compileFixture(t, `
-    export function pack(x: number, tag: string) { return {x, tag}; }
-    export function run(x: number) { return pack(x, "ok").x; }
-  `, "--module", "run", ["--no-field-pruning", "--no-inline"]);
-  const [leaf] = ir.generatedScalarCalls;
-  assert.deepEqual(leaf.program, [16, 13, 17, 13]);
-  rejectPlans(image, ir, [
-    [18, 13, 17, 13],     // missing input
-    [16, 17, 9, 13, 17, 13], // arithmetic on a tagged value
-    [16, 13, 16, 13],     // wrong output representation
-    [16, 13, 17],         // missing result delimiter
-  ].map(program => ({ ...leaf, program })));
 });
 
 test("pruned private results preserve argument effects, guards and public fields", t => {
@@ -1106,7 +1214,7 @@ test("flat transforms compose across calls and preserve both conditional arms", 
     export function run(x: number) { return take(step(make(x))); }
   `, "--module", "run", ["--explain", "--no-inline"]);
   assert.match(diagnostics, /aggregate-call=step inputs=DD outputs=DD/);
-  assert.match(diagnostics, /aggregate-call=take inputs=D outputs=D/);
+  assert.match(diagnostics, /aggregate-call=take inputs=T outputs=T/);
   const result = run("[-4]", "[2]", '["1"]');
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "3\n6\n22\n");
@@ -1260,20 +1368,24 @@ test("published aliases survive collection and preserve signed zero after writeb
   `, "--", image], { env: frozenEnv, encoding: "utf8" }), "true,-Infinity,undefined\ntrue,Infinity,-Infinity\n");
 });
 
-test("the site reader rejects ambiguous and invalid writeback indices", t => {
-  const { image, ir } = compileFixture(t, `
-    export function change(p: {x:number, y:number}) { p.x++; p.y += p.x; }
-    export function run(x: number) { const p = {x, y: 1}; change(p); return p.y; }
-  `, "--module", "run", ["--no-inline"]);
-  const [leaf] = ir.generatedScalarCalls;
-  assert.deepEqual(leaf.writebacks, [0, 1]);
-  rejectPlans(image, ir, [
-    { ...leaf, writebacks: [0, 0] },
-    { ...leaf, writebacks: [0, 2] },
-    { ...leaf, returns: "number" },
-    { ...leaf, paths: [[], ["y"]] },
-    { ...leaf, writebacks: [] },
-  ]);
+test("field versions preserve earlier snapshots and share repeated arithmetic", t => {
+  const updates = Array(30).fill("p.x += p.x;").join("\n");
+  const { run, diagnostics } = compileFixture(t, `
+    export function change(p: {x:number, y:number}) {
+      const was = p.x;
+      ${updates}
+      p.y = was + p.y;
+      return was;
+    }
+    export function run(x: number) {
+      const p = {x, y: 1};
+      const value = change(p);
+      return [value, p.x, p.y].join(",");
+    }
+  `, "--module", "run", ["--explain", "--no-inline"]);
+  assert.match(diagnostics, /writebacks=2 function=change/);
+  const result = run("[3]", "[0.5]");
+  assert.equal(result.stdout, "3,3221225472,4\n0.5,536870912,1.5\n", result.stderr);
 });
 
 test("conditional publication preserves aliases across both joins and forced GC", t => {
@@ -2918,6 +3030,26 @@ test("fused numeric stages agree with emitted JavaScript across representations"
   assert.equal(result.stdout, inputs.map(input => reference.run(...JSON.parse(input)) + "\n").join(""));
   assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(m => m[1]),
     ["1", "1", "1", "1", "1", "0"], result.stderr);
+});
+
+test("fusion analyzes callback locals and rejects an unused effect", t => {
+  for (const effect of ["", "++calls;"]) {
+    const { run, diagnostics } = compileFixture(t, `
+      export function run(xs: number[]) {
+        let calls = 0;
+        const total = xs.map(x => {
+          ${effect}
+          const twice = x * 2;
+          return twice + 1 as number;
+        }).reduce((a, b) => a + b, 0);
+        return total + calls;
+      }
+    `, "--module", "run", ["--explain"]);
+    assert.equal(diagnostics.includes("collection-fusion"), !effect, diagnostics);
+    const result = run("[[1,2,3]]");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, effect ? "18\n" : "15\n");
+  }
 });
 
 test("fusion rejects Boolean operands even when asserted to be numbers", t => {

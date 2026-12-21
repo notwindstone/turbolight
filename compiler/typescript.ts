@@ -1,7 +1,7 @@
 // The native compiler owns projects and type information. ASTs are local
 // once decoded, so parsing generated JS needs no long-lived server.
 import { API, SymbolFlags, type Checker, type NodeHandle, type Program, type Symbol, type Type } from "typescript/sync";
-import { isBinaryExpression, isIdentifier, type Node, type SourceFile } from "typescript/ast";
+import { isBinaryExpression, isFunctionDeclaration, isIdentifier, type Node, type SourceFile } from "typescript/ast";
 export * from "typescript/ast";
 export { API, ModuleKind, ModuleDetectionKind, ModuleResolutionKind, NewLineKind, TypeFlags, SymbolFlags, IndexKind,
   formatDiagnostics, sortAndDeduplicateDiagnostics } from "typescript/sync";
@@ -22,8 +22,8 @@ export function fromDefaultLibrary(program: Program, declaration: NodeHandle | u
   return !!declaration && !!program.getSourceFileMetadataByPath(declaration.path)?.isDefaultLibrary;
 }
 
-// Each checker query crosses a process boundary. Fetch identifier bindings
-// and operator operand types in batches, scoped to this immutable program.
+// Each checker query crosses a process boundary. Fetch identifier bindings,
+// parameters and operator operand types in batches for this program.
 // Keep the ordinary single-node query for all other analysis requests.
 export function moduleQueries(source: SourceFile, checker: Checker) {
   const identifiers: Node[] = [];
@@ -31,6 +31,9 @@ export function moduleQueries(source: SourceFile, checker: Checker) {
   function collect(node: Node) {
     if (isIdentifier(node)) identifiers.push(node);
     if (isBinaryExpression(node)) operands.push(node.left, node.right);
+    if (isFunctionDeclaration(node) && node.body && node.name) {
+      for (const parameter of node.parameters) operands.push(parameter.name);
+    }
     node.forEachChild(collect);
   }
   collect(source);

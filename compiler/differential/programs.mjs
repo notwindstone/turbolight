@@ -64,6 +64,130 @@ function numericView(type) {
 const tree = fs.readFileSync(new URL("../../benchmarks/trees/fixture.ts", import.meta.url), "utf8");
 
 const fixtures = [
+  ...["x + 1", "x + 1 as number", "x + 1 satisfies number", "<number>x + 1"].map((expr, i) => ({
+    name: `erased-private-call-${i}`, flags: ["--no-inline"], marker: "unboxed-call=inc ",
+    source: `export function inc(x: number) { return ${expr}; }
+      export function run(x: number) { return observe(inc(x)); }`,
+    batches: [{ calls: ["[1]", '["4"]', "[2]"], nativePrefix: 1 }],
+  })),
+  {
+    name: "private-target-alias", flags: ["--no-inline"], marker: "unboxed-call=inc ",
+    source: `export function inc(x: number) { return x + 1; }
+      export function run(x: number) {
+        const f = inc;
+        return observe(f(x));
+      }`,
+    batches: [{ calls: ["[1]", '["4"]', "[2]"], nativePrefix: 1 }],
+  },
+  {
+    name: "private-recover-omitted-field", flags: ["--no-inline"],
+    marker: "field-demand=10 parameters=1 results=1",
+    source: `let calls = 0;
+      export function pack(x: number) {
+        const twice = x * 2;
+        return {"x": x, "extra": twice < 0 ? twice / 2 : twice * twice};
+      }
+      export function read(p: ReturnType<typeof pack>) { return p.x + 1; }
+      export function run(x: number, replace: boolean) {
+        if (replace) {
+          // @ts-expect-error Reassign the live binding in JavaScript.
+          read = (p: ReturnType<typeof pack>) => p.extra;
+        }
+        const p = pack(x);
+        ++calls;
+        return observe(read(p), calls);
+      }`,
+    batches: [{ calls: ["[1,false]", "[-3,true]", "[4,false]"], nativePrefix: 1 },
+              { calls: ["[2,true]", "[-0,false]"], nativePrefix: 0 }],
+  },
+  {
+    name: "linked-private-field-versions", flags: ["--no-inline"],
+    marker: "writebacks=2 function=update",
+    files: {
+      "lib.ts": `export function make(x: number) {
+          const point = { x: x as number, y: (x * 2) satisfies number };
+          return point;
+        }
+        export function update(p: ReturnType<typeof make>) {
+          const alias = p!;
+          const before = alias.x;
+          p.x += alias.y;
+          alias.y = before - p.x;
+          return before;
+        }`,
+    },
+    source: `import { make, update } from "./lib";
+      export function run(x: number) {
+        const p = make(x);
+        const old = update(p);
+        return observe(old, p.x, p.y);
+      }`,
+    batches: [{ calls: ["[2]", "[-0]", "[1.5]", '["7"]', "[1]"], nativePrefix: 3 }],
+  },
+  {
+    name: "discarded-property-effects", flags: ["--no-inline"],
+    source: `let log = "";
+      export function update(p: {x:number, unused:number}) {
+        p.x++;
+        const hidden = p.unused;
+        p.x += 2;
+      }
+      export function run(x: number) {
+        const p = {x, unused: 0};
+        Object.defineProperty(p, "unused", {get() { log += p.x; throw "stop"; }});
+        try { update(p); } catch (e) { return observe(log, e, p.x); }
+        return observe("missed getter");
+      }`,
+    batches: [{ calls: ["[1]", "[2]"], nativePrefix: 0 }],
+  },
+  {
+    name: "publication-live-join", flags: ["--no-inline"],
+    source: `let saved: {x:number} | undefined;
+      export function publish(p: {x:number}) { saved = p; p.x++; }
+      export function run(x: number, choose: boolean) {
+        const p = {x};
+        const alias = choose ? p : {x: 0};
+        if (x > 0) publish(p);
+        return observe(alias === saved, p === saved, p.x, alias.x);
+      }`,
+    batches: [{ calls: ["[2,true]", "[3,false]", "[0,true]"], nativePrefix: 0 }],
+  },
+  ...[[], ["--unboxed-calls"]].map((flags, index) => ({
+    name: `linked-published-mutation-${index}`, flags,
+    marker: index ? "writebacks=1 function=bump" : undefined,
+    files: {
+      "lib.ts": `export type Point = { x:number, y:number };
+        let saved: Point;
+        export function bump(p: Point) { p.x++; }
+        export function publish(p: Point) { saved = p; }
+        export function read() { return saved.x; }`,
+    },
+    source: `import { bump, publish, read } from "./lib";
+      export function run(x: number) {
+        const p = { x, y: x };
+        bump(p);
+        publish(p);
+        return observe(read());
+      }`,
+    batches: [{ calls: ["[1]", "[3]", "[4]"], nativePrefix: 3 }],
+  })),
+  ...["", "export function unused(x: number): Point { return {x, y:x}; }"].map((extra, index) => ({
+    name: `linked-published-layout-${index}`, marker: "materialize-before-call=",
+    files: {
+      "lib.ts": `export type Point = { x:number, y:number };
+        let saved: Point;
+        export function publish(p: Point) { saved = p; }
+        export function read() { return saved.x; }`,
+    },
+    source: `import { publish, read, type Point } from "./lib";
+      ${extra}
+      export function run(x: number, send: boolean) {
+        const p = { x, y: x };
+        if (send) publish(p);
+        return observe(read());
+      }`,
+    batches: [{ calls: ["[1,true]", "[3,false]", "[4,true]"], nativePrefix: 3 }],
+  })),
   {
     name: "esm-private-sibling",
     files: {

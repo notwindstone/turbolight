@@ -153,20 +153,24 @@ const graphDriver = `
   }
 `;
 
+function moduleSites(unit: Unit, config: CliOptions) {
+  return prepareSites(unit, config.direct && config.scalarCalls ? {
+    mode: config.unboxed ? "unboxed" : config.inline ? "inline" : "tagged",
+    prune: config.fieldPruning,
+  } : undefined);
+}
+
 function buildGraph(config: CliOptions, units: Unit[], dir: string, env: NodeJS.ProcessEnv) {
   const manifest = path.join(dir, "graph.json");
   const paths = units.map(unit => {
     const name = unit.sourceMap.file;
     const script = path.join(dir, name);
-    // Cross-module demand masks need qualified callers. Keep every result.
-    const names = unit.ir.exports.map(e => e.name);
-    const { sites, calls } = prepareSites(unit, names, config.scalarCalls, config.unboxed, false,
-      !config.inline && !config.unboxed);
+    const { sites, calls } = moduleSites(unit, config);
     fs.writeFileSync(script, unit.javascript);
     fs.writeFileSync(script + ".map", JSON.stringify(unit.sourceMap));
     fs.writeFileSync(script + ".sites", encodeSites(unit.javascript, sites, calls));
     fs.writeFileSync(script.replace(/\.mjs$/, ".ir.json"),
-      JSON.stringify({ ...unit.ir, frozenIntrinsics: config.frozen, generatedSites: sites, generatedScalarCalls: calls }, null, 2));
+      JSON.stringify({ ...unit.ir, frozenIntrinsics: config.frozen, generatedSites: sites, callHints: calls }, null, 2));
     return [name, script] as const;
   });
   fs.writeFileSync(manifest, JSON.stringify(paths));
@@ -192,7 +196,7 @@ function buildGraph(config: CliOptions, units: Unit[], dir: string, env: NodeJS.
 }
 
 export function buildImage(config: CliOptions) {
-  const { input, factory, json, output, direct, frozen, explain, inline, scalarCalls, unboxed, fieldPruning, host } = config;
+  const { input, factory, json, output, direct, frozen, explain, inline, host } = config;
   const program = direct ? compileProgram(input) : { modules: [compileUnit(input)], linked: false };
   const dir = path.resolve(output);
   let createdDir = false;
@@ -220,8 +224,7 @@ export function buildImage(config: CliOptions) {
     const unit = at(program.modules, 0);
     const { sourceMap, ir } = unit;
     const names = direct ? reachableExports(ir, config.names) : [...config.names];
-    const { sites, calls } = prepareSites(unit, names, direct && scalarCalls, unboxed, fieldPruning,
-      !inline && !unboxed);
+    const { sites, calls } = moduleSites(unit, config);
     const { javascript } = unit;
     if (names.length > 4096) throw new Error("Too many native functions");
     const script = path.join(dir, "module.mjs");
@@ -229,21 +232,12 @@ export function buildImage(config: CliOptions) {
     const native = path.join(dir, "entry.aot");
     fs.writeFileSync(script, javascript);
     fs.writeFileSync(script + ".map", JSON.stringify(sourceMap));
-    fs.writeFileSync(path.join(dir, "module.ir.json"), JSON.stringify({ ...ir, frozenIntrinsics: frozen, nativeEntries: names, generatedSites: sites, generatedScalarCalls: calls }, null, 2) + "\n");
+    fs.writeFileSync(path.join(dir, "module.ir.json"), JSON.stringify({ ...ir, frozenIntrinsics: frozen, nativeEntries: names, generatedSites: sites, callHints: calls }, null, 2) + "\n");
     fs.writeFileSync(bindings, encodeSites(javascript, sites, calls));
     env.TURBOLIGHT_SITES_FILE = bindings;
     if (explain) {
       env.TURBOLIGHT_EXPLAIN = "1";
       console.error(`intrinsics=${frozen ? "frozen" : "compatible"} entries=${names.join(",")}`);
-      const returns = new Map<number, string>();
-      for (const c of calls) {
-        if (c.result) returns.set(c.result.span[0], c.inputs ? "return-aggregate" : "return-f64-pair");
-      }
-      for (const a of ir.allocations) {
-        const mode = returns.get(a.span[0]) ??
-          a.reason ?? (a.unboxed ? ("inputs" in a ? "aggregate" : "f64") : a.unboxed === false ? "tagged" : "disabled");
-        console.error(`allocation=${a.span.join("..")} scalar=${mode}`);
-      }
       for (const { target, span, requires } of ir.builtinCalls) {
         console.error(`candidate=${target} span=${span.join("..")} requires=${requires.join(",")}`);
       }

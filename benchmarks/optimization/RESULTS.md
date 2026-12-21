@@ -6,6 +6,12 @@ with scriptc.
 For the seven-round baseline at `9538dd4`, including typed-array kernels
 and a recursive depth sweep, see [Performance diagnostics](BASELINE.md).
 
+## Private calls from Ignition bytecode
+
+The [comparison with `40a5d9f`](BYTECODE.md) covers cold and warm
+builds, single-file and multi-module scaling, nine runtime workloads,
+image sizes and separate compiler and runner memory measurements.
+
 ## M2 linked calls
 
 20 December 2026, Linux x64, Ryzen 9 5950X, V8 `085d36ab`, Node.js

@@ -1,5 +1,29 @@
 # Ongoing work
 
+## Frontend and executable optimization decisions
+
+**Status** — The [bytecode analysis](ARCHITECTURE.md#scalar-calls-across-module-functions)
+is implemented and tested against `40a5d9f`. Gemini 4 Neon review is
+pending. Requests through `agy.send_and_wait` returned HTTP 403 with
+`insufficient_user_quota`.
+
+- [x] Replace private programs in site files with declaration ends,
+  parameter predictions and policy. Keep source summaries advisory.
+- [x] Derive private calls, field versions and object reconstruction from
+  linked Ignition bytecode. Keep the original call for unsupported effects.
+- [x] Track local identities, publication and field demand in V8. Use one
+  set of definitions for private code and omitted values in frame states.
+- [x] Check plain, asserted and `satisfies` expressions with default
+  inlining and `--no-inline` in both profiles. The same guard failure
+  still retires the native entry. See [recovery work](#speculation-and-representation).
+- [x] Rebuild, type-check and pass seven build tests, the native artifact
+  check, 258 compiler tests and 1,304 differential cases against Node
+  and Bun in both profiles. The exported V8 patch applies to the pin
+  and reproduces the built sources.
+- [x] Compare [build scaling, runtime and memory](benchmarks/optimization/BYTECODE.md)
+  with the saved compiler.
+- [ ] Retry peer review once quota is available and resolve any blockers.
+
 ## Speculation and representation
 
 **Status** — [Design documented](ARCHITECTURE.md#speculation-and-native-fallback).
@@ -138,30 +162,23 @@ relocation or deoptimization blockers in either profile.
 - Resolve a foreign inlinee's private helper in its defining context.
   A relocated image with two identically named helpers retains independent
   state, including a call from the module initializer.
-- Resolve imported producers and re-exports against the program's result
-  summaries. Compile each module's own leaves once.
+- Resolve imported producers and re-exports through linked bindings.
+  The host lowers private bodies on demand per caller graph.
 - Include the tagged layout of deferred literals in declared and structural
   predictions. A reader of the published alias stays native in both profiles.
 
 ### Gemini review follow-ups
 
-The first two cases return correct values but lose native code on the first
-call in both profiles. Add regression tests that compare results with Node
-and Bun and require `native=1` on all three calls in each profile.
-
-- [ ] **Escaping arguments after guarded mutation.** In
-  [ProgramPredictions.resolve](compiler/frontend.ts), include the tagged
-  layout for `argumentObjects` that [site preparation](compiler/sites.ts)
-  selects for `guarded-mutation`. Retain the ordinary layout too. With
-  `--unboxed-calls`, increment `p.x`, publish `p` and read the saved alias
-  from another module. Inputs 1, 3 and 4 should return 2, 4 and 5. Repeat
-  with default flags as a control.
-- [ ] **Inferred and declared producers sharing a reader.** Track tagged
-  layouts from inferred deferred literals through direct calls to typed
-  parameters. An existing declared producer must not hide a layout that
-  can reach the reader. Test conditional publication of an inferred
-  `{ x, y: x }` with and without an unused function returning `Point`.
-  Check that unrelated declarations keep independent predictions.
+- [x] **Escaping arguments after guarded mutation.** Predict tagged and
+  ordinary layouts for published literals, including arguments also used
+  for updates. Both `linked-published-mutation` variants return 2, 4 and 5
+  and keep the entry native in both profiles.
+- [x] **Inferred and declared producers sharing a reader.** Include
+  inferred layouts on direct edges to parameters that can publish the
+  argument. Both `linked-published-layout` variants stay native in both
+  profiles. The module tests check that unrelated declarations with the
+  same fields retain independent predictions. A read-only recursive
+  consumer still rejects an unexpected field order.
 - [ ] **Allocation on a callback target miss.** Measure whether a miss
   allocates an unused object in `BytecodeGraphBuilder::BuildCall`. If so,
   evaluate checking target membership before `AllocateAggregate`. Preserve
@@ -200,11 +217,10 @@ describe the supported subset.
   recursion limits. Check mutable callees using the value captured before
   argument evaluation. Diagnostics record bindings, guard decisions and
   actual inlinees. Namespace method calls retain receiver semantics.
-- **M2.4** — Solve parameter reads, writes, aliases and escapes across the
-  program before lowering calls. Track return demand by qualified caller.
-  Graphs retain all private result fields because native pruning masks use
-  module-local caller positions. Do not infer the materialized layout of
-  a conditionally published object from its field names alone.
+- **M2.4** — Solve advisory parameter summaries across the program. V8
+  tracks return demand per linked producer in each caller graph. An
+  unrecognized use keeps every field. Do not infer the materialized layout
+  of a conditionally published object from its field names alone.
 - **M2.5** — Eligible tagged and unboxed leaves use private metadata,
   including aggregate arguments, multiple returns and guarded writebacks.
   Neither layout creates synthetic JavaScript exports. Cross-script JS

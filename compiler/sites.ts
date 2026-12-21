@@ -1,66 +1,21 @@
 import { SourceMap } from "node:module";
 import * as ts from "./typescript.ts";
-import { at } from "./ir.ts";
-import type { AggregateLeaf, NumericLeaf, Site, Span, Unit, Writeback } from "./ir.ts";
-import { decodeConstant, LeafOp, WritebackReturnKind } from "./leaf-isa.ts";
+import type { Site, Span, Unit } from "./ir.ts";
 
 type Scope = { end: number; sites: Map<string, Site | null> };
 type GeneratedSite = { end: number; pos: number; operation: string; span?: Span };
-type CallPlan = Partial<Writeback> & { tagged?: boolean; paths?: string[][]; inlineOnly?: boolean; demands?: { caller: number; mask: string }[]; end: number; pos: number; target: number; entry: number } & (
-  | { program?: never; result?: never; inputs?: never }
-  | NumericLeaf
-  | (Omit<AggregateLeaf, "result"> & { result?: AggregateLeaf["result"]; arity?: number })
-);
-
-const SiteVersion = {
-  SitesOnly: 1,
-  ScalarCalls: 2,
-  NumericLeaf: 3,
-  PairReturn: 4,
-  Aggregate: 5,
-  Demands: 6,
-  ResultTree: 7,
-  Paths: 8,
-  PathTransform: 9,
-  Writebacks: 10,
-  TaggedNumbers: 11,
-} as const;
-type SiteVersionValue = (typeof SiteVersion)[keyof typeof SiteVersion];
-
-const SITE_MAGIC: Readonly<Record<SiteVersionValue, string>> = {
-  1: "TLS1",
-  2: "TLS2",
-  3: "TLS3",
-  4: "TLS4",
-  5: "TLS5",
-  6: "TLS6",
-  7: "TLS7",
-  8: "TLS8",
-  9: "TLS9",
-  10: "TLSA",
-  11: "TLSB",
+type Declaration = {
+  end: number;
+  parameters: string;
 };
-
-function selectSiteVersion(calls: readonly CallPlan[]): SiteVersionValue {
-  if (calls.some(c => c.tagged)) return SiteVersion.TaggedNumbers;
-  if (calls.some(c => c.writebacks)) return SiteVersion.Writebacks;
-  if (calls.some(c => c.paths && (c.result || c.program?.includes(LeafOp.SelectLessThan))))
-    return SiteVersion.PathTransform;
-  if (calls.some(c => c.paths)) return SiteVersion.Paths;
-  if (calls.some(c => "tree" in c && c.tree)) return SiteVersion.ResultTree;
-  if (calls.some(c => c.demands?.length)) return SiteVersion.Demands;
-  if (calls.some(c => c.inputs)) return SiteVersion.Aggregate;
-  if (calls.some(c => c.result)) return SiteVersion.PairReturn;
-  if (calls.some(c => c.program)) return SiteVersion.NumericLeaf;
-  if (calls.length) return SiteVersion.ScalarCalls;
-  return SiteVersion.SitesOnly;
-}
+type CallPolicy = { prune: boolean; mode: "inline" | "unboxed" | "tagged" };
+type CallHints = CallPolicy & { declarations: Declaration[] };
 
 // Match exact source-map segments. Operators usually have no segment of
 // their own, but the end of their left operand does, even without whitespace.
 export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
-                               ends = new Map<string, number>(), deferResults = false) {
-  if (ir.version !== 1) throw new Error("Unsupported frontend IR version");
+                               ends = new Map<string, number>()) {
+  if (ir.version !== 2) throw new Error("Unsupported frontend IR version");
   const map = new SourceMap(sourceMap);
   const js = ts.parseJavaScript(javascript);
   function original(pos: number) {
@@ -74,7 +29,6 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
   }
   const functions = new Map(ir.functions.map(f => [f.span[1], f]));
   const result: GeneratedSite[] = [];
-  const deferred = new Set(ir.functions.flatMap(f => f.deferredResult ? [f.deferredResult[0]] : []));
   function makeScope(end: number, list: Site[]): Scope {
     const sites = new Map<string, Site | null>();
     for (const site of list) {
@@ -85,9 +39,6 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
   }
   function visit(node: ts.Node, scope: Scope | undefined) {
     if (ts.isFunctionLike(node)) {
-      if (scope && (ts.isArrowFunction(node) || ts.isFunctionExpression(node))) {
-        bind("numeric-callback", node.getStart(js), node.end);
-      }
       scope = undefined;
       if (ts.isFunctionDeclaration(node) && node.body) {
         const position = original(node.end);
@@ -113,8 +64,6 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
         operation = "for-of:" + site.arrayKind;
       } else if (site.kind === "call-target") {
         operation = "call-target:" + site.target;
-      } else if (site.kind === "numeric-callback") {
-        operation = site.kind;
       } else if (site.kind === "element-load" || site.kind === "element-store") {
         if (!site.prediction) return;
         operation = site.kind === "element-load"
@@ -134,10 +83,6 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
       result.push({ end: scope.end, pos, operation, span: site.span });
     }
     if (scope) {
-      if (deferResults && ts.isCallExpression(node) && ts.isIdentifier(node.expression) &&
-          deferred.has(original(node.getStart(js)) ?? -1)) {
-        result.push({ end: scope.end, pos: node.getStart(js), operation: "defer-result" });
-      }
       if (ts.isCallExpression(node)) {
         bind("call-target", node.getStart(js), node.getStart(js));
       }
@@ -187,9 +132,8 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
 
 // Little-endian, length-prefixed build input. The exact module text prevents
 // accidentally applying positions to a different script in the same isolate.
-export function encodeSites(javascript: string, sites: GeneratedSite[], calls: CallPlan[] = []) {
-  const version = selectSiteVersion(calls);
-  const chunks = [Buffer.from(SITE_MAGIC[version])];
+export function encodeSites(javascript: string, sites: GeneratedSite[], calls?: CallHints) {
+  const chunks = [Buffer.from(calls ? "TLSC" : "TLS1")];
   function u32(n: number) {
     const bytes = Buffer.alloc(4);
     bytes.writeUInt32LE(n);
@@ -207,141 +151,33 @@ export function encodeSites(javascript: string, sites: GeneratedSite[], calls: C
     u32(pos);
     string(operation);
   }
-  if (calls.length) {
-    u32(calls.length);
-    for (const call of calls) {
-      const { end, pos, target, entry, program } = call;
+  if (calls) {
+    string(calls.mode);
+    u32(Number(calls.prune));
+    u32(calls.declarations.length);
+    for (const { end, parameters } of calls.declarations) {
       u32(end);
-      u32(pos);
-      u32(target);
-      u32(entry);
-      if (version >= SiteVersion.TaggedNumbers) u32(Number(!!call.tagged));
-      if (program) {
-        if (call.inputs !== undefined) {
-          u32(0);
-          string(call.inputs);
-          string(call.outputs);
-        } else {
-          u32(call.arity);
-        }
-        u32(program.length);
-        for (const op of program) {
-          if (typeof op === "string") {
-            u32(LeafOp.Constant);
-            chunks.push(decodeConstant(op));
-          } else u32(op);
-        }
-        if (version >= SiteVersion.Demands && call.inputs !== undefined) {
-          u32(call.demands?.length ?? 0);
-          for (const { caller, mask } of call.demands ?? []) {
-            u32(caller);
-            string(mask);
-          }
-          if (version >= SiteVersion.ResultTree) {
-            u32(Number(!!call.inlineOnly));
-            u32(call.tree?.length ?? 0);
-            for (const { keys, refs } of call.tree ?? []) {
-              u32(keys.length);
-              for (const [i, key] of keys.entries()) {
-                string(key);
-                u32(at(refs, i) >>> 0);
-              }
-            }
-          }
-          if (version >= SiteVersion.Paths) {
-            u32(call.paths?.length ?? 0);
-            for (const path of call.paths ?? []) {
-              u32(path.length);
-              for (const key of path) string(key);
-            }
-          }
-          if (version >= SiteVersion.Writebacks) {
-            u32(call.writebacks?.length ?? 0);
-            if (call.writebacks?.length && call.returns) {
-              u32(WritebackReturnKind[call.returns]);
-              for (const index of call.writebacks) u32(index);
-            }
-          }
-        }
-      }
+      string(parameters);
     }
   }
   return Buffer.concat(chunks);
 }
 
-// Keep specializations private to the native body. The emitted module
-// and its namespace are identical across calling conventions.
-export function prepareSites(unit: Unit, names: string[], enabled: boolean, unboxed = false,
-                             prune = true, tagged = false) {
-  const { ir } = unit;
-  const requested = new Set(names);
-  const selected = new Set(ir.exports.filter(e => requested.has(e.name)).map(e => e.id));
+// Private call hints describe declarations, never implementations. V8
+// resolves the linked closure and checks its bytecode before specializing.
+export function prepareSites(unit: Unit, policy?: CallPolicy): { sites: GeneratedSite[]; calls?: CallHints } {
   const ends = new Map<string, number>();
-  const sites = generatedSites(unit, ends, enabled && unboxed);
-  const calls: CallPlan[] = [];
-  if (enabled) {
-    const deferred = new Set(ir.allocations.filter(a => a.deferred).map(a => a.span[0]));
-    const starts = new Set<number>();
-    if (unboxed || tagged) {
-      for (const a of ir.allocations)
-        for (const id of a.argumentObjects ?? []) starts.add(at(ir.virtualObjects.objects, id).span[0]);
-    } else {
-      // Preserve actual initializer evaluation inside inlined transforms.
-      for (const fn of ir.functions) {
-        const leaf = fn.aggregateLeaf;
-        if (!leaf?.paths || !selected.has(fn.id)) continue;
-        const [start, end] = leaf.result.span;
-        for (const object of ir.virtualObjects.objects)
-          if (object.owner === fn.id && object.span[0] >= start && object.span[1] <= end)
-            starts.add(object.span[0]);
-      }
-    }
-    for (const site of sites) {
-      if (site.span && deferred.has(site.span[0]))
-        site.operation = site.operation.replace(/^literal:/, "deferred:");
-      else if (site.span && starts.has(site.span[0]))
-        site.operation = site.operation.replace(/^literal:/, "argument:");
-    }
-    for (const fn of ir.functions) {
-      const target = ends.get(fn.id);
-      if (!selected.has(fn.id) || target === undefined) continue;
-      if (unboxed && fn.mutationLeaf)
-        calls.push({ end: 0, pos: 0, target, entry: 0, ...fn.mutationLeaf });
-      if ((unboxed || tagged) && fn.pathLeaf)
-        calls.push({ end: 0, pos: 0, target, entry: 0, ...fn.pathLeaf, tagged });
-      if (!unboxed && (!fn.aggregateLeaf?.tree || fn.aggregateLeaf.paths)) continue;
-      const leaf = fn.aggregateLeaf ?? fn.numericLeaf;
-      if (leaf) {
-        const { result } = leaf;
-        let pos = 0;
-        if (result) {
-          const literal = sites.find(s => s.end === target && s.span?.[0] === result.span[0] &&
-            s.operation.split("|")[0] === "literal:" + result.fields.join(","));
-          if (!literal) continue;
-          pos = literal.pos;
-        }
-        const demands = prune && fn.resultDemand?.flatMap(({ caller, mask }) => {
-          const end = ends.get(caller);
-          return end && selected.has(caller) ? [{ caller: end, mask }] : [];
-        });
-        calls.push({ end: 0, pos, target, entry: 0, ...leaf, ...(!unboxed && { inlineOnly: true }), ...(demands && { demands }) });
-      }
-    }
+  const sites = generatedSites(unit, ends);
+  if (!policy) return { sites };
+  // A local alias can carry a linked target even when it has no separate
+  // native entry. Supply declarations independently of entry selection.
+  const exported = new Set(unit.ir.exports.map(e => e.id));
+  const declarations: Declaration[] = [];
+  for (const fn of unit.ir.functions) {
+    if (declarations.length === 4096) break; // TLSC declaration budget.
+    const end = ends.get(fn.id);
+    if (!exported.has(fn.id) || end === undefined || !fn.parameterTypes.length) continue;
+    declarations.push({ end, parameters: fn.parameterTypes.map(t => t === "Number" ? "D" : "T").join("") });
   }
-  for (const a of ir.allocations) {
-    if (!enabled || !a.caller || !selected.has(a.caller) || !a.program ||
-        (!unboxed && !(tagged && a.inputs === undefined))) continue;
-    const literal = sites.find(s => s.end === ends.get(a.caller) && s.span?.[0] === a.span[0] &&
-      s.operation.split("|")[0] === "literal:" + a.fields.join(","));
-    const target = ends.get(a.target);
-    if (!literal || !target) {
-      a.reason = "unbound-site";
-      continue;
-    }
-    a.unboxed = unboxed;
-    const plan = { end: literal.end, pos: literal.pos, target, entry: 0,
-      arity: a.fields.length, program: a.program, tagged };
-    calls.push(a.inputs === undefined ? plan : { ...plan, inputs: a.inputs, outputs: a.outputs });
-  }
-  return { sites, calls };
+  return { sites, calls: { ...policy, declarations } };
 }

@@ -332,11 +332,11 @@ test("identically positioned interface declarations keep independent layouts", t
   assert.deepEqual(layouts.sort(), ["x,y", "y,x"]);
 });
 
-function explainGraph(t, sources) {
+function explainGraph(t, sources, flags = []) {
   const dir = project(t, sources);
   const output = path.join(dir, "build");
   const result = spawnSync(process.execPath, [path.join(import.meta.dirname, "compile.mjs"),
-    "--explain", path.join(dir, "main.ts"), "--module", "run", "[]", output], { encoding: "utf8" });
+    "--explain", ...flags, path.join(dir, "main.ts"), "--module", "run", "[]", output], { encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr + result.stdout);
   const bindings = [...result.stderr.matchAll(
     /root=0 binding=(\d+:-?\d+) declaration=(\d+:\d+) extent=(\d+-\d+) predictions=(\d+)/g
@@ -639,3 +639,47 @@ for (const annotation of ["", ": Point"]) {
     }
   });
 }
+
+test("bytecode field demand follows linked declarations with identical extents", t => {
+  const producer = "export function pack(x: number) { return {a:x, b:x+1, c:x+2}; }";
+  const files = {
+    "main.ts": `import { pack as left } from "./a";
+      import { pack as right } from "./b";
+      export function run(x: number) {
+        const v = left(x);
+        return v["a"] + left(x).c + right(x)!.b;
+      }`,
+    "a.ts": producer, "b.ts": producer,
+  };
+  for (const prune of [true, false]) {
+    const { diagnostics, image } = explainGraph(t, files,
+      prune ? ["--no-inline"] : ["--no-inline", "--no-field-pruning"]);
+    const masks = [...diagnostics.matchAll(/field-demand=(\d+)/g)].map(m => m[1]);
+    assert.deepEqual(masks.sort(), prune ? ["010", "101", "101"] : [], diagnostics);
+    const result = run(image, "[2]", "[3]");
+    assert.equal(result.stdout, "9\n12\n", result.stderr);
+  }
+});
+
+test("published layouts follow direct parameter types and stay local to those declarations", t => {
+  const dir = project(t, {
+    "main.ts": `import { publish, type Point } from "./lib";
+      export function make(x: number): Point { return { x, y:x }; }
+      export function run(x: number, send: boolean) {
+        const p = { x, y:x };
+        if (send) publish(p);
+      }`,
+    "lib.ts": `export interface Point { x: number; y: number }
+      interface Other { x: number; y: number }
+      let saved: Point;
+      export function publish(p: Point) { saved = p; }
+      export function read() { return saved.x; }
+      export function unrelated(x: number) {
+        const q: Other = {y:x, x};
+        return q.x;
+      }`,
+  });
+  const { modules } = compileProgram(path.join(dir, "main.ts"));
+  const loads = modules[1].ir.functions.flatMap(f => f.sites.filter(s => s.kind === "load"));
+  assert.deepEqual(loads.map(s => s.receiverShape), ["x,y;x,y|TT", "y,x"]);
+});

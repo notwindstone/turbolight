@@ -1,15 +1,12 @@
 import * as ts from "./typescript.ts";
-import { hasBody, ownerOf, symbolOf, type FunctionBody, type FunctionId, type Numeric } from "./ast.ts";
+import { hasBody, ownerOf, symbolOf, transparent, unwrap, type FunctionBody, type FunctionId } from "./ast.ts";
 import { at, type FunctionIR, type ModuleIR, type Summary } from "./ir.ts";
-import { LeafLimit } from "./leaf-isa.ts";
-import { lowerLeaves } from "./leaves.ts";
-import { merge, SummaryGraph } from "./summaries.ts";
+import { SummaryGraph } from "./summaries.ts";
 import type { createVirtualObjects } from "./virtual-objects.ts";
 
 export interface Edge {
   prefix: string;
   target: FunctionIR;
-  declaration: FunctionBody;
   index: number;
   call: ts.CallExpression;
   argument: ts.Expression;
@@ -26,23 +23,8 @@ export interface UseInfo {
   aliases: ts.Identifier[];
 }
 
-export interface AllocationSite {
-  node: ts.ObjectLiteralExpression;
-  fn: ReturnType<typeof ownerOf>;
-  info: UseInfo;
-  summary: Summary;
-}
-
-export interface EscapeFacts {
-  localDeclarations: ReadonlyMap<FunctionBody, FunctionIR>;
-  declarations: ReadonlyMap<FunctionBody, FunctionIR>;
-  dynamicScope: boolean;
-  allocations: AllocationSite[];
-  resultUses: Map<ts.CallExpression, UseInfo>;
-  consumers: Set<FunctionIR>;
-  demands: Map<FunctionIR, Map<string, Set<string> | null>>;
-}
-
+// Source summaries are diagnostics and layout predictions. Only V8's
+// bytecode use analysis may select fields or authorize a publication.
 interface ModuleIndex {
   declarations: Map<FunctionBody, FunctionIR>;
   references: Map<ts.Symbol, ts.Identifier[]>;
@@ -72,7 +54,7 @@ function indexModule(source: ts.SourceFile, checker: ts.ModuleQueries,
       if (fn) declarations.set(node, fn);
     }
     if (ts.isObjectLiteralExpression(node)) literals.push(node);
-    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) calls.push(node);
+    if (ts.isCallExpression(node) && ts.isIdentifier(unwrap(node.expression))) calls.push(node);
     if (ts.isIdentifier(node)) {
       if (node.text === "eval") dynamicScope = true;
       const s = symbolOf(checker, node);
@@ -92,7 +74,7 @@ function describeUses(checker: ts.ModuleQueries, index: ModuleIndex,
                       declarations: ReadonlyMap<FunctionBody, FunctionIR>) {
   const all: UseInfo[] = [];
 
-  function describe(root: ts.ParameterDeclaration | ts.ObjectLiteralExpression | ts.CallExpression,
+  function describe(root: ts.ParameterDeclaration | ts.ObjectLiteralExpression,
                     fn: ts.Node | undefined) {
     const info: UseInfo = {
       readPaths: new Set(), writePaths: new Set(),
@@ -112,6 +94,7 @@ function describeUses(checker: ts.ModuleQueries, index: ModuleIndex,
     }
 
     function visit(use: ts.Expression, prefix = ""): void {
+      while (transparent(use.parent)) use = use.parent;
       const p = use.parent;
       if (ownerOf(use) !== fn) { info.effects.add("capture"); return; }
       if (immutable(p) && p.initializer === use) {
@@ -155,7 +138,7 @@ function describeUses(checker: ts.ModuleQueries, index: ModuleIndex,
             (ts.isTaggedTemplateExpression(parent) && parent.tag === access))
           info.effects.add("unknown-receiver");
       } else if (ts.isCallExpression(p) && p.arguments.includes(use)) {
-        const decl = ts.isIdentifier(p.expression) ? checker.callDeclaration(p.expression) : undefined;
+        const decl = checker.callDeclaration(unwrap(p.expression));
         if (!hasBody(decl)) { info.effects.add("unknown-call"); return; }
         const target = declarations.get(decl);
         // An explicit TypeScript "this" parameter is erased in JS.
@@ -163,7 +146,7 @@ function describeUses(checker: ts.ModuleQueries, index: ModuleIndex,
           (decl.parameters[0]?.name.getText(decl.getSourceFile()) === "this" ? 1 : 0);
         const parameter = decl.parameters[paramIndex];
         if (target && parameter && !p.arguments.some(ts.isSpreadElement) && !parameter.dotDotDotToken) {
-          info.edges.push({ prefix, target, declaration: decl, index: paramIndex, call: p, argument: use });
+          info.edges.push({ prefix, target, index: paramIndex, call: p, argument: use });
         } else info.effects.add("unknown-call");
       } else if (ts.isReturnStatement(p)) info.effects.add("return");
       else if (ts.isThrowStatement(p)) info.effects.add("throw");
@@ -196,10 +179,8 @@ function describeUses(checker: ts.ModuleQueries, index: ModuleIndex,
     scan(decl.body);
     params.set(fn, summaries);
   }
-  const allocations = index.literals.map(node => ({ node, fn: ownerOf(node), info: describe(node, ownerOf(node)) }));
-  const resultUses = new Map(index.calls.map(call => [call, describe(call, ownerOf(call))]));
-  const consumers = new Set([...resultUses.values()].flatMap(info => info.edges.map(e => e.target)));
-  return { all, params, allocations, resultUses, consumers };
+  const allocations = index.literals.map(node => ({ node, info: describe(node, ownerOf(node)) }));
+  return { all, params, allocations };
 }
 
 function reportSummary(info: UseInfo): Summary {
@@ -232,7 +213,7 @@ function propagateSummaries(all: readonly UseInfo[], params: ReadonlyMap<Functio
       for (const suffix of source) {
         const path = prefix + suffix;
         // Recursive calls on children can otherwise grow paths indefinitely.
-        if (paths.size >= 1024 || path.split(".").length > LeafLimit.MaxPathDepth) {
+        if (paths.size >= 1024 || path.split(".").length > 64) {
           info.effects.add("unknown-path");
           break;
         }
@@ -255,36 +236,11 @@ function propagateSummaries(all: readonly UseInfo[], params: ReadonlyMap<Functio
   for (const [fn, summaries] of params) fn.parameters = summaries.map(reportSummary);
 }
 
-// Combine all calls from one compiled body. Another caller can request a
-// different subset. Unresolved uses retain the entire public result.
-function collectDemands(resultUses: ReadonlyMap<ts.CallExpression, UseInfo>,
-                        declarations: ReadonlyMap<FunctionBody, FunctionIR>,
-                        checker: ts.ModuleQueries, demands: EscapeFacts["demands"]) {
-  for (const [call, info] of resultUses) {
-    const decl = checker.callDeclaration(call.expression);
-    const fn = ownerOf(call);
-    if (!hasBody(decl) || !hasBody(fn)) continue;
-    const target = declarations.get(decl), caller = declarations.get(fn);
-    if (!target || !caller) continue;
-    const uses = demands.get(target) ?? new Map<string, Set<string> | null>();
-    demands.set(target, uses);
-    if (uses.get(caller.id) === null) continue;
-    if (info.effects.size || info.writes.size || !info.readPaths.size) {
-      uses.set(caller.id, null);
-    } else {
-      const fields = uses.get(caller.id) ?? new Set<string>();
-      merge(fields, info.readPaths);
-      uses.set(caller.id, fields);
-    }
-  }
-}
-
 export interface EscapeModule {
   source: ts.SourceFile;
   checker: ts.ModuleQueries;
   ir: ModuleIR;
   id: FunctionId;
-  numeric: Numeric;
   objects: ReturnType<typeof createVirtualObjects>;
 }
 
@@ -299,40 +255,31 @@ export function analyzeEscapes(modules: EscapeModule[]) {
     return { module, index };
   });
   const params = new Map<FunctionIR, UseInfo[]>();
-  const consumers = new Set<FunctionIR>();
   const all: UseInfo[] = [];
   const descriptions = indexed.map(({ module, index }) => {
     const uses = describeUses(module.checker, index, declarations);
     for (const [fn, summaries] of uses.params) params.set(fn, summaries);
-    for (const consumer of uses.consumers) consumers.add(consumer);
     for (const use of uses.all) all.push(use);
     for (const call of index.calls) {
-      const decl = module.checker.callDeclaration(call.expression);
+      const decl = module.checker.callDeclaration(unwrap(call.expression));
       if (!hasBody(decl) || index.declarations.has(decl)) continue;
       const target = declarations.get(decl);
       if (!target) continue;
-      consumers.add(target);
       const owner = ownerOf(call);
       const caller = hasBody(owner) ? index.declarations.get(owner) : undefined;
       if (!owner || caller) (caller?.calls ?? module.ir.moduleCalls).push({
         target: target.id, span: [call.getStart(module.source), call.end],
       });
     }
-    return { module, index, uses };
+    return { module, uses };
   });
   propagateSummaries(all, params);
-  const demands: EscapeFacts["demands"] = new Map();
-  for (const { module, uses } of descriptions) {
-    collectDemands(uses.resultUses, declarations, module.checker, demands);
-  }
-  // Compile summaries before classifying allocations in any caller.
-  const finish = descriptions.map(({ module, index, uses }) => {
-    const { source, checker, ir, numeric, objects } = module;
-    return lowerLeaves(source, checker, ir, numeric, objects, {
-      localDeclarations: index.declarations, declarations, dynamicScope: index.dynamicScope,
-      allocations: uses.allocations.map(site => ({ ...site, summary: reportSummary(site.info) })),
-      resultUses: uses.resultUses, consumers, demands,
+  for (const { module: { source, ir, objects }, uses } of descriptions) {
+    ir.allocations = uses.allocations.map(({ node, info }) => {
+      const object = objects.lookup(node);
+      objects.recordUses(node, info);
+      return { span: [node.getStart(source), node.end], ...(object && { object: object.id }),
+        ...reportSummary(info) };
     });
-  });
-  for (const classify of finish) classify();
+  }
 }

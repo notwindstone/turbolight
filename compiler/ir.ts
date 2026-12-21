@@ -1,6 +1,5 @@
 // The persisted frontend IR contains source coordinates and IDs, never AST nodes.
 import type { SourceMapPayload } from "node:module";
-import type { BinaryOperator } from "./leaf-isa.ts";
 
 export type Span = [start: number, end: number];
 type Located = { span: Span };
@@ -23,20 +22,11 @@ export type Site = Located & { anchor: number } & (
   | { kind: "empty-array"; elementsKind: "Double" }
   | { kind: "for-of"; arrayKind: "ArrayNumber" | "ArrayAny" }
   | { kind: "call-target"; target: string }
-  | { kind: "numeric-callback" }
   | { kind: "allocation"; object: number;
       fields: (Located & { name: string; prediction: FieldRepresentation })[] }
 );
 
 export type ValueType = "number" | "string" | "boolean" | "reference" | "unknown";
-export type Recipe =
-  | { op: "object"; object: number }
-  | { op: "parameter"; index: number }
-  | { op: "number" | "string"; text: string }
-  | { op: "boolean"; value: boolean }
-  | { op: "binary"; operator: BinaryOperator; left: number; right: number }
-  | { op: "evaluate" };
-
 export type ObjectUse = Located & (
   | { op: "materialize" | "return" }
   | { op: "load"; field: number }
@@ -55,10 +45,10 @@ export interface VirtualObject extends Located {
 }
 
 export interface VirtualObjects {
-  version: 1;
+  version: 2;
   shapes: { prototype: "Object"; keys: string[] }[];
   objects: VirtualObject[];
-  values: (Located & { type: ValueType } & Recipe)[];
+  values: (Located & { type: ValueType })[];
 }
 
 export interface Summary {
@@ -70,42 +60,17 @@ export interface Summary {
   targets: { id: string; parameter: number; path?: string }[];
 }
 
-// A string in a postfix program contains the bytes of a binary64 constant.
-export type Program = (number | string)[];
-type Result = Located & { object: number; fields: string[] };
-export type NumericLeaf = { arity: number; program: Program; result?: Result; inputs?: never };
-export type ObjectRecipe = { keys: string[]; refs: number[] };
-export type AggregateLeaf = { paths?: string[][]; tree?: ObjectRecipe[]; inputs: string; outputs: string; program: Program; result: Result };
-
 type Call = Located & { target: string };
-export type Writeback = { writebacks: number[]; returns: "number" | "argument" | "undefined" };
 export interface FunctionIR extends Located {
   id: string;
   name: string;
   sites: Site[];
   calls: Call[];
   parameters: Summary[];
-  numericLeaf?: NumericLeaf;
-  aggregateLeaf?: AggregateLeaf;
-  mutationLeaf?: Writeback & { inputs: string; outputs: string; paths: string[][]; program: Program };
-  pathLeaf?: { inputs: string; outputs: "D"; paths: string[][]; program: Program };
-  deferredResult?: Span;
-  resultDemand?: { caller: string; mask: string }[];
+  parameterTypes: ("Number" | "Unknown")[];
 }
 
-export type Allocation = Located & Summary & {
-  object?: number;
-  reason?: string;
-  unboxed?: boolean;
-  argumentObjects?: number[];
-  deferred?: boolean;
-} & (
-  | { caller?: never; reason: string }
-  | { caller: string; target: string; fields: string[]; call: Span; program: Program } & (
-      | { inputs?: never }
-      | { inputs: string; outputs: string }
-    )
-);
+export type Allocation = Located & Summary & { object?: number };
 
 export interface BuiltinSummary {
   target: string;
@@ -120,7 +85,7 @@ export interface BuiltinSummary {
 }
 
 export interface ModuleIR {
-  version: 1;
+  version: 2;
   moduleId: string;
   typescript: string;
   shapes: (Located & { name: string; fields: { name: string; type: string }[] })[];

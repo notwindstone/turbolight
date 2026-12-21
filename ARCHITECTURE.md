@@ -48,10 +48,12 @@ write/execute separation even when runtime code generation is forbidden.
 
 ## Binding predictions to execution
 
-* Identify a module by its content and compilation settings, a function by
-  its lexical declaration within the module, and a frontend site by its
-  source span and operation. Spans use zero-based UTF-16 offsets with an
-  exclusive end. Names are for diagnostics.
+* Source content and compiler settings identify a build input. In a linked
+  graph each canonical file has its own module instance, even when two
+  inputs are identical. A binding resolves to a declaration in its defining
+  module. A frontend site identifies an operation in that declaration by
+  source span. Spans use zero-based UTF-16 offsets with an exclusive end.
+  An allocation site can produce many distinct objects at runtime.
 * Map emitted JS positions back to TypeScript. Within the exact bytecode body,
   check the opcode, operands, property key and applicable source range. Address
   a bound site by function ID, bytecode identity and bytecode offset. Omit
@@ -94,8 +96,9 @@ rebuild it. Aim to keep ordinary input variation in native code. See the
 
 ### Shared value and effect analysis
 
-Use the [frontend](compiler/frontend.ts) to propose specializations. Bind
-them to bytecode, then let the host decide which are legal and profitable.
+Use the [frontend](compiler/frontend.ts) for predictions and declaration
+relationships. Bind them to bytecode, then let the host decide which
+specializations are legal and profitable.
 For each use, distinguish what JS can do, what the types predict, and how
 to store the value. For example, a Number may live in an Int32 register,
 a Float64 register or a tagged slot.
@@ -451,27 +454,24 @@ for timings and memory measurements.
 
 ### Logical objects in the frontend
 
-`module.ir.json` contains a versioned `virtualObjects` table. Within a
-content-addressed module, each object ID indexes an allocation-site recipe.
-Each execution creates a fresh identity. Sites with the same ordered keys
-and prototype share a shape. Their field values and aliases remain separate.
-The ordered field list references typed value nodes for parameter reads,
-constants, arithmetic and opaque bytecode evaluations. The last category
-preserves the original execution of expressions with observable effects.
-A source span identifies a computation, never permission to replay it.
+The version 2 `virtualObjects` table in `module.ir.json` describes source
+sites. Each ID indexes a literal in one module. Ordered keys and prototype
+identify a shared shape. Each initializer has a span and a type prediction.
+The [source index](compiler/virtual-objects.ts) records immutable aliases,
+loads, stores, returns, direct call arguments and possible escapes for
+diagnostics and layout predictions. These records cannot authorize
+elision, replay or reconstruction of an initializer.
 
-The frontend links immutable aliases and records loads, stores, returns,
-direct call arguments and possible materialization sites. These annotations
-are indexed by source location. V8's effect chain and SSA graph determine
-which value reaches each use across control flow. A captured object or an
-unknown use cannot be optimized on the strength of the annotations alone.
-Getters, spreads, computed keys, duplicate names and prototype overrides
-have no fixed-layout recipe. The site binder consumes the same field order
-as the escape analysis and private call lowering.
+The host follows the linked function's Ignition registers and accumulator.
+Its literal boilerplates supply the property order and static values.
+Each dynamic definition supplies a value at its own bytecode offset.
+A private call can qualify even when the frontend has no literal hint,
+for example when the keys are quoted. TurboFan owns the dynamic identities,
+effect chain, frame states and final allocation elimination.
 
 ### Virtual arrays and tuples
 
-**Plan.** Extend the [virtual object recipes](compiler/virtual-objects.ts)
+**Plan.** Extend bytecode analysis of [object literals](#logical-objects-in-the-frontend)
 to array allocations, including those in plain JavaScript. A tuple type
 predicts positions and element kinds. Derive the actual length, present
 indices, element values and nested allocation identities from the producer
@@ -506,11 +506,11 @@ or keep the original allocation if cheaper.
 
 ### Nested results
 
-For a closed return expression, a field can reference a child allocation.
-TLS7 adds an inline-only flag and a postorder tree to each typed program.
-Each scalar and child occurs once. The reader rejects forward references,
-duplicate children and missing fields. A layout can repeat without sharing
-an identity. Boolean constants use the corresponding V8 roots.
+For a closed result the host collects a postorder tree from the return
+value. Each reference names a scalar definition, a Boolean root or an
+earlier child allocation. Two fields may use the same scalar. Shared or
+cyclic child identities, incomplete initialization and unsupported effects
+keep the ordinary call. Repeated layouts still have distinct identities.
 
 For a separate call, the private helper returns the selected scalar leaves.
 For an inline call, TurboFan decides whether to inline. When it does, the
@@ -526,22 +526,18 @@ The loader checks the declaration and literal kind before installation.
 
 ### Nested arguments and field demand
 
-Priority 4 has three stages. First, specialize the private return signature
-for the fields each caller reads. Second, represent nested literal results
-as trees of distinct virtual objects. Third, propagate complete field paths
-through the summary graph and promote the selected fields to arguments.
-
 In the [distance example](benchmarks/paths/fixture.ts), `run` passes the
-result of `particle` to `distance`. The latter reads `position.x` and
-`position.y`. Its summary propagates those paths back to the result of
-`particle`. The private producer returns two doubles. The private consumer
-takes those doubles and returns one. Neither call requires inlining.
+result of `particle` to `distance`. Ignition loads of `position.x` and
+`position.y` in the consumer identify two paths from its public argument.
+The caller traces that argument to the linked producer and requests just
+those two results. The private producer returns two doubles. The private
+consumer takes those doubles and returns one. Neither call requires inlining.
 
-TLS8 appends a path count to each typed program. A nonzero count identifies
-a helper with one public object parameter and one private double per unique
-path. Each path contains 1 to 64 length-prefixed keys. The helper must return
-a closed numeric expression. Supported operations include arithmetic,
-squares of fields and, with frozen intrinsics, `Math.sqrt`.
+The host interns each distinct path of up to 64 keys. A terminal load
+covers its prefixes. Every property read must have a guarded path, even
+a read whose result is discarded, because it could invoke a getter.
+Arithmetic requires Number guards. A direct read can forward a tagged
+value. Squaring and, in the frozen profile, `Math.sqrt` are supported.
 
 For a fresh argument literal, the builder reads constants from V8's literal
 description. Bytecode still evaluates dynamic initializers in order. For a
@@ -559,33 +555,31 @@ private machine graph for each function. The caller checks each live target.
 An intermediate result can supply the paths for the next private call.
 Each call keeps its own checkpoint and the public helper retains its bytecode.
 
-TLS9 permits both input paths and a result tree in the same program.
-Opcode 15 selects between two numeric expressions with an ordered less-than
-comparison. Both arms must consist of pure operations on guarded numbers.
-The caller can reconstruct a discarded field with the same comparison.
+One private plan can contain both input paths and a result tree.
+A forward branch with an ordered less-than comparison and two pure
+numeric arms can produce a select. Conflicting register values become
+unknown at the join. The caller can recover a discarded field from the
+same comparison and definitions.
 Inlined transforms execute the original bytecode graph. The builder identifies
 their literal sites by the inlinee and bytecode offset together.
 
 A transform currently needs one object parameter and one literal return.
-An opaque wrapper can transmit demand without qualifying for a private entry.
 Arbitrary control flow, recursive private calls and effects keep ordinary
 JS calls. Unknown uses retain the complete recovery graph.
 
 ### Mutations and alias identity
 
-A summary records the path from an argument to each read or write.
-For example, if a caller passes `p.child` to a helper that updates `x`,
-the caller records a write to `child.x`. A constant alias can refer to
-the root or a child. Recursive paths beyond 64 keys or summary sets beyond
-1,024 paths produce an unknown effect. An unknown effect prevents pruning.
-
 In the [mutation example](benchmarks/mutation/fixture.ts), the helper
-updates the same field twice through a child alias. The frontend substitutes
-the latest expression for each read. A private helper computes the final
-values in registers. TLSA adds an ordered list of destination path indices
-and a return kind. The JS call can return a number, the original argument
-or `undefined`. A caller can still observe the original object through any
-other reference.
+updates the same field twice through a child alias. The bytecode analysis
+associates the root and child aliases with their access paths. A store
+creates a new current value for its path. Subsequent reads use that
+definition. A local holding the old value keeps its original definition.
+Repeated updates such as `p.x += p.x` add one binary operation each.
+
+The private helper computes the final values. The caller writes them back
+in order of first write to each destination. Combining stores requires
+ordinary writable data fields and no possible intervening observation.
+The JS call can return a number, the original argument or `undefined`.
 
 Before the call the caller checks each map, numeric operand and writable
 data field. If two paths name the same key and one writes it, their owners
@@ -597,8 +591,8 @@ Escape analysis can remove the storage when the object stays virtual.
 
 This lowering accepts one object argument, constant aliases and straight-line
 numeric assignments. It excludes callbacks, arbitrary control flow and
-unknown side effects. Expression substitution has a fixed budget. The
-ordinary JS entry remains available for every helper. The image resolves
+unknown side effects. The ordinary JS entry remains available for every
+helper. The image resolves
 a captured local's function scope and context map from the loaded function
 and native context.
 
@@ -689,26 +683,24 @@ suspends across `await`.
 
 Keep a virtual identity for each dynamic allocation. On the first path
 that publishes it to ordinary JS, materialize one heap object and redirect
-all aliases to it. If two conditional logging calls receive the object,
-neither call executing costs zero heap allocations for that object. Either
-or both executing costs one. The second call sees any mutations made by
-the first. At control-flow joins preserve whether materialization already
+all aliases to it. For two conditional logging calls, skipping both calls
+avoids the allocation. Executing either or both costs one allocation.
+The second call sees any mutations made by the first. At control-flow
+joins preserve whether materialization already
 occurred. Invalidate cached field values across calls that may mutate them.
 When publication is unconditional, direct heap allocation may be cheaper.
 
-The [publication analysis](compiler/publication.ts) selects one
-constant binding per function. It accepts a direct literal or a flat result
-from a private producer. For imports it follows the linked declaration to
-the producer's result summary, including through re-exports. It checks
-every use of the binding and its immutable aliases. A possible publisher
-must be a conditional call statement. Captures,
-dynamic scope, generators, async functions, local exception handlers and
-untracked uses retain ordinary allocation. A loop-local candidate must die
-before the backedge. The pass limits code growth to one candidate, one loop
-and a function body of at most 8,192 source characters.
+The host tracks the origins of literals and flat private results through
+register copies and forward branches. A disagreement at a join rules out
+deferral if the alias is live. A publisher must be a conditional call
+with an unused result. Captures, untracked uses, missing liveness,
+resumable functions and local handlers prevent deferral. In a loop the
+allocation must be local and all aliases must die before the backedge.
+The host selects at most one candidate in a function with at most one
+loop. The [caller analysis](#function-specialization-across-calls) also
+bounds the bytecode length, register count and amount of state copied.
 
-The site binder checks the literal or direct call against the original
-bytecode. The graph builder keeps separate continuations before and after
+The graph builder keeps separate continuations before and after
 publication. A join between virtual and real objects would force both paths
 to allocate. Instead, each bytecode has at most two versions. On a first
 ordinary call, the builder guards the layout, copies the current fields,
@@ -826,9 +818,11 @@ Pass `--explain` to see `collection-fusion` with the number of stages and
 the traversal direction. A `frozen-call` message alone only identifies
 the method.
 
-The frontend's `numeric-callback` site requests bytecode for a candidate.
-The reducer reads the actual closure's bytecode and builds a straight-line
-numeric expression using TurboFan operators. Parameters and numeric
+When graph construction encounters a closure, the frozen profile can
+run the fusion pass. The reducer checks the actual closure kind, arity
+and available bytecode from eager module compilation. It follows locals
+and the accumulator to build a straight-line numeric expression using
+TurboFan operators. Parameters and numeric
 constants are the only inputs. Comparisons can terminate a predicate.
 The initial accumulator must be a numeric constant. Reversing the traversal
 also requires that preceding callbacks ignore their index. Unsupported
@@ -852,8 +846,9 @@ outside the fused region retain their original semantics. A mutating
 
 ## Turboshaft optimization plan
 
-**Proposed work.** Implement LLVM-inspired optimizations in the V8 build
-host. Keep Turboshaft as the optimizing backend and V8 as the code generator.
+**Partially implemented.** The V8 build host already specializes private
+calls and tracks field demand. Further optimizations below build on that
+analysis. Turboshaft remains the optimizing backend and V8 the code generator.
 This plan adds no LLVM dependency. The deployed runtime needs no new compiler
 or profiling pass.
 
@@ -866,22 +861,33 @@ TypeScript frontend responsible for predictions and source locations.
 
 ### Function specialization across calls
 
-The [summary solver](compiler/summaries.ts) propagates facts
-from callee parameters to callers until no facts change. Transfers account
-for the individual call, including whether the caller discards an alias.
-The frontend joins result reads per caller and target. Escapes, writes
-and unknown uses retain the full result.
+The [source summary solver](compiler/summaries.ts) propagates advisory
+reads, writes and possible escapes along declaration edges, including
+cycles. The executable decision belongs to the compiler host. Before
+lowering calls in a graph, `TurbolightObjectUses` follows Ignition module
+loads, local copies, literal allocations and call results. It unions field
+reads across uses of the same linked producer in that graph. Separate
+modules with identical source extents have separate masks. A write,
+escape or ambiguous use can disable pruning. A graph may contain calls
+outside this analysis, so recovery always retains the full JS result.
 
 For the [nine-field example](benchmarks/wide/fixture.ts), the private call
-transfers two doubles each way. TLS6 appends a variant count and pairs of
-caller end offsets and result masks to each typed program. The compiler host
-selects a variant for the current caller. It retains all argument evaluations
-and numeric guards. It reconstructs omitted fields as pure graph nodes using
-the original inputs, so V8 can retain them for deoptimization and discard
-them when dead. The public entry still returns the complete object.
-Use `--no-inline --no-field-pruning` to inspect the full private signature.
+transfers two doubles each way. A backwards walk over value definitions
+finds the inputs needed for those results. All argument evaluations and
+numeric checks remain. The caller rebuilds omitted fields as pure graph
+nodes over the original checked inputs. V8 can retain them for a frame
+state or an escaping use and eliminate dead ones. The public entry still
+returns the complete object. Use `--no-inline --no-field-pruning` to inspect
+the full private signature.
 
-Further work builds on this analysis.
+The caller pass skips bodies above 8,192 bytecode bytes or 512 registers.
+It limits register operands and copied branch state to 32,768 slots and
+budgets another 32,768 key comparisons for result demand. Exhausting the
+first budget discards the analysis. Exhausting the second keeps full
+signatures for affected producers. Demand is local to one graph. Other
+emissions can repeat binding and analysis of the same transitive callees.
+
+**Proposed extensions**
 
 1. Extend field and effect summaries with richer alias relationships,
    argument capture, exceptions, allocation and calls to unknown code. Propagate
@@ -912,8 +918,7 @@ encoding and from the proof that a particular use is safe. The bytecode
 decoder preserves register/accumulator order and puts an immediate on the
 right. It expresses `>` and `>=` by swapping the inputs of `<` and `<=`,
 not by negating a comparison (which would change the result for NaN).
-The leaf reader maps the arithmetic subset of the postfix format to the
-same operations.
+Private leaves and collection callbacks use this decoder directly.
 
 The shared rule is deliberately narrow: two proven numbers give a pure
 numeric operation with a Number or Boolean result. A tagged value is not a
@@ -924,10 +929,10 @@ proof in its own IR:
 * Fusion tracks the representation of each expression slot. Only predicates
   may return a Boolean. Numeric operators cannot consume one. The loop's
   element guards, index and accumulator establish the input facts.
-* Leaf validation propagates representations on the postfix stack. The
-  caller checks every numeric input, even when field demand removes it
-  from the private signature. Reconstruction and fusion use the same pure
-  TurboFan operators. Opaque tagged values can only be forwarded.
+* A private leaf tracks a representation for each bytecode definition.
+  The caller checks every numeric input, even when field demand removes
+  it from the private signature. Reconstruction and fusion use the same
+  pure TurboFan operators. Opaque tagged values can only be forwarded.
 * Closed groups impose Number constraints on both operands and solve them
   together with call signatures and field layouts. Comparisons feed branches
   directly. The x64 emitter supports neither remainder nor `<=` and declines
@@ -1470,31 +1475,32 @@ compiled module. Preserve scope, module initialization and exception semantics.
 2. **Bytecode binding in the prototype.** [The site mapper](compiler/sites.ts)
    matches exact TypeScript source-map segments to the emitted JS syntax tree.
    The end of a binary expression's left operand identifies its operator even
-   when the operator has no map segment. The build driver passes a temporary
-   little-endian binary table through `TURBOLIGHT_SITES_FILE`. Its TLS1 format
-   contains the exact UTF-8 module text, record count, and records of function
-   end, JS position and operation with optional property names. Integers and
-   string byte lengths are unsigned 32-bit values. TLS2 adds a count and
-   four u32s per scalar call plan (caller end, literal position, original
-   target end, scalar entry end). Positions use UTF-16 code units in the
-   generated module. TLS3 also permits an entry end of zero, followed by
-   arity, instruction count and a bounded postfix arithmetic program. A zero
-   caller end and position identify a numeric declaration by target end.
-   A nonzero caller end associates the program with an argument literal.
-   TLS4 reserves zero caller end with a positive position for a pair result.
-   The position identifies the return statement in the callee. Ignition
-   attributes its directly returned literal to that statement. V8 verifies
-   the literal opcode, field order and slot against the original bytecode.
-   Opcodes 0 through 7 read arguments, 8 carries eight little-endian bytes
-   of IEEE 754 binary64, and 9 through 12 add, subtract, multiply and divide.
-   TLS5 adds typed leaves. A zero arity in a private call record introduces
-   two length-prefixed strings for input and output classes (D or T), then
-   a u32 instruction count and the program. Opcodes 16 + i select input i,
-   8 through 12 retain their numeric meanings and 13 ends one result.
-   Ordinary positive arities keep their previous encoding. The reader
-   validates operand classes, argument indices, expression boundaries and
-   result count before graph construction. The driver deletes the table
-   after emission. The runtime image format is unchanged.
+   when the operator has no map segment. The build driver writes a temporary
+   table per module. The compiler host consumes it during emission and the
+   driver deletes it. Application images have an independent format.
+
+   **Site table contract.** All integers are little-endian u32 values.
+   Strings have a u32 byte count followed by UTF-8 bytes. Positions count
+   UTF-16 code units in the emitted JavaScript. The four-byte magic is
+   `TLSC` when call hints are enabled and `TLS1` for operations alone.
+
+   | Order | Fields |
+   | --- | --- |
+   | Header | Magic, exact module source string, operation count |
+   | Each operation | Function end, JS position, operation string including any property and layout prediction |
+   | TLSC only | Mode string (`inline`, `unboxed` or `tagged`), field pruning flag (0 or 1), declaration count |
+   | Each declaration | Generated function end, parameter prediction string with one `D` for each predicted Number and `T` for each other parameter |
+
+   The frontend supplies up to 4,096 exported function declarations with
+   parameters and matching source positions, independently of native entry
+   selection. This lets a call through a local alias use the same prediction
+   as a direct call. Missing predictions keep the ordinary calling convention.
+
+   The reader requires an exact source match, valid lengths and no trailing
+   bytes. It rejects duplicate declaration ends, unknown prediction codes
+   and retired formats TLS2 through TLSB that carried executable plans.
+   A declaration with the wrong arity cannot specialize. Rebuild the
+   frontend and host together when changing this contract.
 
    V8 compiles Ignition bytecode with source positions before any call to the
    target. It checks the module, function extent, opcode and keys, then binds
@@ -1639,32 +1645,37 @@ to the image path. Single-module images use the image path itself.
 
 ### Scalar calls across module functions
 
-The frontend records parameter summaries and literal uses in `module.ir.json`.
-The frontend indexes all executable modules in one checker session. It
-resolves import aliases and follows immutable local aliases. A shared
-dependency graph propagates reads, writes and possible escapes backwards
-along direct calls until the sets stop changing, including cyclic edges.
-Each module prepares its leaf programs before callers classify allocations.
-Result demands use program-wide caller IDs. The native demand mask format
-uses local positions, so graph builds conservatively keep all result fields. A returned
-argument can expose the caller's object. A literal returned directly has its
-own allocation site. Summaries assume the declared target and describe uses
-of the object itself. They do not prove the absence of getters, nested aliases
-or effects from arbitrary JavaScript. Only the restricted case below changes
-code generation.
+**Implemented on x64.** The frontend supplies declaration locations,
+parameter predictions, operation hints and command-line policy. It emits
+no instructions for private calls. `BytecodeLeaf` in
+`v8/src/compiler/turbolight-leaf.h` inspects the actual linked ordinary
+function. It binds parameter registers, follows copies and records value
+definitions in dominance order. Each supported arithmetic instruction
+references earlier values. Literal definitions, path reads and writes
+come from the same bytecode. The machine graph and any caller-side
+reconstruction use the same value IDs.
 
-In direct module mode the first specialization accepts one fresh literal
-with one to eight distinct named numeric fields and one use as the sole
-argument to an exported helper. The helper must return a closed expression
-over parameter fields, numeric constants and basic arithmetic. Mutation,
-identity tests, capture, publication, unknown callees and dynamic scope
-prevent this specialization. Use `--explain` to distinguish frontend plans
-and rejection reasons from actual `scalar-call` redirects in V8.
+For example, `return x + 1` and `return x + 1 as number` in the same
+numeric declaration produce the same JS and the same call decision.
+With `--no-inline` both use a private call. Passing `"4"` still fails
+the Number guard, returns `"41"` through Ignition and retires the entry.
+Keeping the entry native is [separate work](#speculation-and-native-fallback).
+
+The analysis checks every instruction, including dead results.
+Handlers, unsupported control flow, mutable captures, unknown calls and
+unaccounted effects retain the original JS path. The walk accepts up to
+16,384 bytecode bytes and checks a budget of 4,096 value definitions
+between instructions. Finalizing the result can add path inputs. The
+signature allows up to 252 inputs and 252 scalar results. Tree construction
+budgets 1,024 fields. The host resolves
+the signature and compiles machine code on the first usable edge per
+caller graph. Reading a site table never compiles a private body.
+`--explain` reports actual redirects, writebacks and demand masks.
+The [measurements](benchmarks/optimization/BYTECODE.md) compare build
+time, image size, memory use and execution with the previous frontend.
 
 With `--no-inline --no-unboxed-calls`, eligible number fields use a
-private tagged calling convention. The build-only TLSB table describes
-the leaf. Neither this path nor the unboxed one adds JavaScript exports,
-including in a single-file build. The caller checks the target and fields
+private tagged calling convention. The caller checks the target and fields
 and allocates a fresh HeapNumber for the result. The leaf accepts tagged
 numbers, decodes Smis and HeapNumbers and fills that hidden result argument
 without a safepoint. The original call checkpoint still describes the
@@ -1677,13 +1688,10 @@ eliminate the allocation.
 
 ### Compact numeric calls on x64
 
-The private calling convention covers two cases in direct module mode.
-A caller can pass the numeric fields of a virtual object, or call a linked
-export with one to eight numeric arguments directly. The frontend recognizes
-a single return expression over parameters or fields, numeric constants and
-binary arithmetic. The program has at most 128 operations and six live
-intermediate values. Calls, mutable captures, default parameters, generators
-and suspension in the callee are outside this subset.
+The compact case carries up to eight numeric arguments or flat numeric
+fields into a scalar helper. A numeric producer can also return two
+doubles. The host uses the same value definitions and machine graph
+lowering for compact and wider aggregate signatures.
 
 The default build keeps normal TurboFan inlining available. With
 `--no-inline` the compiler selects unboxed calls when eligible. Specify
@@ -1699,14 +1707,6 @@ and bytecode. A Float64 call descriptor carries the private signature through
 TurboFan and Turboshaft. The instruction selector recognizes the descriptor
 by identity within the synchronous compilation. It uses V8's normal call
 operand placement, with a local label as the target.
-
-Compact and aggregate site records share a typed postfix validator and one
-machine-graph compiler. Compact records encode arguments as 0–7 and omit
-result delimiters. The reader remaps arguments to the aggregate range and
-inserts explicit result boundaries. For a pair, the last point at which the
-stack contains one value ends the first expression: the second expression
-leaves that value untouched. The compact bounds and `unboxed-call`
-diagnostic describe the input format, not a separate machine-code backend.
 
 The x64 backend emits a direct relative call to an out-of-line arithmetic
 function inside the caller's instruction stream. Arguments occupy xmm0
@@ -1765,19 +1765,20 @@ needs no stack-object pointers or shared frame storage.
 
 With private calls enabled, a linked helper can return a fresh literal with
 1 to 252 own fields. Each field can forward a tagged parameter or use
-closed numeric arithmetic. A single-use literal can also supply the fields
+closed numeric arithmetic. A local literal can also supply the fields
 for a numeric consumer or a direct tagged field read. The consumer takes
 one object in its public signature. Both paths retain the public bytecode,
 check the live module binding and guard numeric inputs in the caller.
 The compiler falls back to the original call for unsupported expressions,
-ambiguous binding, or missing bytecode positions. Ignition can omit a
-position for a literal written directly inside a call argument.
+ambiguous bindings or unsupported literal layouts. Literal property order
+comes from the actual boilerplate. An absent source prediction alone does
+not prevent a private call.
 
 The compiler host builds a machine graph for each typed helper. TurboFan
 and Turboshaft schedule it, allocate registers and emit its instructions.
 The helper has no calls, heap accesses, safepoints or exits to Ignition.
 Only relocation-free code can be embedded behind a relative call in the
-caller image. This includes small numeric leaves encoded in compact form.
+caller image. This includes small numeric leaves.
 
 A single V8 call descriptor factory assigns arguments and results
 independently in field order. The first eight doubles use xmm0 through
@@ -1851,14 +1852,17 @@ The frontend collects plain-object layouts from executable modules before
 resolving field predictions. Named interfaces and aliases use the TypeScript
 declaration's source file ID and node index within this program. Structural
 matching uses field names and representations when no declared producer
-is available. A deferred literal materializes with tagged fields. For both
-declared and structural keys, the frontend includes that layout alongside
-the ordinary literal layout so readers of escaped aliases can handle either
-representation. A type-only import can supply declaration identity without
-adding a module to the image. All layouts remain speculative.
+is available. A deferred literal materializes with tagged fields. The
+frontend predicts both the ordinary and tagged layouts for readers of
+escaped aliases. When an inferred literal reaches a parameter whose
+summary includes publication, its layouts also contribute to the
+parameter's declared type. This works even if a separate producer already
+supplies a layout for the same declaration. A type-only import can supply
+declaration identity without adding a module to the image. All layouts
+remain speculative.
 
 For normal hoisted functions the host prepares cold feedback and follows
-the defining module's private call recipes. Closed recursive groups remain
+the defining module's bytecode and predictions. Closed recursive groups remain
 local. Unsupported foreign frames, including direct eval and missing nested
 bytecode, keep ordinary dispatch. Namespace property calls retain their
 receiver. No training calls are needed.
@@ -2171,10 +2175,10 @@ include all linked local hoisted function exports.
   Even a helper descriptor such as `{ value: true }` can change the allocation
   history for the fixture's `{ value: 0.5 }` and defeat Double specialization.
 * `module.ir.json` and `module.mjs.map` are build diagnostics. The map embeds
-  the original source. IR v1 covers named function declarations, simple numeric
-  object literals, selected arithmetic and comparisons, property reads and
-  simple property assignments. The generatedSites array relates source spans
-  to emitted positions. V8 does not read the JSON or source map at runtime.
+  the original source. IR v2 records declarations, parameter and operation
+  predictions, allocation sites and source summaries. `generatedSites`
+  relates spans to emitted positions. `callHints` contains policy and
+  declaration predictions when enabled. The runtime reads neither file.
 * Graph builds also write numbered module files and a `graph.json` table
   of request targets and native export slots, indexed from zero.
 * Single-module builds retain `entry.aot` for native serializer tests and

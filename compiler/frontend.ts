@@ -7,8 +7,8 @@ import * as ts from "./typescript.ts";
 import { createVirtualObjects } from "./virtual-objects.ts";
 import { analyzeEscapes, type EscapeModule } from "./escape.ts";
 import { builtinSummary } from "./builtins.ts";
-import { hasBody, type FunctionBody } from "./ast.ts";
-import { at, type ElementReceiverKind, type ModuleIR, type Site, type Span, type TypedArrayName, type Unit } from "./ir.ts";
+import { unwrap, hasBody, type FunctionBody } from "./ast.ts";
+import { at, type ElementReceiverKind, type FunctionIR, type ModuleIR, type Site, type Span, type TypedArrayName, type Unit } from "./ir.ts";
 
 const operations = new Map<ts.SyntaxKind, ["binary" | "compare", string]>([
   [ts.SyntaxKind.PlusToken, ["binary", "Add"]],
@@ -136,6 +136,7 @@ function structuralLayout(fields: { name: string; value: { type: string } }[]) {
 // descriptor before specializing a load or store.
 class ProgramPredictions {
   private readonly typeShapes = new Map<string, Set<string>>();
+  readonly publishedParameterKeys = new Map<string, (index: number) => string | undefined>();
   readonly siteReceiverTypes = new Map<Site, ShapeKey[]>();
   readonly modules: (EscapeModule & { contextualKeys: Map<number, string> })[] = [];
 
@@ -149,7 +150,6 @@ class ProgramPredictions {
     analyzeEscapes(this.modules);
     const modules = this.modules.map(({ ir, objects, contextualKeys }) => {
       const taggedKeys = new Set<string>();
-      const deferred = new Set(ir.allocations.filter(a => a.deferred).map(a => a.object));
       for (const object of ir.virtualObjects.objects) {
         const fields = objects.fields(object);
         for (const { name, value } of fields) {
@@ -159,12 +159,26 @@ class ProgramPredictions {
         const names = fields.map(f => f.name).join(",");
         const reps = fields.map(f => f.value.type === "number" ? "D" : "T").join("");
         const layout = reps.includes("T") ? names + "|" + reps : names;
-        // BuildArgumentObject uses tagged slots for deferred literals. An
-        // escaped alias can also see the ordinary map if deferral is disabled.
-        for (const key of [contextualKeys.get(object.id), structuralLayout(fields)]) {
+        // V8 can choose tagged storage for call arguments, including
+        // conditionally published literals. Predict both possible maps.
+        const keys = new Set([contextualKeys.get(object.id), structuralLayout(fields)]);
+        // A fallback use also describes ordinary containment in another
+        // object. Only calls can introduce the private argument layout.
+        let published = object.effects?.includes("unknown-call") ?? false;
+        if (object.effects?.length) {
+          for (const use of object.uses) {
+            if (use.op === "argument") {
+              // An inferred literal can reach a declared reader even when
+              // another producer already supplied that declaration's layout.
+              keys.add(this.publishedParameterKeys.get(use.target)?.(use.parameter));
+              published = true;
+            }
+          }
+        }
+        for (const key of keys) {
           if (!key) continue;
           this.record(key, layout);
-          if (deferred.has(object.id)) this.record(key, names + "|" + "T".repeat(fields.length));
+          if (published) this.record(key, names + "|" + "T".repeat(fields.length));
         }
       }
       return { ir, taggedKeys };
@@ -233,8 +247,8 @@ function analyzeModule(program: ts.Program, file: string, shapes: ProgramPredict
   const moduleId = createHash("sha256")
     .update(JSON.stringify([metadata.version, options, source.text, ...(identity ? [identity] : [])])).digest("hex");
   const ir: ModuleIR = {
-    version: 1, moduleId, typescript: metadata.version, shapes: [], functions: [], builtinCalls: [],
-    virtualObjects: { version: 1, shapes: [], objects: [], values: [] },
+    version: 2, moduleId, typescript: metadata.version, shapes: [], functions: [], builtinCalls: [],
+    virtualObjects: { version: 2, shapes: [], objects: [], values: [] },
     exports: [], moduleSites: [], moduleCalls: [], allocations: [],
   };
   const span = (node: ts.Node): Span => [node.getStart(source), node.end];
@@ -293,8 +307,8 @@ function analyzeModule(program: ts.Program, file: string, shapes: ProgramPredict
   };
   const classShapes = new Map<string, string>();
   const contextualKeys = new Map<number, string>();
+  const parameterKeys = new Map<ts.ParameterDeclaration, string | undefined>();
   const exportedFnNames = new Map<string, string>();
-  const fnDecls = new Map<string, FunctionBody>();
   const paramCalls = new Map<string, { paramIndex: number; anchor: number; span: Span }[]>();
   const callArgsByTarget = new Map<string, { caller: string; anchor: number; span: Span; args: (string | null)[] }[]>();
   const typedArray = (node: ts.Expression): TypedArrayName | null => {
@@ -430,9 +444,22 @@ function analyzeModule(program: ts.Program, file: string, shapes: ProgramPredict
       ir.moduleCalls = calls;
     } else {
       const fnId = id(fn);
-      fnDecls.set(fnId, fn);
-      ir.functions.push({
+      const declaration: FunctionIR = {
         id: fnId, calls, name: fn.name.text, span: span(fn), sites, parameters: [],
+        parameterTypes: fn.parameters.filter(p => !ts.isIdentifier(p.name) || p.name.text !== "this")
+          .map(p => numeric(p.name) ? "Number" : "Unknown"),
+      };
+      ir.functions.push(declaration);
+      shapes.publishedParameterKeys.set(fnId, index => {
+        // Consult the solved parameter summary. An unrelated effect (e.g.
+        // a recursive path limit) need not widen a read-only parameter.
+        if (!at(declaration.parameters, index).effects.includes("publish")) return undefined;
+        const parameter = at(fn.parameters, index);
+        if (!parameterKeys.has(parameter)) {
+          const keys = typeKeys(type(parameter.name));
+          parameterKeys.set(parameter, keys?.length === 1 ? at(keys, 0).key : undefined);
+        }
+        return parameterKeys.get(parameter);
       });
     }
     const fnId = ts.isSourceFile(fn) ? "" : id(fn);
@@ -501,31 +528,20 @@ function analyzeModule(program: ts.Program, file: string, shapes: ProgramPredict
     // including those of unpredicted operations, are the frontend identities.
     function walk(node: ts.Node | undefined) {
       if (!node || ts.isTypeNode(node)) return;
-      if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) {
-        // Request bytecode for small callbacks. Only the backend can prove
-        // their operations are effect-free for the actual pipeline inputs.
-        if (!node.asteriskToken && !node.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) &&
-            node.parameters.length <= 2 && node.parameters.every(p =>
-              ts.isIdentifier(p.name) && !p.initializer && !p.dotDotDotToken) &&
-            (!ts.isBlock(node.body) || (node.body.statements.length === 1 &&
-              ts.isReturnStatement(at(node.body.statements, 0))))) {
-          sites.push({ kind: "numeric-callback", anchor: node.getStart(source), span: span(node) });
-        }
-        return;
-      }
       if (ts.isFunctionLike(node)) return;
       if (ts.isCallExpression(node)) {
         const summary = builtinSummary(node, program, checker);
         if (summary) ir.builtinCalls.push({ span: span(node), ...summary });
       }
-      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
-        const decl = queries.getSymbolAtLocation(node.expression)?.valueDeclaration?.resolve();
+      if (ts.isCallExpression(node) && ts.isIdentifier(unwrap(node.expression))) {
+        const decl = queries.getSymbolAtLocation(unwrap(node.expression))?.valueDeclaration?.resolve();
         if (decl && ts.isFunctionDeclaration(decl) && decl.body && decl.getSourceFile() === source) {
           const targetId = id(decl);
           calls.push({ target: targetId, span: span(node) });
           const argExports = node.arguments.map(arg => {
-            if (!ts.isIdentifier(arg)) return null;
-            const ad = queries.getSymbolAtLocation(arg)?.valueDeclaration?.resolve();
+            const value = unwrap(arg);
+            if (!ts.isIdentifier(value)) return null;
+            const ad = queries.getSymbolAtLocation(value)?.valueDeclaration?.resolve();
             if (ad && ts.isFunctionDeclaration(ad) && ad.body && ad.getSourceFile() === source) {
               return exportedFnNames.get(id(ad)) ?? null;
             }
@@ -698,8 +714,7 @@ function analyzeModule(program: ts.Program, file: string, shapes: ProgramPredict
   for (const fnIr of ir.functions) {
     const pCalls = paramCalls.get(fnIr.id);
     const incoming = callArgsByTarget.get(fnIr.id);
-    const decl = fnDecls.get(fnIr.id);
-    if (!pCalls?.length || !incoming?.length || !decl) continue;
+    if (!pCalls?.length || !incoming?.length) continue;
     const byParam = new Map<number, Set<string>>();
     for (const c of incoming) {
       c.args.forEach((cbName, idx) => {
@@ -720,7 +735,7 @@ function analyzeModule(program: ts.Program, file: string, shapes: ProgramPredict
       }
     }
   }
-  shapes.modules.push({ source, checker: queries, ir, id, numeric, objects, contextualKeys });
+  shapes.modules.push({ source, checker: queries, ir, id, objects, contextualKeys });
   // Preserve generated positions when publishing under the driver's fixed name.
   javascript = javascript.replace(/\/\/# sourceMappingURL=.*$/, "//# sourceMappingURL=module.mjs.map");
   const map: unknown = JSON.parse(mapText);
