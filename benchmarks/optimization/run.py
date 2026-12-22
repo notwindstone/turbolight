@@ -1,4 +1,4 @@
-"""Compare Turbolight, Go, Node, Bun and optionally scriptc on equivalent workloads."""
+"""Compare Turbolight, Go, Node, Bun and scriptc on equivalent workloads."""
 import argparse
 import hashlib
 import json
@@ -16,6 +16,7 @@ from time import perf_counter
 ROOT = Path(__file__).resolve().parents[2]
 NODE = ROOT / "tools/node-v26.15.0-linux-x64/bin/node"
 BUN = ROOT / "tools/bun-linux-x64/bun"
+SCRIPTC = Path(shutil.which("scriptc") or ROOT / "tools/scriptc/node_modules/.bin/scriptc").absolute()
 RUNNER = ROOT / "v8/out/x64.release/runtime/dist/tlrun"
 PLAIN = RUNNER.parent.parent / "tlrun-plain"
 EXTRA_RUNNERS = {}
@@ -143,6 +144,13 @@ def execute(*command, cwd=ROOT):
     return process
 
 
+def scriptc_version():
+    if not SCRIPTC.is_file() or not os.access(SCRIPTC, os.X_OK):
+        raise SystemExit("Missing scriptc. Put it on PATH or run "
+                         "'npm install --prefix tools/scriptc scriptc@0.6.0' from the repository root.")
+    return execute(SCRIPTC, "--version").stdout.strip()
+
+
 def build_scriptc(name, directory):
     source = ROOT / "benchmarks" / ("trees" if name == "trees-depth" else name)
     if name in LAYOUTS:
@@ -160,7 +168,7 @@ def build_scriptc(name, directory):
         for file in ("geometry.ts", "scalar.ts"):
             shutil.copy(source.parent / "chain-direct" / file, sibling)
     start = perf_counter()
-    execute("scriptc", "build", "driver.ts", "-o", directory / "scriptc-bench", cwd=work)
+    execute(SCRIPTC, "build", "driver.ts", "-o", directory / "scriptc-bench", cwd=work)
     return dict(build_ms=(perf_counter() - start) * 1000,
                 deploy_bytes=(directory / "scriptc-bench").stat().st_size)
 
@@ -365,7 +373,6 @@ if __name__ == "__main__":
     parser.add_argument("fixtures", nargs="*", help=", ".join(choices))
     parser.add_argument("--linked", action="store_true", help="Run the linked layout comparisons")
     parser.add_argument("--diagnostics", action="store_true", help="Run kernels and the tree depth sweep")
-    parser.add_argument("--scriptc", action="store_true", help="Compile the TypeScript fixtures with scriptc on PATH")
     parser.add_argument("--d8", action="store_true", help="Include the checkout's V8 shell")
     parser.add_argument("--compare-layout", action="store_true",
                         help="Also run the default image with runtime/tlrun-plain")
@@ -394,11 +401,11 @@ if __name__ == "__main__":
         parser.error("Choose known fixtures and a positive round count")
     if len(set(args.fixtures)) != len(args.fixtures):
         parser.error("Choose each fixture only once")
+    versions = {"scriptc": scriptc_version(), "Node": execute(NODE, "-v").stdout.strip(),
+                "Bun": execute(BUN, "-v").stdout.strip(), "Go": execute("go", "version").stdout.strip()}
     if args.perf:
         args.perf = args.perf.resolve()
         args.perf.mkdir()
-    versions = {"Node": execute(NODE, "-v").stdout.strip(), "Bun": execute(BUN, "-v").stdout.strip(),
-                "Go": execute("go", "version").stdout.strip()}
     if args.previous_host:
         for key, host in [("previous", previous), ("default", RUNNER.parent.parent / "tlcompile")]:
             digest = hashlib.sha256()
@@ -417,8 +424,6 @@ if __name__ == "__main__":
                 parser.error(f"Missing executable for {key}: {runner}")
             prefix = "previous" if key == "old-runner" else key
             versions[f"{prefix}_runner_sha256"] = hashlib.sha256(runner.read_bytes()).hexdigest()
-    if args.scriptc:
-        versions["scriptc"] = execute("scriptc", "--version").stdout.strip()
     if args.d8:
         versions["d8"] = execute(D8, "--version").stdout.strip()
     cpu = next(line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
@@ -439,15 +444,14 @@ if __name__ == "__main__":
                 size = builds["default"]["image_bytes"]
                 builds[label] = dict(image_bytes=size, deploy_bytes=deployment_bytes(runner) + size)
             skipped = {}
-            if args.scriptc:
-                try:
-                    builds["scriptc"] = build_scriptc(name, directory)
-                except RuntimeError as error:
-                    diagnostic = re.search(r"error SC1090: .*", str(error))
-                    if not diagnostic:
-                        raise
-                    skipped["scriptc"] = diagnostic[0]
-                    print(f"{name}: skipping scriptc ({diagnostic[0]})", flush=True)
+            try:
+                builds["scriptc"] = build_scriptc(name, directory)
+            except RuntimeError as error:
+                diagnostic = re.search(r"error SC1090: .*", str(error))
+                if not diagnostic:
+                    raise
+                skipped["scriptc"] = diagnostic[0]
+                print(f"{name}: skipping scriptc ({diagnostic[0]})", flush=True)
             for depth in DEPTHS if name == "trees-depth" else (None,):
                 key = f"trees-{depth}" if depth else name
                 results["fixtures"][key] = benchmark("trees" if depth else name, directory,

@@ -13,7 +13,23 @@ For earlier compilers see the [experiment index](#experiment-reports).
 
 1. [Build the compiler and runtime](../../DEVELOPMENT.md).
 2. Install Go 1.22 or later, Python 3.10 or later and a C compiler (`cc`).
-3. Run either command from the repository root.
+3. Install scriptc. Both benchmark drivers use `scriptc` on `PATH` first,
+   then look in `tools/scriptc/node_modules/.bin/`. To install the version
+   used in the report locally, run this once from the repository root.
+
+```sh
+npm install --prefix tools/scriptc scriptc@0.6.0
+```
+
+For a quick check, run just the tree example. This compiles the TypeScript
+with Turbolight and scriptc, runs the emitted JavaScript in Node.js and Bun,
+and builds the equivalent Go program. All five must agree on every result.
+
+```sh
+python3 benchmarks/optimization/run.py trees --rounds 1
+```
+
+To run the full suite or select several workloads, use either command below.
 
 ```sh
 python3 benchmarks/optimization/run.py --json /tmp/turbolight.json
@@ -26,6 +42,11 @@ elimination in one round.
 The runner uses the Node.js and Bun executables in `tools/`.
 It builds each program under one temporary directory. If `/tmp` is
 small, point `TMPDIR` at a writable filesystem with space for all builds.
+
+The runner records the scriptc version in the JSON file. If scriptc reports
+`SC1090` (unsupported operation), the runner prints the diagnostic and
+records it under `skipped.scriptc` for that workload. A missing compiler,
+other build failures and mismatched results stop the run.
 
 ### Linked layouts
 
@@ -43,22 +64,9 @@ inlinee counts and validates results against each engine. Pass
 `--previous-host /path/to/tlcompile` to include a compatible earlier host.
 The previous host's inlinee count is recorded independently.
 
-To include scriptc, install the compiler and put its executable on `PATH`.
-The [December comparison](COMPARISON.md) used the following version.
-
-```sh
-npm install --prefix /tmp/tl-scriptc scriptc@0.6.0
-export PATH="/tmp/tl-scriptc/node_modules/.bin:$PATH"
-python3 benchmarks/optimization/run.py trees --scriptc --rounds 7
-```
-
-When scriptc reports `SC1090` (unsupported operation), the runner prints
-the diagnostic and records it in the fixture’s `skipped.scriptc` JSON field.
-Other build failures and mismatched results stop the run.
-
 ## Application build times
 
-With scriptc on `PATH`, run the [compilation benchmark](build_times.py)
+With the same tools installed, run the [compilation benchmark](build_times.py)
 separately from the runtime suite.
 
 ```sh
@@ -114,7 +122,7 @@ Go build times for 128 helpers.
 | zeroed-buffers | Also added by `--private-buffers`: use `--keep-buffer-zeroing` to isolate the benefit of omitting initialization. |
 | Go | Standard `go build` |
 | Go-noinline | `go build -gcflags=-l` disables inlining in the test package. |
-| scriptc | `--scriptc` builds [driver.ts](driver.ts) and the original TypeScript fixture as a native executable with default release settings. |
+| scriptc | Builds [driver.ts](driver.ts) and the original TypeScript fixture as a native executable with default release settings. |
 | Node, Bun | Both engines execute the JavaScript from the ordinary build. |
 
 For a host-only comparison, save the previous `tlcompile` alongside its

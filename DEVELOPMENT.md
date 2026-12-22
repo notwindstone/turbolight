@@ -11,7 +11,7 @@ The parent repository ignores `tools/`, `v8/` and `build-*/`.
 
 Use Git, Python 3.10 or later, GNU `patch`, a C/C++ build environment
 suitable for V8, and the Linux x64 tool distributions below. The benchmark
-suite also uses [Go and optionally scriptc](benchmarks/optimization/README.md#run-the-suite).
+suite also uses [Go and scriptc](benchmarks/optimization/README.md#run-the-suite).
 The test and benchmark drivers resolve these paths relative to the repository.
 
 | Tool | Install under the root | Check |
@@ -265,8 +265,8 @@ Use the [benchmark guide](benchmarks/optimization/README.md) for workload
 selection, previous-host and previous-runner controls, measurement units
 and comparison rules. Run performance tests separately from verification.
 Save the previous host, deployment directory and snapshots before rebuilding.
-Both commands require Go on `PATH`. The runtime suite uses `cc` to build
-its measurement helper. The build comparison also requires `scriptc`.
+Both commands require Go and [scriptc](benchmarks/optimization/README.md#run-the-suite).
+The runtime suite uses `cc` to build its measurement helper.
 
 ```sh
 python3 benchmarks/optimization/run.py trees numeric arrays --rounds 1

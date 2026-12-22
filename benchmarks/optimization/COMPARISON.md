@@ -503,8 +503,8 @@ The checkout revision alone does not identify that binary.
 
 ## Historical commands
 
-These commands describe the measurement protocol. The current suite also
-includes the three numeric chains. Reproducing the original results requires
+These commands use the current runner, which includes scriptc by default
+and adds three numeric chains. Reproducing the original results requires
 the builds and inputs in [Environment](#environment).
 
 [Set up the suite and install scriptc](README.md#run-the-suite).
@@ -516,9 +516,9 @@ not supply the compilation results above.
 
 ```sh
 python3 benchmarks/optimization/build_times.py --rounds 7 --json /tmp/turbolight-builds.json
-python3 benchmarks/optimization/run.py --scriptc --private-buffers --rounds 7 \
+python3 benchmarks/optimization/run.py --private-buffers --rounds 7 \
   --json /tmp/turbolight-performance-standard.json
-python3 benchmarks/optimization/run.py --diagnostics --scriptc --private-buffers --rounds 7 \
+python3 benchmarks/optimization/run.py --diagnostics --private-buffers --rounds 7 \
   --json /tmp/turbolight-performance-diagnostics.json
 ```
 

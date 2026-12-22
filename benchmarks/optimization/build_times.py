@@ -11,7 +11,7 @@ from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
-from run import DRIVER, HERE, NODE, ROOT, RUNNER, execute
+from run import DRIVER, HERE, NODE, ROOT, RUNNER, SCRIPTC, execute, scriptc_version
 
 
 def compile_app(tool, directory):
@@ -22,7 +22,7 @@ def compile_app(tool, directory):
         command = ["go", "build", "-o", "app", "driver.go", "fixture.go"]
         launch = ["./app", "2", "0.25"]
     else:
-        command = ["scriptc", "build", "driver.ts", "-o", "app"]
+        command = [SCRIPTC, "build", "driver.ts", "-o", "app"]
         launch = ["./app", "2", "0.25"]
 
     env = {k: v for k, v in os.environ.items() if not k.startswith("TURBOLIGHT_")}
@@ -118,7 +118,7 @@ if __name__ == "__main__":
                    host_sha256=hashlib.sha256(host.read_bytes()).hexdigest(),
                    os=platform.platform(), node=execute(NODE, "-v").stdout.strip(),
                    go=execute("go", "version").stdout.strip(),
-                   scriptc=execute("scriptc", "--version").stdout.strip())
+                   scriptc=scriptc_version())
     if not args.scaling_only:
         results["trees_ms"] = trees(args.rounds)
     results["scaling_ms"] = scaling(args.rounds)
