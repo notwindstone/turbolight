@@ -85,7 +85,7 @@ def main():
     if args.jobs < 1:
         parser.error("jobs must be positive")
     if not (OUT / "build.ninja").is_file():
-        parser.error(f"Generate {OUT}/build.ninja with GN first (see ARCHITECTURE.md).")
+        parser.error(f"Generate {OUT}/build.ninja with GN first (see DEVELOPMENT.md).")
     os.chdir(OUT)
     # Serialize graph generation, response-file updates and both Ninja runs.
     lock = os.open(".", os.O_RDONLY)

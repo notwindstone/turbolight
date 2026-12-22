@@ -1,7 +1,9 @@
 # Native recovery for private calls and closed groups
 
+[Experiment index](README.md#experiment-reports) · [Current measurements](../../PERFORMANCE.md)
+
 A string input to `inc(x)` used to retire the caller with `--no-inline`.
-With [native fallback](../../ARCHITECTURE.md#native-fallback-for-private-calls),
+With [native fallback](../../docs/recovery.md#native-fallback-for-private-calls),
 the caller stayed native for `1`, `"4"` and `2`, returning `2`, `"41"`
 and `3`. Both execution profiles kept the entry through alternating
 and repeated misses. The closed tree returned to private execution on

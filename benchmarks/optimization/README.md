@@ -4,25 +4,28 @@ Each test has a TypeScript module and a Go program. Both calculate the same
 result. The programs use the data structures of each language. For example,
 the array test uses a `Float64Array` in TypeScript and a `[]float64` slice in Go.
 
-See the [current performance report](../../PERFORMANCE.md),
-[invocation-only deoptimization measurements](INVOCATION.md) and
-[historical milestone results](RESULTS.md) for measurements on Linux x64.
+The [current report](../../PERFORMANCE.md) covers the default workloads.
+For earlier compilers see the [experiment index](#experiment-reports).
+
+[Run](#run-the-suite) · [Build times](#application-build-times) · [Workloads](#workloads) · [Configurations](#configurations) · [Timing](#timing) · [Diagnostics](#performance-diagnostics)
 
 ## Run the suite
 
-1. [Build the compiler and runtime](../../README.md#try-the-example).
-2. Install Go 1.22 or later, Python 3 and a C compiler (`cc`).
-3. Run one of these commands from the repository root.
+1. [Build the compiler and runtime](../../DEVELOPMENT.md).
+2. Install Go 1.22 or later, Python 3.10 or later and a C compiler (`cc`).
+3. Run either command from the repository root.
 
 ```sh
 python3 benchmarks/optimization/run.py --json /tmp/turbolight.json
 python3 benchmarks/optimization/run.py wide nested paths --rounds 1
 ```
 
-The first command saves the results after each complete test. The second
-command checks the three stages of dead-field elimination in one round.
+The first command runs all 16 default workloads and saves results after
+each complete test. The second checks the three stages of dead-field
+elimination in one round.
 The runner uses the Node.js and Bun executables in `tools/`.
-It builds each program in a temporary directory.
+It builds each program under one temporary directory. If `/tmp` is
+small, point `TMPDIR` at a writable filesystem with space for all builds.
 
 ### Linked layouts
 
@@ -41,7 +44,7 @@ inlinee counts and validates results against each engine. Pass
 The previous host's inlinee count is recorded independently.
 
 To include scriptc, install the compiler and put its executable on `PATH`.
-The [performance report](../../PERFORMANCE.md) uses the following version.
+The [December comparison](COMPARISON.md) used the following version.
 
 ```sh
 npm install --prefix /tmp/tl-scriptc scriptc@0.6.0
@@ -55,7 +58,7 @@ Other build failures and mismatched results stop the run.
 
 ## Application build times
 
-With scriptc on `PATH`, run the [compilation benchmark](../../PERFORMANCE.md#compilation-time)
+With scriptc on `PATH`, run the [compilation benchmark](build_times.py)
 separately from the runtime suite.
 
 ```sh
@@ -65,7 +68,7 @@ python3 benchmarks/optimization/build_times.py --rounds 7 --json /tmp/turbolight
 Each round builds the tree application twice per compiler, first with
 fresh user caches and then with the same caches and the output removed.
 
-The [scaling experiment](../../PERFORMANCE.md#how-build-time-changes-with-module-size)
+The [scaling experiment](COMPARISON.md#how-build-time-changes-with-module-size)
 builds generated modules with 1, 32, 128 and 512 helpers. Turbolight and
 scriptc share the TypeScript source. Go uses equivalent functions. Each
 build starts with fresh user caches. Add `--scaling-only` to skip the tree
@@ -80,6 +83,9 @@ Go build times for 128 helpers.
 
 | TypeScript | Go | What the test measures |
 | --- | --- | --- |
+| [chain-single](../chain-single/fixture.ts) | [Go](../chain-single/fixture.go) | Square two numbers and add the results using helpers in the entry module. |
+| [chain-direct](../chain-direct/fixture.ts) | [Go](../chain-single/fixture.go) | Run the same chain across three modules with direct imports. |
+| [chain-barrel](../chain-barrel/fixture.ts) | [Go](../chain-single/fixture.go) | Add an aliased re-export to the direct import chain. |
 | [numeric](../numeric/fixture.ts) | [Go](../numeric/fixture.go) | A loop updates one number. This test provides a baseline for object tests. |
 | [escape](../escape/fixture.ts) | [Go](../escape/fixture.go) | A helper reads both fields of an object. |
 | [returns](../returns/fixture.ts) | [Go](../returns/fixture.go) | A helper returns two numbers in one object. |
@@ -125,12 +131,11 @@ The publication test also measures [Go-explicit](../publication/explicit/fixture
 This version creates a point only when a call can save it.
 Use this control to measure the effect of an explicit change to the algorithm.
 
-The runner checks that each Turbolight build preserves the original JavaScript
-functions. The compiler can add private functions. The runner checks the private
-call diagnostics and the number of functions that TurboFan inlines.
-The initializer and entry must run in native code. The entry must retain
-its original bytecode and have no feedback vector. The runner also rejects
-any reported deoptimization during a throughput sample. An entry or a
+Each Turbolight build must preserve the original JavaScript functions.
+The compiler can add private functions. The runner checks private call
+diagnostics, inlinee counts, initializer and entry attachment, unchanged
+entry bytecode and the absence of an entry feedback vector. It rejects
+any reported deoptimization during a throughput sample. An entry or
 helper can resume in Ignition while the entry still reports `native=1`.
 
 ### Comparing runtime revisions
@@ -154,7 +159,7 @@ python3 benchmarks/optimization/run.py trees arrays maps matrix numeric \
 ### Comparing runtime layouts
 
 Build both executables from the same checkout before comparing them.
-The [startup order](../../ARCHITECTURE.md#startup-code-layout) applies only
+The [startup order](../../docs/runtime.md#startup-code-layout) applies only
 to the default runner. Both processes load the same `default/app.tli`.
 The JSON includes the SHA-256 digest of each executable, the peak RSS
 of the separate one-call process (`startup_peak_kib`) and the peak RSS
@@ -175,7 +180,7 @@ the order between rounds. Only one test process runs at a time.
 | Test | Unit | First call | Later calls | Extra warm-up calls | Allocation probe |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Additional linked layouts | Iterations | 100,000 | 1,000,000 | 24 | 1,000 |
-| Numeric and object tests | Iterations | 1,000,000 | 10,000,000 | 2 | 1,000 |
+| Numeric chains, numeric and object tests | Iterations | 1,000,000 | 10,000,000 | 2 | 1,000 |
 | arrays | Elements | 32,768 | 262,144 | 24 | 1,000 |
 | trees | Depth | 10 | 14 | 24 | 8 |
 | maps | Entries | 4,096 | 32,768 | 24 | 256 |
@@ -184,7 +189,7 @@ the order between rounds. Only one test process runs at a time.
 Each process measures the first call separately. It then uses the larger
 input for the warm-up calls and seven more calls. Only the last seven
 times contribute to the median. The suite reports the median of these
-medians across three processes. The runner does not check the JIT tier.
+medians across three processes by default. The runner does not check the JIT tier.
 
 Each process also checks three small inputs with different values of
 `delta`. All configurations must return identical numeric results for
@@ -193,15 +198,17 @@ individual times and results.
 
 ## Performance diagnostics
 
-The default workload list is unchanged. To repeat the controlled baseline
-and the additional experiments, run these commands **sequentially**:
+For the default workloads followed by the diagnostic comparisons, run
+these commands **sequentially**.
 
 ```sh
 python3 benchmarks/optimization/run.py --rounds 7 --json /tmp/baseline.json
 python3 benchmarks/optimization/run.py arrays matrix --diagnostics --d8 --rounds 7 --json /tmp/kernels.json
 ```
 
-`--diagnostics` adds the workloads below. Each name also works on its own.
+`--diagnostics` adds the kernels and depth sweep to any **explicitly named**
+fixtures. With no names it runs just the diagnostics. Each name also works
+on its own. The same selection rule applies to `--linked`.
 `--d8` includes the shell built from the V8 checkout, running the same
 emitted module and call sequence as Node and Bun. This is a warmed JIT
 control, not a guarantee of any particular tier or identical build flags.
@@ -257,7 +264,7 @@ or lacked a mapping. `region_reserved` is virtual capacity, `peak_bytes`
 excludes the null prefix, and `resident_bytes` samples pages after trimming
 with `mincore` (-1 if unavailable). These are not managed allocations or
 an OS commitment guarantee. `success`, `full`, `budget`, `stack` and
-`invalid` count outcomes per public call. Trimming is timed; sampling is not.
+`invalid` count outcomes per public call. The timer includes trimming and excludes sampling.
 
 ### Inspecting code and hardware counters
 
@@ -299,6 +306,25 @@ validation, tracing, GC and shutdown. They are **not** per-loop counts.
 - **ArrayBuffer accounting** is separate from the young-generation probe.
   `array_buffer_samples` contains one `[before, after]` pair in bytes per
   timed-process call when the runner supports it. `tlrun --trace` samples
-  V8's ArrayBuffer sweeper outside the timer. The difference is a net change,
-  not cumulative allocations or physical residency: reclamation can offset
-  growth, and unreachable buffers can remain accounted until swept.
+  V8's ArrayBuffer sweeper outside the timer. The difference measures net change.
+  Reclamation can offset growth and unreachable buffers can remain in the
+  count until swept. Use other metrics for total allocation or residency.
+
+## Experiment reports
+
+Each report records measurements on its own compiler, inputs and controls.
+Compare variants within a report. A historical reference to “M2” in linked
+module work means cross-module optimization. In recovery experiments it
+means private-call alternatives.
+
+| Report | What changed or was measured |
+| --- | --- |
+| [Invocation-only deoptimization](INVOCATION.md) | Guard provenance, isolated and sustained misses, re-entry and image overhead |
+| [Private call alternatives](REGIONS.md) | Captured targets, closed groups, guard sharing and the expansion budget |
+| [Local recovery](RECOVERY.md) | Addition and comparison misses, build scaling to 1,024 helpers |
+| [Focused probes](PROBES.md) | Assertions, literal unions, tuple allocation, key counts and first-touch costs |
+| [Shared numeric analysis](SHARED.md) | Common scalar transfer, callbacks, private calls and loop proofs |
+| [Private calls from bytecode](BYTECODE.md) | Moving executable decisions out of the frontend |
+| [Linked calls and earlier experiments](RESULTS.md) | Module layouts, runtime startup, SIMD, private storage, range checks and recursive capacity |
+| [December 16–17 comparison](COMPARISON.md) | Earlier 13-workload comparison including scriptc, 34 diagnostics and frontend builds |
+| [December 15 baseline](BASELINE.md) | Initial array and matrix diagnostics, capacity sweep and instruction counts |

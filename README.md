@@ -1,11 +1,13 @@
 # Turbolight
 
-Turbolight is an experimental ahead-of-time compiler for strict JavaScript.
-It uses TypeScript types to predict what values and objects will look like
-at runtime. The goal is to get the speed of warmed-up JavaScript **on the
-first call**, without a training run or a just-in-time compiler.
+Turbolight is an experimental ahead-of-time compiler for TypeScript and
+strict JavaScript on **Linux x64**. It uses types to predict which native
+code to generate before the first call. Its goals are higher steady-state
+throughput and lower runtime memory use than Go, Node.js and Bun, with
+fast builds as programs grow. [Measurements](PERFORMANCE.md) show where
+it leads and where it still trails.
 
-[Run the example](#try-the-example) · [See the benchmarks](PERFORMANCE.md) · [Explore the compiler](ARCHITECTURE.md)
+[Try it](#try-the-example) · [Set up a checkout](DEVELOPMENT.md) · [Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md)
 
 ## How it works
 
@@ -32,31 +34,20 @@ repeating work that already had observable effects.
 
 ## Try the example
 
-On **Linux x64**, [configure the patched V8 checkout](ARCHITECTURE.md#engine-checkout-and-patches)
-and [install the frontend dependencies](ARCHITECTURE.md#checking-the-compiler-frontend).
-The frontend pins TypeScript 7.1.1-rc. Keep optional dependencies enabled
-so Bun installs the native compiler for your platform. The toolchains
-under `tools/` and the V8 checkout are separate from this repository.
-
-From the repository root, build V8, the compiler host and the runner, then compile the
-[tree example](benchmarks/trees/fixture.ts) into a new directory named `demo`.
+Start with the [toolchains and patched V8 checkout](DEVELOPMENT.md#tools-and-frontend).
+They live outside the tracked sources. From the repository root, build
+the compiler and runtime, then compile the [tree example](benchmarks/trees/fixture.ts)
+into a **new** directory called `demo`.
 
 ```sh
 python3 scripts/build.py
 tools/node-v26.15.0-linux-x64/bin/node compiler/compile.mjs \
   benchmarks/trees/fixture.ts --module run '[]' demo
-```
-
-Use `python3 scripts/build.py` again after source changes. The driver
-[checks Ninja and both build logs](ARCHITECTURE.md#incremental-builds) before
-building. Preview work with `python3 scripts/build.py --dry-run --explain`.
-
-`--module run` selects the exported function. Module mode requires the
-empty array `[]` at compile time. Pass the actual arguments to the runner.
-
-```sh
 scripts/run_image.sh demo/app.tli '[2,0.25]'
 ```
+
+`--module run` selects the exported function. Module mode requires `[]`
+at compile time. The runner receives the actual arguments.
 
 This calls `run(2, 0.25)` and prints **`16.75`**. Each left child adds 1
 to its parent's value and each right child adds 2. The function sums all
@@ -72,9 +63,9 @@ graph TD
     C --> G((4.25))
 ```
 
-To see which code runs, [trace two calls](ARCHITECTURE.md#running-the-current-compiler)
-on the same instance. The runner prints `16.75` and `54.75` to stdout and
-writes diagnostics to stderr.
+A second invocation can use the same module state. This command loads
+the image once and prints `16.75` and `54.75`. The [trace](DEVELOPMENT.md#reading-a-trace)
+goes to stderr.
 
 ```sh
 scripts/run_image.sh --trace demo/app.tli '[2,0.25]' '[3,0.25]'
@@ -103,63 +94,27 @@ scripts/run_image.sh math-demo/app.tli '[4]'
 # 17
 ```
 
-Relative imports can use explicit extensions, extensionless paths, or directory
-indices, including `.` and `..`. The entry must be a hoisted function export. It can be re-exported from
-another module. V8 links live bindings, including cycles, and runs each
-initializer once per image instance. Type-only imports disappear during emit.
+Relative imports accept explicit extensions, extensionless paths and
+directory indices. The entry must be a hoisted function export. It can
+be re-exported from another module. V8 links live bindings, including
+cycles, and runs each initializer once per image instance. Type-only
+imports disappear during emit.
 
-## Current limits
+## Execution profiles and limits
 
-- Images require a compatible Turbolight runtime on Linux x64.
+- Standard intrinsics are [frozen by default](docs/runtime.md#intrinsics-profiles).
+  Pass `--compat` to the compiler if the program changes built-ins such as
+  `Array.prototype.map`. A type assertion never guarantees a runtime value.
 - Static imports support relative TypeScript and JavaScript ESM files.
-  Factory mode still requires one module. Package imports, application
-  tsconfig aliases, CommonJS, import attributes and top-level `await` are unsupported.
-  The compiler rejects runtime `import()` expressions. TypeScript import types
-  such as `import("./types").Point` are supported.
-- The runner supports promises but has no timers, host event loop, filesystem module resolver or WebAssembly.
-- Standard built-ins are frozen by default. Pass `--compat` to `compiler/compile.mjs` if your code changes methods such as `Array.prototype.map`.
-
-## Performance
-
-On the tree benchmark, Turbolight had the shortest first call. After
-warm-up, scriptc was fastest. **Compare engines within each panel.**
-The steady-state test builds a tree about 16 times as large.
-
-![Tree timings in milliseconds. Turbolight took 0.046 ms on the first call and 0.373 ms after warm-up.](docs/trees.svg)
-
-<details>
-<summary>Exact timings and measurement conditions</summary>
-
-| Engine | First call, 2,047 nodes | Steady state, 32,767 nodes |
-| --- | ---: | ---: |
-| **Turbolight** | **0.046 ms** | 0.373 ms |
-| scriptc 0.6.0 | 0.056 ms | **0.176 ms** |
-| Bun 1.4.5 | 0.802 ms | 0.415 ms |
-| Node.js 26.15.0 | 4.658 ms | 0.645 ms |
-| [Go 1.26.8](benchmarks/trees/fixture.go) | 0.115 ms | 0.809 ms |
-
-Each process made one call at depth 10, then 24 warm-up calls and seven
-measured calls at depth 14. We report medians across seven processes,
-using each process's median for steady state. Times exclude compilation,
-startup and image loading. We measured scriptc one day after the other
-engines on the same AMD Ryzen 9 5950X.
-
-</details>
-
-Why does tree size matter? Turbolight passes numbers in registers across
-recursive calls and stores each node in 16 bytes in a
-[reusable region](ARCHITECTURE.md#reusable-regions). A depth-17 tree fits
-in the 4 MiB region. At depth 18 the runtime falls back, and the
-[earlier comparison](benchmarks/optimization/RESULTS.md#reusable-private-regions)
-found it slower than the previous build.
-
-See [all 13 workloads and 34 diagnostics](PERFORMANCE.md) for timings,
-peak memory and reproduction instructions. To repeat just the tree test,
-[set up the benchmark tools](benchmarks/optimization/README.md#run-the-suite) and use the following command.
-
-```sh
-python3 benchmarks/optimization/run.py trees --scriptc --rounds 7
-```
+  Package imports, application tsconfig aliases, CommonJS, import attributes
+  and top-level `await` are unsupported. The compiler rejects runtime
+  `import()` expressions. Import types such as `import("./types").Point`
+  are supported.
+- The [runner](docs/runtime.md) drains Promise microtasks. It has no timers,
+  host event loop, filesystem module resolver or WebAssembly.
+- Load only trusted images with a compatible runtime. An [image](docs/images.md)
+  contains executable code and readable source. Single-module factory mode
+  also runs initialization at build time.
 
 ## More examples
 
@@ -169,14 +124,13 @@ python3 benchmarks/optimization/run.py trees --scriptc --rounds 7
 | [Mutation](benchmarks/mutation/fixture.ts) | A helper updates a numeric field. The caller sees the update through another reference to the same object. |
 | [Conditional calls](benchmarks/publication/fixture.ts) | Allocation can wait until the first call that saves the object. If both calls run, they receive the same object. |
 
-## Next steps
+## Explore further
 
-The next compiler work targets [mixed types and object layouts](ARCHITECTURE.md#numeric-representations-across-calls-and-storage)
-across branches, loops and calls. [Moving recursive functions into Turboshaft](ARCHITECTURE.md#recursive-groups-in-turboshaft)
-would let V8 optimize their machine code and allocate registers.
-
-The [Turboshaft plan](ARCHITECTURE.md#turboshaft-optimization-plan) also
-covers specialized functions and processing multiple typed-array elements
-per instruction. [Standalone executables without a managed heap](ARCHITECTURE.md#heap-free-deployment-goal)
-are a longer-term goal for programs that can avoid it even on exceptions
-and fallback paths.
+- [Performance](PERFORMANCE.md) compares first calls, steady execution
+  and peak memory. [Benchmark instructions](benchmarks/optimization/README.md)
+  cover workloads and controls.
+- [Architecture](ARCHITECTURE.md) follows a function from source to native
+  code and explains what happens when predictions fail.
+- [Development](DEVELOPMENT.md) covers builds, traces and testing.
+  [Ongoing work](ONGOING.md) tracks immediate tasks and the
+  [roadmap](ROADMAP.md) explains proposed optimizations.

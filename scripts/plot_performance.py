@@ -1,4 +1,4 @@
-"""Generate the README and performance charts from their Markdown tables."""
+"""Generate the current and archived performance charts from Markdown tables."""
 
 import re
 from pathlib import Path
@@ -93,34 +93,42 @@ def heatmap(name, table, metric):
         x = 482 + 82 * i
         chart.box(x, 17, 18, 18, color)
         chart.label(x + 23, 32, label, 14)
+    step = 650 // (len(header) - 1)
     for col, engine in enumerate(header[1:]):
-        x = 238 + 130 * col
-        chart.label(x + 59, 71, engine, 16, True, "middle")
+        x = 238 + step * col
+        chart.label(x + (step - 12) // 2, 71, engine, 16, True, "middle")
     for i, (workload, *values) in enumerate(rows):
         y = 82 + i * 36
         chart.label(18, y + 22, workload)
         best = min(float(v) for v in values if v != "—")
         for col, value in enumerate(values):
-            x = 238 + 130 * col
+            x = 238 + step * col
             winner = value != "—" and float(value) == best
             if value != "—":
                 color = next(c for limit, _, c in bands if float(value) / best <= limit)
-                chart.box(x, y, 118, 32, color)
-            chart.label(x + 59, y + 22, value, 16, winner, "middle",
+                chart.box(x, y, step - 12, 32, color)
+            chart.label(x + (step - 12) // 2, y + 22, value, 16, winner, "middle",
                         "white" if winner else "#122d42")
     chart.save(name)
 
 
 if __name__ == "__main__":
-    tree_table, = tables("README.md", "Engine")
+    current_time, current_rss = tables("PERFORMANCE.md", "Workload")
+    if [r[0] for r in current_time] != [r[0] for r in current_rss]:
+        raise ValueError("Mismatched workloads in PERFORMANCE.md")
+    heatmap("throughput", current_time, "Steady state (ms)")
+    heatmap("peak-rss", current_rss, "Peak RSS (MiB)")
+
+    archive = "benchmarks/optimization/COMPARISON.md"
+    tree_table, = tables(archive, "Engine")
     trees(tree_table)
-    builds, = tables("PERFORMANCE.md", "Compiler")
-    scale, = tables("PERFORMANCE.md", "Helpers")
+    builds, = tables(archive, "Compiler")
+    scale, = tables(archive, "Helpers")
     build_bars("builds", builds, "Tree application build")
     for row in scale[1:]:
         row[0] += " helper" if row[0] == "1" else " helpers"
     build_bars("scaling", scale, "Cold build time (ms)")
-    data = iter(tables("PERFORMANCE.md", "Workload"))
+    data = iter(tables(archive, "Workload"))
     for name in ("standard", "buffers", "kernels", "depth"):
         time, rss = next(data), next(data)
         if [r[0] for r in time] != [r[0] for r in rss]:

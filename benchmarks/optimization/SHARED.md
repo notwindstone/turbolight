@@ -1,5 +1,7 @@
 # Shared numeric analysis
 
+[Experiment index](README.md#experiment-reports) · [Current measurements](../../PERFORMANCE.md)
+
 Local regression check against `1e155b3`, using V8 `085d36ab1dac` on
 Linux x64 with an AMD Ryzen 9 5950X, Node 26.15.0, Bun 1.4.5, Go 1.26.8
 and the frozen profile. Both compiler hosts used the same frontend.

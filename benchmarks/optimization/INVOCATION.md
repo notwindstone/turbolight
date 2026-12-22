@@ -1,7 +1,9 @@
 # Invocation-only deoptimization
 
+[Experiment index](README.md#experiment-reports) · [Current measurements](../../PERFORMANCE.md)
+
 An unexpected string in a 1,000-iteration loop used to retire the
-entry. With [invocation-only recovery](../../ARCHITECTURE.md#invocation-only-deoptimization),
+entry. With [invocation-only recovery](../../docs/recovery.md#invocation-only-deoptimization),
 later numeric calls take about **0.95 µs** in the frozen profile,
 down from 11.20 µs. A stream of strings pays for deoptimization on every
 call. A single multiplication took 1.14 µs per sustained miss

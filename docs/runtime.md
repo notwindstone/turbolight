@@ -1,0 +1,167 @@
+# Runtime and execution profiles
+
+[Architecture](../ARCHITECTURE.md) · [Development](../DEVELOPMENT.md) · [V8 patch](../patches/v8.patch)
+
+Deploy only `v8/out/x64.release/runtime/dist/` and the application image.
+Keep `tlrun`, `snapshot_frozen.bin`, `snapshot_blob.bin` and `icudtl.dat`
+together to support both profiles. Only the selected blob is loaded.
+The executable does not accept arbitrary V8 flags. The distribution currently targets
+Linux x64 with the same system library and CPU requirements as the build.
+The runner drains V8 microtasks for Promise results before printing the
+fulfilled value or reporting rejection. A still-pending Promise is an error.
+There is no host event loop, timer service or module resolver.
+
+## Intrinsics profiles
+
+**Frozen** is the default for new builds. A dedicated V8 snapshot generator
+runs the [freezing script](../runtime/freeze-intrinsics.js) once at build time.
+The compiler host and standalone runner restore the resulting realm from
+`snapshot_frozen.bin`. The script locks the listed standard
+global bindings as non-writable and non-configurable. It recursively freezes
+their constructors, prototypes, methods, getters, setters and symbol-keyed
+properties. It also visits generator and iterator prototypes. The runner
+has one realm. Dynamic `eval` and `Function` code share its restrictions.
+Application globals and ordinary objects remain extensible.
+
+This profile changes observable behavior. Strict writes to frozen properties
+throw, including assignments shadowing inherited non-writable methods.
+Objects may still define their own properties with `Object.defineProperty`.
+Freezing property descriptors does not make internal slots immutable, remove
+accessor side effects or provide a security sandbox. Only load trusted code.
+
+**Compatibility** (`--compat`) uses the ordinary `snapshot_blob.bin` and
+keeps mutable intrinsics. Use it for programs that replace built-ins.
+Both profiles use feedback-free operations for generic property loads
+and stores where ordinary IC trampolines require a feedback vector.
+
+In the frozen profile, `kIntrinsics` in `turbolight-format.h` identifies
+`Math`, `Array`, `Map`, `Set`, `String`, `Number`, `Object` and selected
+data properties. The graph builder can fold a global load followed by a
+known property read. A local parameter named `Math` gives no such proof.
+The loader resolves remaining references by stable table index in the
+destination realm. The table also names the internal array iterator
+prototype. Treating that internal name as a global binding is a
+[known correctness issue](../ONGOING.md#frozen-global-lookup).
+
+For `Math.sqrt`, `abs`, `ceil`, `floor`, `round` and `trunc` with at least
+one argument, the builder emits a Number guard and a TurboFan numeric
+operator. Guard failure resumes at the call so Ignition performs ordinary
+coercion after argument evaluation. Other recognized calls go through
+V8's reducers. For example, `Array.isArray` preserves proxy behavior.
+
+## Deployment build
+
+[build_runtime.py](../scripts/build_runtime.py) generates a second Ninja graph
+from the pinned Linux x64 release build. It reuses V8's generated headers,
+link inputs and compile options to preserve object layout and external
+reference indices. It recompiles the sources that need different behavior
+into a private build directory. The [build driver](../DEVELOPMENT.md#incremental-builds) updates d8 before
+querying the GN graph for runtime compile and link commands.
+
+* The normal `mksnapshot` produces the compatibility snapshot and the
+  embedded builtins shared by both profiles. The Ignition handlers omit
+  embedded feedback writes.
+* `mksnapshot-frozen` installs V8's feature-dependent built-ins and
+  `Error.stackTraceLimit` before the freezing script runs. This pins their
+  configuration to the generator's settings. Restored frozen contexts skip
+  those late installations because the prototypes are already locked.
+  Compatibility contexts retain V8's usual initialization order.
+  Changes to the freezing script regenerate only the frozen blob and its
+  deployment copy.
+* `tlcompile` is a d8-based host with the optimizer, emitter and hint reader.
+  The driver selects the frozen snapshot with `TURBOLIGHT_FROZEN=1` for
+  both bytecode caching and native emission. It unsets that variable in
+  compatibility mode. Using the regular d8 snapshot or different
+  flags can invalidate an image.
+* [tlrun](../runtime/main.cc) is a standalone V8 embedder. Its link omits the
+  shell, TurboFan/Turboshaft compiler objects, Maglev, Sparkplug, the native
+  regexp backend, Liftoff, the optimizer dispatcher and the tiering manager.
+  [Compatibility functions](../runtime/disabled.cc) retain the V8 interfaces
+  required by shared engine objects. Interrupts continue to service GC and
+  termination without scheduling optimization. Regular expressions run in
+  the interpreter. WebAssembly is unavailable.
+* The runner keeps closure cells and suppresses normal feedback-vector
+  allocation on initialization and tiering ticks. It supports dynamic eval
+  and Function through Ignition. Some ABI structures, IC handlers, compiler
+  interface stubs and V8 diagnostic code remain. The tests observe feedback
+  on the selected entry. They do not prove that every internal builtin or
+  exceptional path is free of feedback-related state.
+
+At final lowering, operations whose V8 entry points accept an optional
+feedback vector receive `undefined` during AOT compilation. These include
+object spread, computed literal properties, RegExp literals and tagged
+templates. V8 still creates the RegExp on each evaluation and caches
+template objects by site. The generic `instanceof` builtin performs the
+runtime lookup of `Symbol.hasInstance`, avoiding dependencies on the
+compiler isolate's constructor maps.
+
+## Reusable regions
+
+The standalone Linux x64 runner reserves one 4 MiB anonymous writable
+mapping per single-threaded isolate when loading an image. It publishes
+its descriptor in isolate embedder slot 3 and clears the slot before
+unmapping on exit, including exceptions. No process address is serialized.
+A failed reservation, `TURBOLIGHT_NO_REGION=1`, or a host without a region
+(such as the d8 test harness) selects the original graph for record groups.
+Linux backs the mapping on demand. No growth helper, stack probing or
+capacity retry is needed. OS memory pressure after a successful reservation
+can still kill the process.
+
+Each recursive record group starts the register cursor at 8. The aligned record
+size must fit the capacity, and the unsigned cursor must not exceed
+capacity minus record size before each allocation. Recursive producers
+and consumers share that cursor. The only exit unwinds all private frames.
+The cursor dies on either outcome. No independent owner can enter during
+that interval. The group cannot call JS, suspend or reach a safepoint.
+Reentry would require separate marks and lifetime checks. Managed pointers
+would require tracing and relocation, including partially built records.
+
+The cap fits 262,143 16-byte nodes (depth 17). Depth 18 exhausts capacity
+and would also exceed the independent call budget even with more space.
+Fallback discards private work and runs the original graph once. This is
+safe only under the closed group's existing no-publication proof.
+After eight consecutive public calls using at most 512 KiB, the runner
+asks Linux to discard pages above that threshold. The delay avoids
+repeated faults when alternating large and small calls. See the
+[depth sweep](../benchmarks/optimization/RESULTS.md#reusable-private-regions)
+for timings and memory measurements.
+
+[Private typed arrays](loops.md#private-buffers) borrow the same mapping
+under an exclusive lifetime proof. They cannot overlap a recursive
+owner. A missing descriptor selects managed storage.
+
+## Isolate startup
+
+The deployment build omits the V8 file logger's sampling ticker and C++
+profiler. Constructing even an idle ticker calls Abseil's
+`NominalCPUFrequency()` before signal sampling can begin. On Linux x64
+without a kernel-provided TSC frequency, calibration can sleep for several
+milliseconds. The host retains the sampler's protection against repeated
+signal interruptions during calibration. The runner's own `--trace`
+measurements use a separate monotonic clock.
+
+Abseil can also request the frequency on first lock contention. The
+[deployment patch](../patches/abseil-spinlock.patch) measures the existing
+spin probes directly with `CLOCK_MONOTONIC`. It keeps the fastest positive
+duration across four readings, the 500–12,000 iteration bounds and the
+minimum fallback on clock failure or no progress.
+
+The [mutex patch](../patches/abseil-mutex.patch) uses the same clock for
+the one-second thread priority cache. Otherwise the first queued waiter
+can trigger frequency calibration during garbage collection. The existing
+per-thread deadline field holds monotonic nanoseconds in the runner.
+If the clock fails, the waiter queries its priority and retries the clock
+on the next enqueue. Scheduling policy and cycle-based wait counters
+are unchanged.
+
+## Startup code layout
+
+LLD uses [runtime/tlrun.order](../runtime/tlrun.order) to place functions
+sampled during initialization near each other in the Linux x64 runner.
+The aim is to touch fewer executable pages before the first result.
+The order file is a Ninja input to the `tlrun` link only. The compiler host,
+snapshot generators and application images keep their existing layouts.
+Normal builds need neither profiling access nor additional deployment files.
+
+See [checking the startup profile](../DEVELOPMENT.md#startup-code-layout)
+for the unordered control and the profile refresh procedure.

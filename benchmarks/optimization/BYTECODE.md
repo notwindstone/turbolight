@@ -1,5 +1,7 @@
 # Private calls from Ignition bytecode
 
+[Experiment index](README.md#experiment-reports) · [Current measurements](../../PERFORMANCE.md)
+
 This comparison uses the saved compiler at `40a5d9f` and the new bytecode analysis on the same
 V8 revision (`085d36ab1dac`). Both builds use the frozen profile on Linux x64,
 AMD Ryzen 9 5950X, Node.js 26.15.0, Bun 1.4.5, Go 1.26.8 and TypeScript
@@ -45,7 +47,7 @@ Across direct imports the new cold marginal cost was 13.34 then 13.66 ms
 per additional module, compared with 14.03 then 16.47 ms before. The
 largest cold median fell from 2,517 to 2,234 ms, with overlapping ranges.
 These modules are siblings. A deep chain can still cause repeated
-[transitive binding work](../../ONGOING.md#performance-follow-ups).
+[transitive binding work](../../ROADMAP.md#compilation-and-image-loading).
 
 The image column reports `app.tli` bytes, identical between compilers at
 each size. RSS columns give the highest process peak across cold and warm

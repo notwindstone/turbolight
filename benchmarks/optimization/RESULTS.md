@@ -1,6 +1,8 @@
 # Reference results
 
-See the [current performance report](../../PERFORMANCE.md) for the comparison
+[Experiment index](README.md#experiment-reports) · [Current measurements](../../PERFORMANCE.md)
+
+See the [December 16–17 report](COMPARISON.md) for the comparison
 with scriptc.
 
 For the seven-round baseline at `9538dd4`, including typed-array kernels
@@ -160,7 +162,7 @@ Both Go modes reported zero allocations in that probe.
 17 December 2026, Linux x64, Ryzen 9 5950X, V8 `085d36ab`, Node.js
 26.15.0, Bun 1.4.5 and Go 1.26.8. The local release build at `5c01948`
 included pre-existing V8 patch changes. Linking the same objects without
-the [startup order](../../ARCHITECTURE.md#startup-code-layout) reproduced
+the [startup order](../../docs/runtime.md#startup-code-layout) reproduced
 the previous executable byte for byte. The two binaries were the same size.
 
 [Reproduce the comparison](README.md#comparing-runtime-layouts) with
@@ -501,7 +503,7 @@ Seven-process medians in ms. First is Turbolight at 32,768 elements;
 steady columns use 262,144 elements, 24 warm-ups and seven timed calls.
 Results matched across engines. Faults and peak RSS cover the whole
 Turbolight process. Code is the frozen `run` instruction size in bytes
-from a separate AOT trace (see [graph investigation](../../ARCHITECTURE.md#turboshaft-optimization-plan)).
+from a separate AOT trace (see [graph investigation](PROBES.md#typed-array-graph-investigation)).
 
 | Workload | First | Steady | Go | Node | Bun | Minor faults | RSS MiB | Code |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

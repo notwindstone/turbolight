@@ -1,7 +1,9 @@
 # Local recovery for addition and strict comparison
 
+[Experiment index](README.md#experiment-reports) · [Current measurements](../../PERFORMANCE.md)
+
 One unexpected argument used to retire both of the entries below. With
-[local fallback](../../ARCHITECTURE.md#local-fallback-for-binary-operations),
+[local fallback](../../docs/recovery.md#local-fallback-for-binary-operations),
 they stayed native in both profiles through isolated, sustained and
 alternating misses. This costs 190 bytes for addition and 90 bytes for
 string equality in the standalone images. The main cost shows up when
@@ -66,7 +68,7 @@ contains the public helper. The loop image stayed at 2,856 bytes.
 The x64 disassembly shows a fast `vaddsd` and a cold call to `Add`.
 The instruction section grew from 280 to 412 bytes. The string comparison
 retained `StringEqual` and grew from 256 to 360 bytes. The
-[literal union probe](../../ONGOING.md#baseline-probes) with both 100
+[literal union probe](PROBES.md#literal-unions) with both 100
 and 10,000 members stayed native on all six calls in both profiles.
 Both image sizes went from 2,389 to 2,465 bytes.
 

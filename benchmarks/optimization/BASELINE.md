@@ -1,6 +1,8 @@
 # Performance diagnostics at `9538dd4`
 
-See the [current performance report](../../PERFORMANCE.md) for the comparison
+[Experiment index](README.md#experiment-reports) · [Current measurements](../../PERFORMANCE.md)
+
+See the [December 16–17 report](COMPARISON.md) for the comparison
 with scriptc. The historical runs below predate that comparison.
 
 Controlled development measurements, 15 December 2026. Linux x64
