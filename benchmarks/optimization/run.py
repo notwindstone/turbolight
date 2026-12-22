@@ -39,6 +39,9 @@ SAVED_INLINE_COUNTS = {
     # Original milestone 2 build in REGIONS.md
     "7e33682bb4e95374b7aa10bd8a34c6ee62ba85d05b275c7315497b09d4c6838f":
         {**RECOVERY_INLINE_COUNTS, "trees": 0},
+    # e379cec
+    "1e7a06976564ae19f04f59b2ea4785fc8d8d83c104cbba6b166a9060e0229f0c":
+        {**RECOVERY_INLINE_COUNTS, "trees": 0},
 }
 PREVIOUS_INLINE_COUNTS = {}
 FIXTURES = {
@@ -259,7 +262,9 @@ def invoke(name, directory, label, calls, probe=False):
         record["inlinees"] = int(inlinees[1]) if inlinees else None
         times = [int(x) / 1e6 for x in re.findall(
             r"call_ns=(\d+) native=1 feedback=0 unchanged=1", proc.stderr)]
+        # A retained entry or one of its helpers can still resume in Ignition.
         if (len(times) != len(calls) or "initializer_native=1\n" not in proc.stderr
+                or re.search(r"^deopt=", proc.stderr, re.MULTILINE)
                 or not inlinees or (expected is not None and record["inlinees"] != expected)):
             raise RuntimeError(f"Unexpected execution mode for {name}/{label}\n{proc.stderr}")
         values = list(map(float, proc.stdout.splitlines()))

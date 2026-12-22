@@ -55,7 +55,8 @@ test("a relocated graph restores live cells and deopts after an imported effect 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "0\n5\n-1\n");
   assert.match(result.stderr, /initializer_native=1/);
-  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(m => m[1]), ["1", "0", "0"]);
+  assert.match(result.stderr, /input=0 .*resume=ignition .*recovery=invocation/);
+  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(m => m[1]), ["1", "1", "1"]);
 });
 
 test("canonical aliases share state and distinct identical sources get independent instances", t => {

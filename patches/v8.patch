@@ -173,40 +173,84 @@ index 3a579c91..33ea8cdd 100644
    VMState<COMPILER> state(isolate);
  
    DirectHandle<JSFunction> function = job->function();
+diff --git a/src/compiler/backend/code-generator-impl.h b/src/compiler/backend/code-generator-impl.h
+index 612a1db0..907e6d4c 100644
+--- a/src/compiler/backend/code-generator-impl.h
++++ b/src/compiler/backend/code-generator-impl.h
+@@ -254,6 +254,8 @@ class DeoptimizationExit : public ZoneObject {
+         immediate_args_(nullptr),
+         emitted_(false) {}
+ 
++  int turbolight_input = -1;
++
+   bool has_deoptimization_id() const {
+     return deoptimization_id_ != kNoDeoptIndex;
+   }
 diff --git a/src/compiler/backend/code-generator.cc b/src/compiler/backend/code-generator.cc
-index cd400e25..4ab67dda 100644
+index cd400e25..626418a3 100644
 --- a/src/compiler/backend/code-generator.cc
 +++ b/src/compiler/backend/code-generator.cc
-@@ -3,6 +3,7 @@
+@@ -3,6 +3,8 @@
  // found in the LICENSE file.
  
  #include "src/compiler/backend/code-generator.h"
 +#include "src/compiler/turbolight-hints.h"
++#include "src/compiler/turbolight-inputs.h"
  
  #include <optional>
  
-@@ -230,6 +231,8 @@ void CodeGenerator::MaybeEmitOutOfLineConstantPool() {
+@@ -214,7 +216,15 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleDeoptimizerCall(
+ 
+   // RecordDeoptReason has to be right after the call so that the deopt is
+   // associated with the correct pc.
+-  if (info()->source_positions() ||
++  if (exit->turbolight_input >= 0) {
++    DCHECK_EQ(deopt_kind, DeoptimizeKind::kEager);
++    DCHECK(turbolight::InputGuard::Supports(deoptimization_reason));
++    static_assert(Deoptimizer::kMaxNumberOfEntries <= UINT16_MAX);
++    TurbolightInputGuards::current->exits.push_back(
++        {static_cast<uint16_t>(deoptimization_id),
++         static_cast<uint16_t>(exit->turbolight_input), deoptimization_reason});
++  }
++  if (exit->turbolight_input >= 0 || info()->source_positions() ||
+       AlwaysPreserveDeoptReason(deoptimization_reason)) {
+     masm()->RecordDeoptReason(deoptimization_reason, exit->node_id(),
+                               exit->pos(), deoptimization_id);
+@@ -230,6 +240,9 @@ void CodeGenerator::MaybeEmitOutOfLineConstantPool() {
  }
  
  void CodeGenerator::AssembleCode() {
 +  // A second assembly pass must bind its own labels.
 +  if (auto* sites = TurbolightSites::current) sites->leaf_labels.clear();
++  if (auto* inputs = TurbolightInputGuards::current) inputs->exits.clear();
    OptimizedCompilationInfo* info = this->info();
    auto call_descriptor = linkage()->GetIncomingDescriptor();
    DCHECK_IMPLIES(call_descriptor->IsCFunctionCall() &&
+@@ -1559,6 +1572,10 @@ DeoptimizationExit* CodeGenerator::BuildTranslation(
+ #else   // DEBUG
+       0);
+ #endif  // DEBUG
++  if (auto* inputs = TurbolightInputGuards::current) {
++    auto it = inputs->selected.find(descriptor);
++    if (it != inputs->selected.end()) exit->turbolight_input = it->second;
++  }
+   if (immediate_args_count != 0) {
+     auto immediate_args = zone()->New<ZoneVector<ImmediateOperand*>>(zone());
+     InstructionOperandIterator imm_iter(
 diff --git a/src/compiler/backend/instruction-selector.cc b/src/compiler/backend/instruction-selector.cc
-index bffa4a30..be22f54f 100644
+index bffa4a30..e29d3fe9 100644
 --- a/src/compiler/backend/instruction-selector.cc
 +++ b/src/compiler/backend/instruction-selector.cc
-@@ -24,6 +24,7 @@
+@@ -24,6 +24,8 @@
  #include "src/compiler/globals.h"
  #include "src/compiler/js-heap-broker.h"
  #include "src/compiler/state-values-utils.h"
 +#include "src/compiler/turbolight-hints.h"
++#include "src/compiler/turbolight-inputs.h"
  #include "src/compiler/turboshaft/index.h"
  #include "src/compiler/turboshaft/operations.h"
  #include "src/compiler/turboshaft/opmasks.h"
-@@ -2458,6 +2459,18 @@ void InstructionSelector::VisitCall(
+@@ -2458,6 +2460,18 @@ void InstructionSelector::VisitCall(
    OperandGenerator g(this);
    const CallOp& call_op = Cast<CallOp>(node);
    const CallDescriptor* call_descriptor = call_op.descriptor->descriptor;
@@ -225,7 +269,7 @@ index bffa4a30..be22f54f 100644
    SaveFPRegsMode mode = call_descriptor->NeedsCallerSavedFPRegisters()
                              ? SaveFPRegsMode::kSave
                              : SaveFPRegsMode::kIgnore;
-@@ -2497,6 +2510,34 @@ void InstructionSelector::VisitCall(
+@@ -2497,6 +2511,34 @@ void InstructionSelector::VisitCall(
  
    EmitPrepareArguments(&buffer.pushed_nodes, call_descriptor, node);
    UpdateMaxPushedArgumentCount(buffer.pushed_nodes.size());
@@ -260,6 +304,53 @@ index bffa4a30..be22f54f 100644
  
  #if V8_ENABLE_WEBASSEMBLY
    if (call_descriptor->IsIndirectWasmFunctionCall()) {
+@@ -2853,6 +2895,24 @@ void InstructionSelector::TryPrepareScheduleFirstProjection(
+   VisitProjection(result.value());
+ }
+ 
++// Lowering can turn a conditional guard into a branch and an unconditional
++// deopt. Both forms must identify exactly one fresh eager exit.
++static void RecordTurbolightInput(InstructionSequence* sequence, int before,
++                                   const DeoptimizeParameters* parameters) {
++  auto* inputs = TurbolightInputGuards::current;
++  if (!inputs || sequence->GetDeoptimizationEntryCount() != before + 1) return;
++  auto it = inputs->guards.find(parameters);
++  if (it == inputs->guards.end()) return;
++  const auto& entry = sequence->GetDeoptimizationEntry(before);
++  const auto* desc = entry.descriptor();
++  if (entry.kind() == DeoptimizeKind::kEager &&
++      entry.reason() == parameters->reason() && !desc->outer_state() &&
++      desc->type() == FrameStateType::kUnoptimizedFunction &&
++      it->second + 1u < desc->parameters_count()) {
++    inputs->selected.emplace(desc, it->second);
++  }
++}
++
+ void InstructionSelector::VisitDeoptimizeIf(OpIndex node) {
+   const DeoptimizeIfOp& deopt = Cast<DeoptimizeIfOp>(node);
+ 
+@@ -2861,7 +2921,9 @@ void InstructionSelector::VisitDeoptimizeIf(OpIndex node) {
+   FlagsContinuation cont = FlagsContinuation::ForDeoptimize(
+       deopt.negated ? kEqual : kNotEqual, deopt.parameters->reason(), node.id(),
+       deopt.parameters->feedback(), deopt.frame_state());
++  int before = sequence()->GetDeoptimizationEntryCount();
+   VisitWordCompareZero(node, deopt.condition(), &cont);
++  RecordTurbolightInput(sequence(), before, deopt.parameters);
+ }
+ 
+ void InstructionSelector::VisitSelect(OpIndex node) {
+@@ -3165,9 +3227,11 @@ void InstructionSelector::VisitControl(const Block* block) {
+       break;
+     case Opcode::kDeoptimize: {
+       const DeoptimizeOp& deoptimize = op.Cast<DeoptimizeOp>();
++      int before = sequence()->GetDeoptimizationEntryCount();
+       VisitDeoptimize(deoptimize.parameters->reason(), node.id(),
+                       deoptimize.parameters->feedback(),
+                       deoptimize.frame_state());
++      RecordTurbolightInput(sequence(), before, deoptimize.parameters);
+       break;
+     }
+     case Opcode::kBranch: {
 diff --git a/src/compiler/backend/x64/code-generator-x64.cc b/src/compiler/backend/x64/code-generator-x64.cc
 index 93f22899..3e5f7913 100644
 --- a/src/compiler/backend/x64/code-generator-x64.cc
@@ -318,7 +409,7 @@ index 93f22899..3e5f7913 100644
        int const num_gp_parameters = ParamField::decode(param_counts);
        int const num_fp_parameters = FPParamField::decode(param_counts);
 diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
-index 2e589c6d..84de2eda 100644
+index 2e589c6d..a20c0276 100644
 --- a/src/compiler/bytecode-graph-builder.cc
 +++ b/src/compiler/bytecode-graph-builder.cc
 @@ -5,7 +5,10 @@
@@ -678,7 +769,7 @@ index 2e589c6d..84de2eda 100644
 +      if (interpreter::Bytecodes::IsCallOrConstruct(
 +              bytecode_iterator().current_bytecode())) {
 +        // Charge every copy, even if the fast call needs no new checks.
-+        --TurbolightSites::current->recovery_budget;
++        --TurbolightSites::current->expansion_budget;
 +        remaining_scalar_transfers_ = 16;
 +      }
 +      // Read the original operands from the alternative's registers. They
@@ -709,7 +800,7 @@ index 2e589c6d..84de2eda 100644
 +  // Inlinees share the budget because their call can be on a backedge.
 +  if (auto* sites = TurbolightSites::current;
 +      sites && !bytecode_analysis().GetLoopInfos().empty()) {
-+    sites->recovery_budget = 0;
++    sites->expansion_budget = 0;
 +  }
    if (!bytecode_analysis().resume_jump_targets().empty()) {
      environment()->BindGeneratorState(
@@ -1121,7 +1212,7 @@ index 2e589c6d..84de2eda 100644
 +  // Path probes and result layouts require additional checks. Their JS
 +  // alternatives could publish aliases or invalidate a field recipe.
 +  if (!plan->paths.empty() || !plan->writebacks.empty() ||
-+      !callee.result_literal.is_null() || sites->recovery_budget <= 0 ||
++      !callee.result_literal.is_null() || sites->expansion_budget <= 0 ||
 +      osr_ || deferred_offset_ >= 0) {
 +    return ScalarCallMode::kChecked;
 +  }
@@ -1152,7 +1243,7 @@ index 2e589c6d..84de2eda 100644
 +  const auto& it = bytecode_iterator();
 +  BC bc = it.current_bytecode();
 +  auto* sites = TurbolightSites::current;
-+  if (!sites || sites->recovery_budget <= 0) return false;
++  if (!sites || sites->expansion_budget <= 0) return false;
 +  // Restrict effect-free instructions to transfers. V8 also counts jumps,
 +  // switches, comparisons and returns as free of external side effects.
 +  if (Bytecodes::IsAccumulatorLoadWithoutEffects(bc) ||
@@ -1887,12 +1978,12 @@ index 2e589c6d..84de2eda 100644
 +    bind_generic();
 +    return true;
 +  }
-+  if ((lhs && rhs) || sites->recovery_budget == 0 || osr_ ||
++  if ((lhs && rhs) || sites->expansion_budget == 0 || osr_ ||
 +      deferred_offset_ >= 0) {
 +    return false;
 +  }
  
-+  --sites->recovery_budget;
++  --sites->expansion_budget;
 +  ScalarGuards guards(this);
 +  auto checked = [&](Node* input) {
 +    if (!strings) return guards.Number(input);
@@ -1929,7 +2020,7 @@ index 2e589c6d..84de2eda 100644
 +  if (scalar_fallback_ && !emitting_fallback_) {
 +    // CanExtendScalarFallback proved both operands on this edge only.
 +    // Emit the same bytecode with generic JS semantics on the other edge.
-+    --TurbolightSites::current->recovery_budget;
++    --TurbolightSites::current->expansion_budget;
 +    switch (op->opcode()) {
 +#define LOWER(name, js)                                                     \
 +      case IrOpcode::kJS##js:                                               \
@@ -3483,14 +3574,16 @@ index dac06ff4..9e15426c 100644
                     IndirectHandle<String>::equal_to>
        created_strings_;
 diff --git a/src/compiler/pipeline.cc b/src/compiler/pipeline.cc
-index 9c2d3510..30eeb00f 100644
+index 9c2d3510..7ea98e5c 100644
 --- a/src/compiler/pipeline.cc
 +++ b/src/compiler/pipeline.cc
-@@ -3,6 +3,11 @@
+@@ -3,6 +3,13 @@
  // found in the LICENSE file.
  
  #include "src/compiler/pipeline.h"
++#include "src/common/scoped-modification.h"
 +#include "src/compiler/turbolight-hints.h"
++#include "src/compiler/turbolight-inputs.h"
 +#ifdef TURBOLIGHT_HOST
 +#include "src/compiler/turbolight-aot.h"
 +#include "src/compiler/turbolight-indices.h"
@@ -3498,7 +3591,7 @@ index 9c2d3510..30eeb00f 100644
  
  #include <algorithm>
  #include <array>
-@@ -55,6 +60,8 @@
+@@ -55,6 +62,8 @@
  #include "src/compiler/js-generic-lowering.h"
  #include "src/compiler/js-heap-broker.h"
  #include "src/compiler/js-inlining-heuristic.h"
@@ -3507,7 +3600,7 @@ index 9c2d3510..30eeb00f 100644
  #include "src/compiler/js-intrinsic-lowering.h"
  #include "src/compiler/js-native-context-specialization.h"
  #include "src/compiler/js-typed-lowering.h"
-@@ -88,6 +95,9 @@
+@@ -88,6 +97,9 @@
  #include "src/compiler/turboshaft/loop-unrolling-phase.h"
  #include "src/compiler/turboshaft/phase.h"
  #include "src/compiler/turboshaft/pipelines.h"
@@ -3517,7 +3610,7 @@ index 9c2d3510..30eeb00f 100644
  #include "src/compiler/turboshaft/simplify-tf-loops.h"
  #include "src/compiler/turboshaft/tracing.h"
  #include "src/compiler/turboshaft/zone-with-name.h"
-@@ -489,7 +499,8 @@ TurbofanPipelineStatistics* CreatePipelineStatistics(
+@@ -489,7 +501,8 @@ TurbofanPipelineStatistics* CreatePipelineStatistics(
  [[nodiscard]] bool GenerateCodeFromTurboshaftGraph(
      Linkage* linkage, turboshaft::Pipeline& turboshaft_pipeline,
      PipelineImpl* turbofan_pipeline = nullptr,
@@ -3527,7 +3620,7 @@ index 9c2d3510..30eeb00f 100644
    turboshaft::PipelineData* turboshaft_data = turboshaft_pipeline.data();
    turboshaft_data->InitializeCodegenComponent(osr_helper);
    turboshaft::Pipeline::ClearComponentsOnFailureScope clear_on_failure(
-@@ -505,6 +516,17 @@ TurbofanPipelineStatistics* CreatePipelineStatistics(
+@@ -505,6 +518,17 @@ TurbofanPipelineStatistics* CreatePipelineStatistics(
            linkage->GetIncomingDescriptor())) {
      return false;
    }
@@ -3545,7 +3638,7 @@ index 9c2d3510..30eeb00f 100644
    if (!turboshaft_pipeline.AssembleCode(linkage)) {
      return false;
    }
-@@ -769,7 +791,12 @@ PipelineCompilationJob::Status PipelineCompilationJob::PrepareJobImpl(
+@@ -769,7 +793,12 @@ PipelineCompilationJob::Status PipelineCompilationJob::PrepareJobImpl(
    }
    // TODO(victorgomes): We can remove this compilation option. This should
    // always be true.
@@ -3559,7 +3652,7 @@ index 9c2d3510..30eeb00f 100644
    if (v8_flags.turbo_loop_peeling) {
      compilation_info()->set_loop_peeling();
    }
-@@ -877,6 +904,12 @@ PipelineCompilationJob::Status PipelineCompilationJob::ExecuteJobImpl(
+@@ -877,6 +906,12 @@ PipelineCompilationJob::Status PipelineCompilationJob::ExecuteJobImpl(
        }
      }
  
@@ -3572,7 +3665,7 @@ index 9c2d3510..30eeb00f 100644
      if (!turboshaft_pipeline.OptimizeTurboshaftGraph(state_->linkage)) {
        return FAILED;
      }
-@@ -1047,17 +1080,77 @@ struct InliningPhase {
+@@ -1047,17 +1082,77 @@ struct InliningPhase {
  
      JSIntrinsicLowering intrinsic_lowering(&graph_reducer, data->jsgraph(),
                                             data->broker());
@@ -3650,7 +3743,7 @@ index 9c2d3510..30eeb00f 100644
      info->set_inlined_bytecode_size(inlining.total_inlined_bytecode_size());
  
  #if V8_ENABLE_WEBASSEMBLY
-@@ -1151,6 +1244,11 @@ struct TyperPhase {
+@@ -1151,6 +1246,11 @@ struct TyperPhase {
    DECL_PIPELINE_PHASE_CONSTANTS(Typer)
  
    void Run(TFPipelineData* data, Zone* temp_zone, Typer* typer) {
@@ -3662,7 +3755,7 @@ index 9c2d3510..30eeb00f 100644
      NodeVector roots(temp_zone);
      data->jsgraph()->GetCachedNodes(&roots);
  
-@@ -3340,12 +3438,13 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
+@@ -3340,12 +3440,13 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
  namespace {
  
  template <typename Finalizer>
@@ -3678,7 +3771,7 @@ index 9c2d3510..30eeb00f 100644
    using ReturnType = std::invoke_result_t<Finalizer, turboshaft::Pipeline&,
                                            turboshaft::PipelineData&>;
    // Construct a pipeline for scheduling and code generation.
-@@ -3397,7 +3496,7 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
+@@ -3397,7 +3498,7 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
    }
  
    if (!GenerateCodeFromTurboshaftGraph(&linkage, turboshaft_pipeline, nullptr,
@@ -3687,7 +3780,7 @@ index 9c2d3510..30eeb00f 100644
      return ReturnType{};
    }
  
-@@ -3407,6 +3506,168 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
+@@ -3407,6 +3508,172 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
  
  }  // namespace
  
@@ -3837,6 +3930,10 @@ index 9c2d3510..30eeb00f 100644
 +  // separate Code object is ever finalized or installed in the isolate.
 +  OptimizedCompilationInfo info("turbolight-aggregate", &zone,
 +                                CodeKind::FOR_TESTING);
++  // Nested leaf assembly has no JS deopt exits of its own. It must not
++  // consume or reset the surrounding compilation's guard records.
++  ScopedModification<TurbolightInputGuards*> suspend_inputs(
++      &TurbolightInputGuards::current, nullptr);
 +  return GenerateMachineGraph(
 +      &info, isolate, descriptor, m.ExportForOptimization(),
 +      AssemblerOptions::Default(isolate), nullptr,
@@ -3856,7 +3953,7 @@ index 9c2d3510..30eeb00f 100644
  // static
  MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
      OptimizedCompilationInfo* info, Isolate* isolate,
-@@ -3415,7 +3676,7 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
+@@ -3415,7 +3682,7 @@ MaybeHandle<Code> Pipeline::GenerateCodeForTesting(
  #if V8_ENABLE_WEBASSEMBLY
    DCHECK(!info->IsWasm() && !info->IsWasmBuiltin());
  #endif
@@ -3865,7 +3962,7 @@ index 9c2d3510..30eeb00f 100644
        info, isolate, call_descriptor, graph, options, schedule,
        [](turboshaft::Pipeline& turboshaft_pipeline, turboshaft::PipelineData&) {
          return turboshaft_pipeline.FinalizeCode();
-@@ -3430,7 +3691,7 @@ wasm::WasmCompilationResult Pipeline::GenerateWasmCodeForTesting(
+@@ -3430,7 +3697,7 @@ wasm::WasmCompilationResult Pipeline::GenerateWasmCodeForTesting(
      Schedule* schedule) {
    DCHECK(info->IsWasm());
    options.is_wasm = true;
@@ -4245,10 +4342,10 @@ index 00000000..dd14ae40
 +}  // namespace v8::internal::compiler
 diff --git a/src/compiler/turbolight-aot.h b/src/compiler/turbolight-aot.h
 new file mode 100644
-index 00000000..4d904e07
+index 00000000..e8bc8bc6
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.h
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,130 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -4337,6 +4434,8 @@ index 00000000..4d904e07
 +//   JSFunction::UpdateOptimizedCode before first call.
 +class TurbolightAot {
 + public:
++  static inline thread_local bool trace_deopt = false;
++
 +  // Returns true while Process A is compiling a function for AOT emission.
 +  // Used by AssemblerOptions::Default to enable
 +  // record_reloc_info_for_serialization so external references are relocatable
@@ -4379,7 +4478,7 @@ index 00000000..4d904e07
 +#endif  // V8_COMPILER_TURBOLIGHT_AOT_H_
 diff --git a/src/compiler/turbolight-binding.cc b/src/compiler/turbolight-binding.cc
 new file mode 100644
-index 00000000..c6aa99d8
+index 00000000..ab27a8a9
 --- /dev/null
 +++ b/src/compiler/turbolight-binding.cc
 @@ -0,0 +1,677 @@
@@ -4975,7 +5074,7 @@ index 00000000..c6aa99d8
 +      if (*target == *function) {
 +        // A reachable load of the owner may be a recursive edge. A tagged
 +        // merge here can box an intermediate number on every recursive call.
-+        sites.recovery_budget = 0;
++        sites.expansion_budget = 0;
 +        if (local_path) sites.cell_index = load.index;
 +        record(sites);
 +        continue;
@@ -5017,7 +5116,7 @@ index 00000000..c6aa99d8
 +      // module's one-based export indices, even across a re-export.
 +      if (std::find(children.begin(), children.end(),
 +                    static_cast<int>(ref.slot) + 1) != children.end()) {
-+        sites.recovery_budget = 0;
++        sites.expansion_budget = 0;
 +      }
 +      callee.target = target;
 +      record(callee);
@@ -6703,10 +6802,10 @@ index 00000000..fd8d7b93
 +#endif
 diff --git a/src/compiler/turbolight-emit.cc b/src/compiler/turbolight-emit.cc
 new file mode 100644
-index 00000000..a363a5da
+index 00000000..f0427c64
 --- /dev/null
 +++ b/src/compiler/turbolight-emit.cc
-@@ -0,0 +1,1137 @@
+@@ -0,0 +1,1154 @@
 +#include "src/compiler/turbolight-aot.h"
 +
 +#include <cstdint>
@@ -6730,6 +6829,7 @@ index 00000000..a363a5da
 +#include "src/compiler/turbolight-binding.h"
 +#include "src/compiler/turbolight-format.h"
 +#include "src/compiler/turbolight-hints.h"
++#include "src/compiler/turbolight-inputs.h"
 +#include "src/compiler/turbolight-intrinsics.h"
 +#include "src/compiler/turbolight-layout.h"
 +#include "src/execution/isolate-inl.h"
@@ -7443,6 +7543,7 @@ index 00000000..a363a5da
 +bool SerializeArtifact(Isolate* isolate, Handle<JSFunction> function,
 +                       Handle<Code> code, const TurbolightSites& sites,
 +                       const TurbolightProgram* program,
++                       const std::vector<turbolight::InputGuard>& guards,
 +                       const std::vector<RecordedDependency>& recorded_deps,
 +                       const std::string& path, std::string* error_out) {
 +  Handle<SharedFunctionInfo> sfi(function->shared(), isolate);
@@ -7569,7 +7670,7 @@ index 00000000..a363a5da
 +  Tagged<ProtectedDeoptimizationLiteralArray> prot_lits =
 +      deopt_data->ProtectedLiteralArray();
 +  uint32_t prot_len = static_cast<uint32_t>(prot_lits->length().value());
-+  w.WriteU32(prot_len);
++  w.WriteU32(prot_len + !guards.empty());
 +  for (uint32_t i = 0; i < prot_len; ++i) {
 +    auto obj = prot_lits->get(i);
 +    if (obj == *bytecode) {
@@ -7658,6 +7759,18 @@ index 00000000..a363a5da
 +      if (found) continue;
 +      *error_out = "Unsupported ProtectedDeoptimizationLiteralArray entry";
 +      return false;
++    }
++  }
++
++  // Append a protected literal only on bodies that have recoverable exits.
++  // Existing translations retain their original literal indices.
++  if (!guards.empty()) {
++    w.WriteU8(static_cast<uint8_t>(ProtectedRefKind::kInputGuards));
++    w.WriteU16(static_cast<uint16_t>(guards.size()));
++    for (const auto& guard : guards) {
++      w.WriteU16(guard.exit);
++      w.WriteU16(guard.input);
++      w.WriteU8(static_cast<uint8_t>(guard.reason));
 +    }
 +  }
 +
@@ -7815,14 +7928,17 @@ index 00000000..a363a5da
 +  // Compile cold with TurboFan while recording reloc info for serialization
 +  // and capturing installed compilation dependencies.
 +  std::vector<RecordedDependency> recorded_deps;
++  TurbolightInputGuards inputs;
 +  {
 +    // The build process sets --minimum-invocations-before-optimization=0.
 +    TurbolightSites::current = site_path ? &sites : nullptr;
++    TurbolightInputGuards::current = site_path ? &inputs : nullptr;
 +    g_is_emitting = true;
 +    g_recorded_deps = &recorded_deps;
 +    Compiler::CompileOptimized(isolate, function, ConcurrencyMode::kSynchronous,
 +                               CodeKind::TURBOFAN_JS);
 +    TurbolightSites::current = nullptr;
++    TurbolightInputGuards::current = nullptr;
 +    g_is_emitting = false;
 +    g_recorded_deps = nullptr;
 +  }
@@ -7839,17 +7955,17 @@ index 00000000..a363a5da
 +    return false;
 +  }
 +
-+  return SerializeArtifact(isolate, function, code, sites, program, recorded_deps, path,
-+                           error_out);
++  return SerializeArtifact(isolate, function, code, sites, program, inputs.exits,
++                           recorded_deps, path, error_out);
 +}
 +
 +}  // namespace v8::internal::compiler
 diff --git a/src/compiler/turbolight-format.h b/src/compiler/turbolight-format.h
 new file mode 100644
-index 00000000..9489536c
+index 00000000..5b7a91f0
 --- /dev/null
 +++ b/src/compiler/turbolight-format.h
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,187 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_FORMAT_H_
 +#define V8_COMPILER_TURBOLIGHT_FORMAT_H_
 +
@@ -7859,6 +7975,7 @@ index 00000000..9489536c
 +#include <string>
 +#include <vector>
 +
++#include "src/deoptimizer/deoptimize-reason.h"
 +#include "src/handles/handles.h"
 +#include "src/objects/objects.h"
 +
@@ -7990,6 +8107,21 @@ index 00000000..9489536c
 +  kNestedShared,
 +  kExportNestedBytecode,
 +  kExportNestedShared,
++  kInputGuards,
++};
++
++// Serialized field by field. Only a direct parameter's numeric type check
++// can opt in. In particular, map, target, range and overflow exits cannot.
++struct InputGuard {
++  uint16_t exit;
++  uint16_t input;
++  DeoptimizeReason reason;
++
++  static bool Supports(DeoptimizeReason reason) {
++    return reason == DeoptimizeReason::kNotANumber ||
++           reason == DeoptimizeReason::kNotAHeapNumber ||
++           reason == DeoptimizeReason::kNotANumberOrOddball;
++  }
 +};
 +
 +struct PropShapeDesc {
@@ -8693,7 +8825,7 @@ index 00000000..0f998c70
 +}  // namespace v8
 diff --git a/src/compiler/turbolight-hints.h b/src/compiler/turbolight-hints.h
 new file mode 100644
-index 00000000..d9b97461
+index 00000000..11373daa
 --- /dev/null
 +++ b/src/compiler/turbolight-hints.h
 @@ -0,0 +1,221 @@
@@ -8846,7 +8978,7 @@ index 00000000..d9b97461
 +  mutable std::unordered_map<Node*, std::unordered_map<std::string, Node*>> children;
 +  // One budget for the entire emitted graph, including inlinees. A nested
 +  // builder does not know which loop in its parent contains the call.
-+  mutable int recovery_budget = 4;
++  mutable int expansion_budget = 4;
 +  mutable bool has_closures = false;
 +  bool analyze_objects = false;
 +  bool prune_fields = false;
@@ -9169,12 +9301,66 @@ index 00000000..07a1db26
 +};
 +
 +#endif
+diff --git a/src/compiler/turbolight-inputs.h b/src/compiler/turbolight-inputs.h
+new file mode 100644
+index 00000000..e82cc37b
+--- /dev/null
++++ b/src/compiler/turbolight-inputs.h
+@@ -0,0 +1,48 @@
++#ifndef V8_COMPILER_TURBOLIGHT_INPUTS_H_
++#define V8_COMPILER_TURBOLIGHT_INPUTS_H_
++
++#include <unordered_map>
++#include <vector>
++
++#include "src/compiler/turbolight-format.h"
++#include "src/compiler/turboshaft/operations.h"
++
++namespace v8::internal::compiler {
++
++class FrameStateDescriptor;
++
++// One synchronous emission. A bytecode offset or frame state alone cannot
++// distinguish the guards of x * y, or an input from an intermediate value.
++// Follow each guard's own parameters through lowering and cloning, then its
++// per-instruction descriptor through selection. Only final exit IDs ship.
++struct TurbolightInputGuards {
++  static inline thread_local TurbolightInputGuards* current = nullptr;
++  std::unordered_map<const DeoptimizeParameters*, uint16_t> guards;
++  std::unordered_map<const FrameStateDescriptor*, uint16_t> selected;
++  std::vector<turbolight::InputGuard> exits;
++
++  template <typename Assembler>
++  static void Check(Assembler& assembler, turboshaft::V<Object> value,
++                    turboshaft::V<turboshaft::Word32> condition,
++                    turboshaft::V<turboshaft::EagerFrameState> frame,
++                    DeoptimizeReason reason, const FeedbackSource& feedback) {
++    if (assembler.generating_unreachable_operations()) return;
++    if (current && !feedback.IsValid()) {
++      const auto* param = assembler.Get(value)
++                              .template TryCast<turboshaft::ParameterOp>();
++      if (param && param->parameter_index > 0 &&
++          param->parameter_index <= UINT16_MAX) {
++        auto* parameters = assembler.output_graph().graph_zone()
++                               ->template New<DeoptimizeParameters>(reason, feedback);
++        current->guards.emplace(parameters, param->parameter_index - 1);
++        assembler.DeoptimizeIfNot(condition, frame, parameters);
++        return;
++      }
++    }
++    assembler.DeoptimizeIfNot(condition, frame, reason, feedback);
++  }
++};
++
++}  // namespace v8::internal::compiler
++
++#endif
 diff --git a/src/compiler/turbolight-install.cc b/src/compiler/turbolight-install.cc
 new file mode 100644
-index 00000000..081abfcb
+index 00000000..99d06d1c
 --- /dev/null
 +++ b/src/compiler/turbolight-install.cc
-@@ -0,0 +1,1408 @@
+@@ -0,0 +1,1439 @@
 +#include "src/compiler/turbolight-aot.h"
 +
 +#include <cstdint>
@@ -9232,6 +9418,7 @@ index 00000000..081abfcb
 +using turbolight::ClassifyPoolConstant;
 +using turbolight::ComputeSourceHash;
 +using turbolight::Fnv1a64;
++using turbolight::InputGuard;
 +using turbolight::MapShapeDesc;
 +using turbolight::ObjectRefKind;
 +using turbolight::PoolConstant;
@@ -10133,6 +10320,7 @@ index 00000000..081abfcb
 +  DirectHandle<SharedFunctionInfoWrapper> sfi_wrapper =
 +      isolate->factory()->NewSharedFunctionInfoWrapper(sfi);
 +
++  int last_input_exit = -1;
 +  uint32_t prot_len = 0;
 +  if (!r.ReadU32(&prot_len)) {
 +    *error_out = "Truncated ProtectedLiteralArray length";
@@ -10146,7 +10334,31 @@ index 00000000..081abfcb
 +      *error_out = "Truncated ProtectedLiteralArray entry";
 +      return false;
 +    }
-+    if (pk == static_cast<uint8_t>(ProtectedRefKind::kBytecodeArray)) {
++    if (pk == static_cast<uint8_t>(ProtectedRefKind::kInputGuards)) {
++      // Only installed images get this table. It must be unique and last.
++      uint16_t count;
++      if (i + 1 != prot_len || param_count != bc_params ||
++          !r.ReadU16(&count) || !count || !r.CanRead(5u * count)) {
++        *error_out = "Invalid input guard table";
++        return false;
++      }
++      auto guards = TrustedPodArray<InputGuard>::New(isolate, count);
++      for (uint16_t j = 0; j < count; ++j) {
++        InputGuard guard{};
++        uint8_t reason;
++        if (!r.ReadU16(&guard.exit) || !r.ReadU16(&guard.input) ||
++            !r.ReadU8(&reason) || guard.exit <= last_input_exit ||
++            guard.input + 1 >= param_count ||
++            !InputGuard::Supports(static_cast<DeoptimizeReason>(reason))) {
++          *error_out = "Invalid input guard";
++          return false;
++        }
++        guard.reason = static_cast<DeoptimizeReason>(reason);
++        guards->set(j, guard);
++        last_input_exit = guard.exit;
++      }
++      prot_lits->set(i, *guards);
++    } else if (pk == static_cast<uint8_t>(ProtectedRefKind::kBytecodeArray)) {
 +      prot_lits->set(static_cast<int>(i), *bytecode);
 +    } else if (pk == static_cast<uint8_t>(
 +                         ProtectedRefKind::kSharedFunctionInfo)) {
@@ -10283,6 +10495,11 @@ index 00000000..081abfcb
 +      !r.ReadI32(&eager_cnt) || !r.ReadI32(&lazy_cnt) ||
 +      !r.ReadI32(&deopt_cnt) || deopt_cnt < 0) {
 +    *error_out = "Truncated DeoptimizationData counters";
++    return false;
++  }
++  if (eager_cnt < 0 || eager_cnt > deopt_cnt ||
++      lazy_cnt != deopt_cnt - eager_cnt || last_input_exit >= eager_cnt) {
++    *error_out = "Invalid deoptimization exit counts";
 +    return false;
 +  }
 +  Handle<DeoptimizationData> deopt_data =
@@ -13485,8 +13702,84 @@ index 5e3dfcfe..08e5a2b1 100644
        // In case of the following pattern, the `Goto` is most likely going to be
        // folded into a jump table, so duplicating Block 5 will only increase the
        // amount of different targets within the jump table.
+diff --git a/src/compiler/turboshaft/graph-builder.cc b/src/compiler/turboshaft/graph-builder.cc
+index 92edb035..f5cba5ef 100644
+--- a/src/compiler/turboshaft/graph-builder.cc
++++ b/src/compiler/turboshaft/graph-builder.cc
+@@ -34,6 +34,7 @@
+ #include "src/compiler/schedule.h"
+ #include "src/compiler/simplified-operator.h"
+ #include "src/compiler/state-values-utils.h"
++#include "src/compiler/turbolight-inputs.h"
+ #include "src/compiler/turboshaft/assembler.h"
+ #include "src/compiler/turboshaft/deopt-data.h"
+ #include "src/compiler/turboshaft/explicit-truncation-reducer.h"
+@@ -992,8 +993,14 @@ OpIndex GraphBuilder::Process(
+   }
+       CHECK_OBJECT_IS_CASE(CheckInternalizedString, InternalizedString,
+                            HeapObject, WrongInstanceType, {})
+-      CHECK_OBJECT_IS_CASE(CheckNumber, Number, None, NotANumber,
+-                           CheckParametersOf(op).feedback())
++    case IrOpcode::kCheckNumber: {
++      DCHECK(dominating_frame_state.valid());
++      V<Object> input = Map(node->InputAt(0));
++      TurbolightInputGuards::Check(
++          Asm(), input, __ ObjectIsNumber(input), dominating_frame_state,
++          DeoptimizeReason::kNotANumber, CheckParametersOf(op).feedback());
++      return input;
++    }
+       CHECK_OBJECT_IS_CASE(CheckNumberOrUndefined, NumberOrUndefined, None,
+                            NotANumber, CheckParametersOf(op).feedback())
+       CHECK_OBJECT_IS_CASE(CheckNumberFitsInt32, NumberFitsInt32, None,
+diff --git a/src/compiler/turboshaft/machine-lowering-reducer-inl.h b/src/compiler/turboshaft/machine-lowering-reducer-inl.h
+index 46c65677..07500d9f 100644
+--- a/src/compiler/turboshaft/machine-lowering-reducer-inl.h
++++ b/src/compiler/turboshaft/machine-lowering-reducer-inl.h
+@@ -21,6 +21,7 @@
+ #include "src/compiler/linkage.h"
+ #include "src/compiler/operator.h"
+ #include "src/compiler/simplified-operator.h"
++#include "src/compiler/turbolight-inputs.h"
+ #include "src/compiler/turboshaft/assembler.h"
+ #include "src/compiler/turboshaft/copying-phase.h"
+ #include "src/compiler/turboshaft/index.h"
+@@ -4757,8 +4758,8 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
+       case ConvertJSPrimitiveToUntaggedOrDeoptOp::JSPrimitiveKind::kNumber: {
+         V<Word32> is_number =
+             __ TaggedEqual(map, __ HeapConstant(factory_->heap_number_map()));
+-        __ DeoptimizeIfNot(is_number, frame_state,
+-                           DeoptimizeReason::kNotAHeapNumber, feedback);
++        TurbolightInputGuards::Check(Asm(), heap_object, is_number, frame_state,
++                                     DeoptimizeReason::kNotAHeapNumber, feedback);
+         break;
+       }
+       case ConvertJSPrimitiveToUntaggedOrDeoptOp::JSPrimitiveKind::
+@@ -4809,17 +4810,18 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
+         V<Word32> is_in_range = __ Uint32LessThanOrEqual(
+             __ Word32Sub(map_int32, kNumberOrOddballRange.first),
+             kNumberOrOddballRange.second - kNumberOrOddballRange.first);
+-        __ DeoptimizeIfNot(is_in_range, frame_state,
+-                           DeoptimizeReason::kNotANumberOrOddball, feedback);
++        TurbolightInputGuards::Check(
++            Asm(), heap_object, is_in_range, frame_state,
++            DeoptimizeReason::kNotANumberOrOddball, feedback);
+ #else
+         IF_NOT (__ TaggedEqual(map,
+                                __ HeapConstant(factory_->heap_number_map()))) {
+           // For oddballs also contain the numeric value, let us just check that
+           // we have an oddball here.
+           V<Word32> instance_type = __ LoadInstanceTypeField(map);
+-          __ DeoptimizeIfNot(__ Word32Equal(instance_type, ODDBALL_TYPE),
+-                             frame_state,
+-                             DeoptimizeReason::kNotANumberOrOddball, feedback);
++          TurbolightInputGuards::Check(
++              Asm(), heap_object, __ Word32Equal(instance_type, ODDBALL_TYPE),
++              frame_state, DeoptimizeReason::kNotANumberOrOddball, feedback);
+         }
+ #endif
+ 
 diff --git a/src/d8/d8.cc b/src/d8/d8.cc
-index 330a6381..9fcec405 100644
+index 330a6381..4142b046 100644
 --- a/src/d8/d8.cc
 +++ b/src/d8/d8.cc
 @@ -59,6 +59,12 @@
@@ -13502,7 +13795,15 @@ index 330a6381..9fcec405 100644
  #include "src/compiler-dispatcher/optimizing-compile-dispatcher.h"
  #include "src/d8/d8-console.h"
  #include "src/d8/d8-platforms.h"
-@@ -1022,8 +1028,13 @@ class ModuleEmbedderData {
+@@ -67,6 +73,7 @@
+ #include "src/deoptimizer/deoptimizer.h"
+ #include "src/diagnostics/basic-block-profiler.h"
+ #include "src/execution/execution.h"
++#include "src/execution/frames-inl.h"
+ #include "src/execution/microtask-queue.h"
+ #include "src/execution/protectors.h"
+ #include "src/execution/v8threads.h"
+@@ -1022,8 +1029,13 @@ class ModuleEmbedderData {
    std::string GetModuleSpecifier(Local<Module> module) {
      Global<Module> global_module(isolate_, module);
      auto specifier_it = module_to_specifier_map.find(global_module);
@@ -13518,7 +13819,7 @@ index 330a6381..9fcec405 100644
    }
  
    Local<Module> GetModule(
-@@ -5168,6 +5179,340 @@ Local<FunctionTemplate> Shell::CreateNodeTemplates(
+@@ -5168,6 +5180,354 @@ Local<FunctionTemplate> Shell::CreateNodeTemplates(
    return div_element;
  }
  
@@ -13833,6 +14134,20 @@ index 330a6381..9fcec405 100644
 +      i::Cast<i::JSFunction>(recv)->HasAttachedOptimizedCode(i_isolate));
 +}
 +
++// Test harness only. Observe the actual caller, independently of the code
++// installed for its next invocation. Pass this callback directly to JS.
++void TurbolightCallerTier(const v8::FunctionCallbackInfo<v8::Value>& info) {
++  auto* isolate = info.GetIsolate();
++  i::JavaScriptStackFrameIterator it(reinterpret_cast<i::Isolate*>(isolate));
++  const char* tier = "other";
++  if (!it.done()) {
++    if (it.frame()->is_interpreted()) tier = "ignition";
++    if (it.frame()->is_turbofan_js()) tier = "turbofan";
++  }
++  info.GetReturnValue().Set(
++      v8::String::NewFromUtf8(isolate, tier).ToLocalChecked());
++}
++
 +void TurbolightCodeKind(const v8::FunctionCallbackInfo<v8::Value>& info) {
 +  v8::Isolate* isolate = info.GetIsolate();
 +  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(isolate);
@@ -13859,7 +14174,7 @@ index 330a6381..9fcec405 100644
  // Note: the result is cached per isolate (see GetOrCreateGlobalTemplate), so
  // it must not depend on the context or on state that changes after startup.
  Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
-@@ -5238,6 +5583,30 @@ Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
+@@ -5238,6 +5598,32 @@ Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
    }
    global_template->Set(isolate, "d8", Shell::CreateD8Template(isolate));
  
@@ -13882,6 +14197,8 @@ index 330a6381..9fcec405 100644
 +                     FunctionTemplate::New(isolate, TurbolightLoadAot));
 +    tl_template->Set(isolate, "isOptimized",
 +                     FunctionTemplate::New(isolate, TurbolightIsOptimized));
++    tl_template->Set(isolate, "callerTier",
++                     FunctionTemplate::New(isolate, TurbolightCallerTier));
 +    tl_template->Set(isolate, "codeKind",
 +                     FunctionTemplate::New(isolate, TurbolightCodeKind));
 +    global_template->Set(isolate, "Turbolight", tl_template);
@@ -13890,7 +14207,7 @@ index 330a6381..9fcec405 100644
    if (i::v8_flags.expose_async_hooks) {
      global_template->Set(isolate, "async_hooks",
                           Shell::CreateAsyncHookTemplate(isolate));
-@@ -7450,7 +7819,9 @@ void ReportFlagWarning(const char* format, ...) {
+@@ -7450,7 +7836,9 @@ void ReportFlagWarning(const char* format, ...) {
  }  // namespace
  
  bool Shell::SetOptions(int argc, char* argv[]) {
@@ -13900,7 +14217,7 @@ index 330a6381..9fcec405 100644
    options.d8_path = argv[0];
    bool disallow_unsafe_flags = false;
    bool disallow_developer_only_features = false;
-@@ -7755,7 +8126,9 @@ bool Shell::SetOptions(int argc, char* argv[]) {
+@@ -7755,7 +8143,9 @@ bool Shell::SetOptions(int argc, char* argv[]) {
        "  -C        set the current working directory before executing "
        "subsequent files\n";
    using HelpOptions = i::FlagList::HelpOptions;
@@ -13910,7 +14227,7 @@ index 330a6381..9fcec405 100644
    i::FlagList::SetFlagsFromCommandLine(&argc, argv, true,
                                         HelpOptions(HelpOptions::kExit, usage));
    i::FlagList::ResolveContradictionsWhenFuzzing();
-@@ -8839,6 +9212,11 @@ int Shell::Main(int argc, char* argv[]) {
+@@ -8839,6 +9229,11 @@ int Shell::Main(int argc, char* argv[]) {
    v8::V8::Initialize();
    if (options.snapshot_blob) {
      v8::V8::InitializeExternalStartupDataFromFile(options.snapshot_blob);
@@ -13923,10 +14240,21 @@ index 330a6381..9fcec405 100644
      v8::V8::InitializeExternalStartupData(argv[0]);
    }
 diff --git a/src/deoptimizer/deoptimizer.cc b/src/deoptimizer/deoptimizer.cc
-index 7f1e5b6d..4289ef5c 100644
+index 7f1e5b6d..adc9ce43 100644
 --- a/src/deoptimizer/deoptimizer.cc
 +++ b/src/deoptimizer/deoptimizer.cc
-@@ -577,7 +577,7 @@ void DeoptimizeAllOptimizedCodeSatisfying(Isolate* isolate,
+@@ -15,6 +15,10 @@
+ #include "src/codegen/register-configuration.h"
+ #include "src/codegen/reloc-info.h"
+ #include "src/compiler-dispatcher/optimizing-compile-dispatcher.h"
++#if defined(TURBOLIGHT_HOST) || defined(TURBOLIGHT_RUNTIME)
++#include "src/compiler/turbolight-format.h"
++#include "src/objects/pod-array-inl.h"
++#endif
+ #include "src/debug/debug.h"
+ #include "src/deoptimizer/deoptimized-frame-info.h"
+ #include "src/deoptimizer/materialized-object-store.h"
+@@ -577,7 +581,7 @@ void DeoptimizeAllOptimizedCodeSatisfying(Isolate* isolate,
      isolate->optimizing_compile_dispatcher()->WaitUntilCompilationJobsDone();
      isolate->optimizing_compile_dispatcher()->InstallOptimizedFunctions();
  
@@ -13935,23 +14263,165 @@ index 7f1e5b6d..4289ef5c 100644
      if (isolate->maglev_concurrent_dispatcher()->is_enabled()) {
        isolate->maglev_concurrent_dispatcher()->AwaitCompileJobs();
        isolate->maglev_concurrent_dispatcher()->FinalizeFinishedJobs();
-@@ -2021,9 +2021,12 @@ void Deoptimizer::DoComputeOutputFrames() {
-         function_->SetTieringInProgress(isolate_, false);
-         function_->SetInterruptBudget(isolate_, BudgetModification::kReset,
-                                       CodeKind::INTERPRETED_FUNCTION);
+@@ -1756,6 +1760,96 @@ void Deoptimizer::VirtualMaterializeAndPrint() {
+ }
+ #endif  // V8_DUMPLING
+ 
++static void UpdateTieringAfterDeopt(Isolate* isolate, Tagged<JSFunction> function,
++                                    Tagged<Code> code,
++                                    Deoptimizer::CodeValidity validity) {
++  // Only invalidated code affects tiering decisions.
++  if (validity == Deoptimizer::CodeValidity::kInvalidated ||
++      validity == Deoptimizer::CodeValidity::kInvalidatedOsr) {
++    if (v8_flags.profile_guided_optimization &&
++        function->shared()->cached_tiering_decision() !=
++            CachedTieringDecision::kDelayMaglev) {
++      if (DeoptimizedMaglevvedCodeEarly(isolate, function, code)) {
++        function->shared()->set_cached_tiering_decision(
++            CachedTieringDecision::kDelayMaglev);
++      } else {
++        function->shared()->set_cached_tiering_decision(
++            CachedTieringDecision::kNormal);
++      }
++    }
++
++    function->ResetTieringRequests(isolate);
++    // This allows us to quickly re-spawn a new compilation request even if
++    // there is already one running. In particular it helps to squeeze in a
++    // maglev compilation when there is a long running turbofan one that
++    // was started right before the deopt.
++    function->SetTieringInProgress(isolate, false);
++    function->SetInterruptBudget(isolate, BudgetModification::kReset,
++                                  CodeKind::INTERPRETED_FUNCTION);
++    // A precompiled function can deopt before collecting any feedback.
++    if (function->has_feedback_vector()) {
++      function->feedback_vector()->set_invocation_count_before_stable(
++          FeedbackVector::kInvocationCountBeforeStableDeoptSentinel,
++          kRelaxedStore);
++    }
++
++    isolate->counters()->deopts()->Increment();
++  } else {
++    isolate->counters()->utility_deopts()->Increment();
++  }
++}
++
++#if defined(TURBOLIGHT_HOST) || defined(TURBOLIGHT_RUNTIME)
++// The return PC determines the exit independently of the relocation records.
++// A matching reason alone says nothing about which value was checked.
++static int TurbolightInputMiss(Tagged<Code> code, FrameDescription* input,
++                               unsigned exit, Deoptimizer::DeoptInfo info) {
++  using Guard = compiler::turbolight::InputGuard;
++  if (v8_flags.turbofan || code->kind() != CodeKind::TURBOFAN_JS ||
++      info.deopt_id != static_cast<int>(exit) ||
++      !Guard::Supports(info.deopt_reason)) return -1;
++
++  auto literals = code->deoptimization_data()->ProtectedLiteralArray();
++  uint32_t n = literals->length().value();
++  if (!n || !IsTrustedByteArray(literals->get(n - 1))) return -1;
++  auto guards = TrustedCast<TrustedPodArray<Guard>>(literals->get(n - 1));
++  uint32_t lo = 0, hi = guards->length().value();
++  while (lo < hi) {
++    uint32_t mid = lo + (hi - lo) / 2;
++    Guard guard = guards->get(mid);
++    if (guard.exit < exit) {
++      lo = mid + 1;
++    } else if (guard.exit > exit) {
++      hi = mid;
++    } else {
++      if (guard.reason != info.deopt_reason ||
++          guard.input >= code->parameter_count_without_receiver()) return -1;
++      // Use the original tagged formal, even if a later assignment changed
++      // the interpreter register. No user conversions or allocations here.
++      unsigned offset = input->GetLastArgumentSlotOffset(false) +
++                        (guard.input + 1) * kSystemPointerSize;
++      Tagged<Object> value(input->GetFrameSlot(offset));
++      if (IsNumber(value) ||
++          (guard.reason == DeoptimizeReason::kNotANumberOrOddball &&
++           IsOddball(value))) return -1;
++      return guard.input;
++    }
++  }
++  return -1;
++}
++
++void Deoptimizer::ResolveTurbolightInput(Tagged<JSFunction> function,
++                                         bool coordinated) {
++  DCHECK_GE(turbolight_input_, 0);
++  DCHECK_EQ(code_validity_, CodeValidity::kUnknown);
++  code_validity_ = coordinated ? CodeValidity::kInvalidated
++                               : CodeValidity::kUnaffected;
++  // Materialization cleared the raw Code and JSFunction pointers.
++  UpdateTieringAfterDeopt(isolate(), function, *compiled_code_handle_,
++                          code_validity_);
++}
++#endif
++
+ // We rely on this function not causing a GC.  It is called from generated code
+ // without having a real stack frame in place.
+ void Deoptimizer::DoComputeOutputFrames() {
+@@ -1980,6 +2074,19 @@ void Deoptimizer::DoComputeOutputFrames() {
+           if (function_->code(isolate()).SafeEquals(compiled_code_)) {
+             // Deopting code is the currently active tier.
+             code_validity_ = CodeValidity::kInvalidated;
++#if defined(TURBOLIGHT_HOST) || defined(TURBOLIGHT_RUNTIME)
++            if (!deoptimizing_throw_ && !is_restart_frame() && count == 1 &&
++                translated_state_.frames()[0].kind() ==
++                    TranslatedFrame::kUnoptimizedFunction) {
++              turbolight_input_ = TurbolightInputMiss(
++                  compiled_code_, input_, deopt_exit_index_, GetDeoptInfo());
++              // Until the stack is walkable we cannot exclude a borrowed
++              // object. Defer both the tiering decision and its accounting.
++              if (turbolight_input_ >= 0) {
++                code_validity_ = CodeValidity::kUnknown;
++              }
++            }
++#endif
+           }
+         } else {
+           DCHECK_NE(GetDeoptInfo().deopt_reason,
+@@ -1997,37 +2104,9 @@ void Deoptimizer::DoComputeOutputFrames() {
+         }
+       }
+ 
+-      // Only invalidated code affects tiering decisions.
+-      if (code_validity_ == CodeValidity::kInvalidated ||
+-          code_validity_ == CodeValidity::kInvalidatedOsr) {
+-        if (v8_flags.profile_guided_optimization &&
+-            function_->shared()->cached_tiering_decision() !=
+-                CachedTieringDecision::kDelayMaglev) {
+-          if (DeoptimizedMaglevvedCodeEarly(isolate(), function_,
+-                                            compiled_code_)) {
+-            function_->shared()->set_cached_tiering_decision(
+-                CachedTieringDecision::kDelayMaglev);
+-          } else {
+-            function_->shared()->set_cached_tiering_decision(
+-                CachedTieringDecision::kNormal);
+-          }
+-        }
+-
+-        function_->ResetTieringRequests(isolate_);
+-        // This allows us to quickly re-spawn a new compilation request even if
+-        // there is already one running. In particular it helps to squeeze in a
+-        // maglev compilation when there is a long running turbofan one that
+-        // was started right before the deopt.
+-        function_->SetTieringInProgress(isolate_, false);
+-        function_->SetInterruptBudget(isolate_, BudgetModification::kReset,
+-                                      CodeKind::INTERPRETED_FUNCTION);
 -        function_->feedback_vector()->set_invocation_count_before_stable(
 -            FeedbackVector::kInvocationCountBeforeStableDeoptSentinel,
 -            kRelaxedStore);
-+        // A precompiled function can deopt before collecting any feedback.
-+        if (function_->has_feedback_vector()) {
-+          function_->feedback_vector()->set_invocation_count_before_stable(
-+              FeedbackVector::kInvocationCountBeforeStableDeoptSentinel,
-+              kRelaxedStore);
-+        }
- 
-         isolate()->counters()->deopts()->Increment();
-       } else {
-@@ -2324,8 +2327,13 @@ void Deoptimizer::DoComputeUnoptimizedFrame(TranslatedFrame* translated_frame,
+-
+-        isolate()->counters()->deopts()->Increment();
+-      } else {
+-        isolate()->counters()->utility_deopts()->Increment();
++      if (code_validity_ != CodeValidity::kUnknown) {
++        UpdateTieringAfterDeopt(isolate(), function_, compiled_code_,
++                                code_validity_);
+       }
+     } else {
+       isolate()->counters()->deopts()->Increment();
+@@ -2324,8 +2403,13 @@ void Deoptimizer::DoComputeUnoptimizedFrame(TranslatedFrame* translated_frame,
    Tagged<Smi> smi_bytecode_offset = Smi::FromInt(raw_bytecode_offset);
    frame_writer.PushRawObject(smi_bytecode_offset, "bytecode offset\n");
  
@@ -13967,7 +14437,7 @@ index 7f1e5b6d..4289ef5c 100644
  
    if (verbose_tracing_enabled()) {
      PrintF(trace_scope()->file(), "    -------------------------\n");
-@@ -3299,7 +3307,13 @@ void Deoptimizer::MaterializeHeapObjects() {
+@@ -3299,7 +3383,13 @@ void Deoptimizer::MaterializeHeapObjects() {
      DCHECK(IsJSFunction(*closure));
      Tagged<Object> feedback_vector =
          Cast<JSFunction>(*closure)->raw_feedback_cell()->value();
@@ -13982,6 +14452,29 @@ index 7f1e5b6d..4289ef5c 100644
      *(reinterpret_cast<Address*>(fbv_materialization.output_slot_address_)) =
          feedback_vector.ptr();
    }
+diff --git a/src/deoptimizer/deoptimizer.h b/src/deoptimizer/deoptimizer.h
+index eb0ffca1..8c13dd75 100644
+--- a/src/deoptimizer/deoptimizer.h
++++ b/src/deoptimizer/deoptimizer.h
+@@ -79,6 +79,10 @@ class Deoptimizer : public Malloced {
+     return code_validity_;
+   }
+   int output_count() const { return output_count_; }
++  // Verified input miss on installed Turbolight code, or -1. The runtime
++  // must still check for coordinated recovery after materialization.
++  int turbolight_input() const { return turbolight_input_; }
++  void ResolveTurbolightInput(Tagged<JSFunction> function, bool coordinated);
+ 
+   // Where the deopt exit occurred *in the outermost frame*, i.e in the
+   // function we generated OSR'd code for. If the deopt occurred in an inlined
+@@ -337,6 +341,7 @@ class Deoptimizer : public Malloced {
+   intptr_t stack_fp_;
+ 
+   DeoptInfo deopt_info_;
++  int turbolight_input_ = -1;
+   CodeValidity code_validity_ = CodeValidity::kUnknown;
+ 
+   TranslatedState translated_state_;
 diff --git a/src/execution/isolate.cc b/src/execution/isolate.cc
 index ca7ed67c..71cd77cf 100644
 --- a/src/execution/isolate.cc
@@ -14243,10 +14736,20 @@ index 468ece55..bccc4208 100644
  
  void SetBacktrackAndExperimentalFallback(
 diff --git a/src/runtime/runtime-compiler.cc b/src/runtime/runtime-compiler.cc
-index 708d966f..3aaeeaf1 100644
+index 708d966f..07afd0c9 100644
 --- a/src/runtime/runtime-compiler.cc
 +++ b/src/runtime/runtime-compiler.cc
-@@ -468,7 +468,7 @@ bool DeoptAllOsrLoopsContainingDeoptExit(Isolate* isolate,
+@@ -10,6 +10,9 @@
+ #include "src/common/globals.h"
+ #include "src/common/message-template.h"
+ #include "src/deoptimizer/deoptimizer.h"
++#ifdef TURBOLIGHT_RUNTIME
++#include "src/compiler/turbolight-aot.h"
++#endif
+ #include "src/execution/arguments-inl.h"
+ #include "src/execution/frames-inl.h"
+ #include "src/execution/isolate-inl.h"
+@@ -468,7 +471,7 @@ bool DeoptAllOsrLoopsContainingDeoptExit(Isolate* isolate,
    DisallowGarbageCollection no_gc;
    DCHECK(!deopt_exit_offset.IsNone());
  
@@ -14255,7 +14758,7 @@ index 708d966f..3aaeeaf1 100644
        !function->feedback_vector()->maybe_has_optimized_osr_code()) {
      return false;
    }
-@@ -602,6 +602,45 @@ RUNTIME_FUNCTION(Runtime_PrintDumpedFrame) {
+@@ -602,6 +605,45 @@ RUNTIME_FUNCTION(Runtime_PrintDumpedFrame) {
  }
  #endif  // V8_DUMPLING
  
@@ -14268,7 +14771,7 @@ index 708d966f..3aaeeaf1 100644
 +  if (v8_flags.turbofan || !target->context()->IsModuleContext()) return false;
 +  DisallowGarbageCollection no_gc;
 +  auto script = target->shared()->script();
-+  bool marked = false;
++  bool affected = false;
 +  bool borrowed = false;
 +  for (JavaScriptStackFrameIterator it(isolate); !it.done(); it.Advance()) {
 +    JavaScriptFrame* frame = it.frame();
@@ -14278,10 +14781,10 @@ index 708d966f..3aaeeaf1 100644
 +      if (!borrowed) break;
 +      auto code = frame->LookupCode();
 +      if (code->kind() != CodeKind::TURBOFAN_JS) break;
++      affected = true;  // Even an already marked caller needs coordination.
 +      if (!code->marked_for_deoptimization()) {
 +        code->SetMarkedForDeoptimization(
 +            isolate, LazyDeoptimizeReason::kFrameValueMaterialized);
-+        marked = true;
 +      }
 +      borrowed = false;
 +    }
@@ -14294,20 +14797,80 @@ index 708d966f..3aaeeaf1 100644
 +      }
 +    }
 +  }
-+  return marked;
++  return affected;
 +}
 +#endif
 +
  RUNTIME_FUNCTION(Runtime_NotifyDeoptimized) {
    HandleScope scope(isolate);
    DCHECK_EQ(0, args.length());
-@@ -711,6 +750,9 @@ RUNTIME_FUNCTION(Runtime_NotifyDeoptimized) {
+@@ -617,9 +659,8 @@ RUNTIME_FUNCTION(Runtime_NotifyDeoptimized) {
+   // code object from deoptimizer.
+   DirectHandle<Code> optimized_code = deoptimizer->compiled_code();
+   const DeoptimizeKind deopt_kind = deoptimizer->deopt_kind();
+-  const DeoptimizeReason deopt_reason =
+-      deoptimizer->GetDeoptInfo().deopt_reason;
+-  const Deoptimizer::CodeValidity code_validity = deoptimizer->code_validity();
++  const auto deopt_info = deoptimizer->GetDeoptInfo();
++  const DeoptimizeReason deopt_reason = deopt_info.deopt_reason;
+ 
+   // TODO(turbofan): We currently need the native context to materialize
+   // the arguments object, but only to get to its map.
+@@ -630,13 +671,47 @@ RUNTIME_FUNCTION(Runtime_NotifyDeoptimized) {
+   deoptimizer->ProcessDeoptReason(deopt_reason);
+   const BytecodeOffset deopt_exit_offset =
+       deoptimizer->bytecode_offset_in_outermost_frame();
+-  delete deoptimizer;
+ 
+   // Ensure the context register is updated for materialized objects.
+   JavaScriptStackFrameIterator top_it(isolate);
+   JavaScriptFrame* top_frame = top_it.frame();
+   isolate->set_context(Cast<Context>(top_frame->context()));
+ 
++  bool coordinated = false;
++#if defined(TURBOLIGHT_HOST) || defined(TURBOLIGHT_RUNTIME)
++  // Only the reconstructed stack exposes materialized borrowers. Check
++  // them before committing to invocation-only recovery.
++  const int input = deoptimizer->turbolight_input();
++  if (input >= 0) {
++    coordinated = MarkTurbolightCallers(isolate, *function);
++    deoptimizer->ResolveTurbolightInput(*function, coordinated);
++  } else if (deoptimizer->code_validity() ==
++                 Deoptimizer::CodeValidity::kInvalidated ||
++             deoptimizer->code_validity() ==
++                 Deoptimizer::CodeValidity::kInvalidatedOsr) {
++    coordinated = MarkTurbolightCallers(isolate, *function);
++  }
++#endif
++  const Deoptimizer::CodeValidity code_validity = deoptimizer->code_validity();
++  delete deoptimizer;
++
++#ifdef TURBOLIGHT_RUNTIME
++  if (compiler::TurbolightAot::trace_deopt) {
++    const bool retained =
++        input >= 0 && !coordinated &&
++        !optimized_code->marked_for_deoptimization() &&
++        function->code(isolate).SafeEquals(*optimized_code);
++    PrintF(stderr, "deopt=%s function=%s exit=%d input=%d reason=\"%s\" "
++           "resume=%s offset=%d recovery=%s\n",
++           Deoptimizer::MessageFor(deopt_kind),
++           function->shared()->DebugNameCStr().get(), deopt_info.deopt_id, input,
++           DeoptimizeReasonToString(deopt_reason),
++           top_frame->is_interpreted() ? "ignition" : "continuation",
++           deopt_exit_offset.ToInt(),
++           coordinated ? "coordinated" : retained ? "invocation" : "v8");
++  }
++#endif
++
+   if (deopt_kind == DeoptimizeKind::kLazy) {
+     DCHECK_EQ(code_validity, Deoptimizer::CodeValidity::kUnaffected);
+     return ReadOnlyRoots(isolate).undefined_value();
+@@ -710,7 +785,7 @@ RUNTIME_FUNCTION(Runtime_NotifyDeoptimized) {
+   // still worth jumping to the OSR'd code on the next run. The reduced cost of
    // the loop should pay for the deoptimization costs.
  
-   bool any_marked = false;
-+#if defined(TURBOLIGHT_HOST) || defined(TURBOLIGHT_RUNTIME)
-+  any_marked = MarkTurbolightCallers(isolate, *function);
-+#endif
+-  bool any_marked = false;
++  bool any_marked = coordinated;
  
    if (!optimized_code->marked_for_deoptimization()) {
      optimized_code->SetMarkedForDeoptimization(

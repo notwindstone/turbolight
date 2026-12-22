@@ -68,6 +68,54 @@ const edgePairs = numericEdges.flatMap((_, i) => numericEdges.map((_, j) => JSON
 
 const fixtures = [
   {
+    name: "invocation-numeric-inputs",
+    source: `let calls = 0;
+      export function run(x: number, y: number) {
+        const before = ++calls;
+        const result = x * y;
+        return observe(before, result, x === y);
+      }`,
+    batches: [{ calls: ["[2,3]", '[1,"-0"]', '["4",3]', '[[],"2"]', "[{},2]",
+                        "[null,false]", "[]", "[-0,1]", '["x",0]', "[4,2]"],
+                nativePrefix: 10 }],
+  },
+  {
+    name: "invocation-loop",
+    source: `let effects = 0;
+      export function run(n: number, x: number) {
+        let sum = 0;
+        for (let i = 0; i < n; ++i) {
+          ++effects;
+          sum += x * i;
+        }
+        return observe(sum, effects);
+      }`,
+    batches: [{ calls: ["[3,1]", '[0,"unused"]', '[2,"3"]', '["4",2]', "[3,2]",
+                        "[1,{}]", "[0,2]", "[3,-1]"], nativePrefix: 8 }],
+  },
+  {
+    name: "invocation-expansion-limit",
+    source: `export function run(x: number, y: number) {
+        return observe(x + 1, x + 2, x + 3, x + 4, y + 5);
+      }`,
+    marker: "local-fallback=NumberAdd",
+    batches: [{ calls: ["[1,2]", '["x","y"]', '[2,"3"]', "[3,4]", "[2,{}]", "[0,1]"],
+                nativePrefix: 6 }],
+  },
+  {
+    name: "invocation-recursive-call", flags: ["--no-inline"],
+    source: `let effects = 0;
+      export function recur(n: number, x: number): number {
+        ++effects;
+        if (n > 0) return 1 + recur(n - 1, x);
+        return x * 2;
+      }
+      export function run(n: number, x: number) {
+        return observe(recur(n, x), effects);
+      }`,
+    batches: [{ calls: ["[4,1]", '[3,"-4"]', "[1,5]", '[2,"abc"]', "[3,4]"], nativePrefix: 5 }],
+  },
+  {
     name: "local-addition", marker: "local-fallback=NumberAdd",
     source: `export function run(x: unknown, y: unknown) {
         return observe((x as number) + (y as number), (x as number) + 1,

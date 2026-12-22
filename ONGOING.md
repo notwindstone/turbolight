@@ -90,13 +90,38 @@ four-operation budget still costs one extra 12-byte box in a numeric
 multiplication chain. Keep the expansion bound. Investigate sharing
 cold code across distinct callers while preserving their frame states.
 
-**Next step** — Complete peer review, then start milestone 3. Check how
-deoptimization reasons survive image installation before selecting
-invocation-only exits. The Number guards identify each input at compile
-time. Native alternatives merge before executing the generic operation
-and do not record runtime miss attribution. Keep recovery attempts
-separate from the compile-time expansion budget. Preserve ordinary
-invalidation and coordinated caller recovery for ambiguous cases.
+**Milestone 3** — [Invocation-only deoptimization](ARCHITECTURE.md#invocation-only-deoptimization)
+is implemented and [measured](benchmarks/optimization/INVOCATION.md)
+against `e379cec` and the original baseline.
+
+- [x] Record direct numeric argument guards through lowering, selection
+  and assembly. Release builds now preserve their relocation IDs and
+  reasons. An old image with the same reason but no guard record retires
+  normally. Recovery is independent of the four-site expansion budget.
+- [x] Verify Ignition resume and TurboFan re-entry with a frame observer
+  in both profiles. Cover repeated misses, recursion, GC, exceptions,
+  shared callers, computed inputs, invalid records and independent loads.
+- [x] Gemini 4 Neon reviewed the implementation and its interaction with
+  private calls on 22 December 2026. The follow-up approved deferred
+  tiering decisions, coordination diagnostics, isolation of nested leaf
+  compilation and consistent oddball checks across static-root settings.
+- [x] Rebuild, type-check and pass seven build tests and the native
+  artifact check. Verify the patch at `085d36ab1dac` against the built
+  sources. All 1,601 differential cases agreed across Node 26.15.0,
+  Bun 1.4.5 and both profiles.
+- [x] Repeat the paired builds and runtime measurements after review.
+  At 512 helpers the image grew by 1.33%. The multiplication probe kept
+  the same 344 instruction bytes. The two guards added 31 metadata bytes.
+- [x] Pass all 333 compiler tests after extending dispatch coverage to
+  check both retained and retired helpers. After an interrupted combined
+  run, verified all 257 image tests and 76 other tests by name.
+
+**Next step** — Milestone 4 should address recurrent misses. After one
+unexpected string, the frozen loop's subsequent numeric calls fell from
+11.20 to 0.95 µs. A sustained stream of strings in the multiplication
+probe cost 1.14 µs per call compared with 0.11 µs in Ignition after
+retirement. Preserve recovery on a later return to numeric inputs.
+Track rising single-module image load costs separately from compilation.
 
 **Goal** — An unusual argument should affect that invocation. Preserve
 the native entry whenever its dependencies and recovery state permit.
@@ -119,7 +144,7 @@ effects already performed, pending exceptions and shared object identity.
    replay safety before extending to writes or virtual objects. Bound
    the number of alternatives and avoid nested copies. Check inlining
    on and off, live binding changes, aliasing and allocation behavior.
-3. [ ] **Invocation-only deoptimization.** When no cheap native join
+3. [x] **Invocation-only deoptimization.** When no cheap native join
    exists, use V8's unaffected-code path for positively identified
    input misses in installed AOT code. Verify that reason metadata
    survives deployment. Preserve frame materialization, coordinated

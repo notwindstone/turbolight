@@ -229,6 +229,7 @@ bool Run(Local<Context> context, int argc, char** argv, bool trace,
 
 int main(int argc, char** argv) {
   const bool trace = argc > 1 && std::string_view(argv[1]) == "--trace";
+  i::compiler::TurbolightAot::trace_deopt = trace;
   const int first = trace ? 2 : 1;
   if (argc <= first) {
     std::fprintf(stderr, "usage: tlrun [--trace] app.tli [JSON-array ...]\n");

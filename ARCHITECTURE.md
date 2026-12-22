@@ -93,7 +93,9 @@ The deployed runtime has no optimizing tier to rebuild a retired entry.
 The host can [recover locally](#local-fallback-for-binary-operations)
 from some addition and strict comparison misses and use
 [alternative native paths](#native-fallback-for-private-calls) for scalar
-calls and closed groups. Other guards can still retire the entry.
+calls and closed groups. A direct numeric argument miss can also
+[resume in Ignition for one invocation](#invocation-only-deoptimization).
+Other guards can still retire the entry.
 The [recovery milestones](ONGOING.md#native-recovery-in-four-milestones)
 describe how to extend coverage.
 
@@ -235,7 +237,7 @@ to the current bytecode offset and protect hint ordinals, handler and
 publication state. Only an exception can add a successor to the active
 handler during this second visit.
 
-The four-site [local recovery budget](#local-fallback-for-binary-operations)
+The four-site [code expansion budget](#local-fallback-for-binary-operations)
 also pays for each copied call and arithmetic operation. Each copied call
 allows up to 16 intervening loads or moves. The same loop, recursion,
 OSR and deferred-publication exclusions apply. Field paths, writebacks
@@ -247,6 +249,67 @@ input index checked by that site. These are compile-time diagnostics.
 There is no per-invocation miss counter or persistent record of the
 input that failed at runtime.
 The [measurements](benchmarks/optimization/REGIONS.md) cover both profiles.
+
+### Invocation-only deoptimization
+
+When a direct numeric argument fails a guard in an installed function,
+V8 can reconstruct the current invocation in Ignition and leave the
+same TurboFan code installed for the next call. The four-site limit
+above bounds duplicated code. It places no limit on the number of
+eligible exits or how often they can fire. There is no counter on hits
+or misses. [Repeated misses](benchmarks/optimization/INVOCATION.md)
+can therefore cost more than staying in Ignition.
+
+**Identify the guard.** For `x * y`, both checks can have the same
+bytecode offset, reason and frame state. During synchronous AOT emission,
+Turboshaft records a check only when its value is a direct parameter
+other than the receiver and the check has no feedback source. The check's
+deoptimization parameters carry its identity through lowering. Instruction
+selection associates it with a single eager exit for a non-inlined JS
+frame. Assembly assigns the final exit number after sorting. No generated
+instruction or runtime argument scan is needed on the successful path.
+
+**Preserve the reason.** Release builds normally omit most numeric
+deoptimization reasons. For each eligible exit, the assembler writes
+`DEOPT_REASON` and `DEOPT_ID` at the return PC. The image copies those
+relocation bytes unchanged. The emitter also appends a protected literal
+containing ordered records of exit number, zero-based argument index and
+expected reason. The installer checks the order, eager exit range, arity
+and reason and stores the records in trusted memory owned by that code.
+Bodies without eligible checks need no extra literal.
+
+**Decide at the exit.** The host and deployed runtime require active,
+unmarked TurboFan code, an eager non-OSR exit, and a single ordinary
+interpreter frame without throw or restart handling. The exit computed
+from the return address must match the installed relocation ID. A binary
+search finds the guard. Its reason must agree with the relocation and its
+original tagged argument must fail the corresponding Number or
+Number-or-Oddball test. Reading the incoming formal avoids confusing it
+with a reassigned interpreter register. No user coercion runs during
+classification. Missing records, intermediate values, map checks, range
+checks and ambiguous frame states retain V8's usual behavior.
+
+An eligible exit uses V8's `kUnaffected` path. V8 still materializes
+objects, restores the context and resumes at the existing bytecode
+continuation. [Coordinated deoptimization](#coordinated-deoptimization)
+takes precedence for suspended borrowers. A dependency invalidation,
+including one triggered by the resumed bytecode, can still retire the
+entry. The runtime never reinstalls code.
+
+**Observe the resume.** For `export function run(x: number, y: number)
+{ return x * y; }`, run the installed image with three argument lists.
+
+```sh
+scripts/run_image.sh --trace build/app.tli '[2,3]' '[2,"4"]' '[3,4]'
+```
+
+The results are `6`, `8` and `12`. The middle call reports
+`exit=1 input=1 reason="not a Number or Oddball" resume=ignition offset=2 recovery=invocation`.
+All three calls report `native=1`, which describes the entry after return.
+The [image tests](compiler/image.test.mjs) also call the host-only
+`Turbolight.callerTier` before and after a multiplication. The running
+frames are `turbofan/turbofan`, `turbofan/ignition`, then
+`turbofan/turbofan` on the same instance.
 
 ### JavaScript and complex TypeScript types
 
@@ -830,8 +893,9 @@ graph. Inlined frames share V8's translation and materialization table.
 Every ordinary JS call receives a GC-visible object before it can suspend.
 This object provides the shared identity for all physical frames.
 
-On an invalidating eager bailout, the runtime inspects the reconstructed
-frames and suspended callers from the same module. An object in a formal
+On an invalidating eager bailout or a candidate invocation-only exit,
+the runtime inspects the reconstructed frames and suspended callers from
+the same module. An object in a formal
 argument slot conservatively indicates a possible borrow. The runtime
 includes the caller and repeats the check for forwarding frames. It marks
 the affected code and V8 patches the suspended return addresses together
@@ -1600,7 +1664,8 @@ keep the interpreter entry. Treat native artifacts as trusted executable input.
 Native and interpreted functions can call each other. When a guard
 failure requires deoptimization, reconstruct interpreter frames, registers,
 virtual objects and the correct continuation without repeating effects.
-Retire the failed entry and remain in Ignition. No recompilation follows.
+An [identified input miss](#invocation-only-deoptimization) can leave the
+entry installed. Invalidated entries remain in Ignition. No recompilation follows.
 Dynamic eval, Function constructors and runtime-only imports use Ignition.
 An import may resolve to an already compiled module. Preserve scope,
 module initialization and exception semantics.
@@ -2273,7 +2338,12 @@ scripts/run_image.sh build-m1/app.tli '[1000,0.01]'
 Each JSON array specifies one call on the same instance. With no array,
 the runner calls the entry once without arguments. `--trace` writes timing,
 native tier, feedback-vector presence and a byte-for-byte comparison of the
-entry bytecode to stderr. Results go to stdout.
+entry bytecode to stderr. Results go to stdout. A deoptimization emits
+a separate line inside the call timer. `input=-1` means the runtime could
+not verify a direct argument miss. `recovery=invocation` keeps the entry
+at the point of resume, `coordinated` also deoptimizes affected callers,
+and `v8` follows the usual V8 decision. The entry can still be invalidated
+before the call returns. See [invocation-only deoptimization](#invocation-only-deoptimization).
 
 ```sh
 scripts/run_image.sh --trace build-m1/app.tli '[1000,0.01]' '["5",0.01]' '[10,0.25]'
@@ -2353,8 +2423,9 @@ batches for independent inputs that might deoptimize. Use a sequence to
 test state retained across calls. For example, `transitions` changes the
 array element representation and reads it again after fallback. The runner
 checks that the entry starts native and records whether its native code
-remains installed after each call. This trace only describes the entry.
-Each batch specifies how many initial calls must stay native with
+remains installed after each call. A call can resume in Ignition and
+leave that entry installed. Each batch specifies how many initial calls
+must preserve the entry with
 `nativePrefix`. A program can require a compiler diagnostic with `marker`.
 
 Add synchronous fixtures to [programs.mjs](compiler/differential/programs.mjs).

@@ -4,7 +4,8 @@ Each test has a TypeScript module and a Go program. Both calculate the same
 result. The programs use the data structures of each language. For example,
 the array test uses a `Float64Array` in TypeScript and a `[]float64` slice in Go.
 
-See the [current performance report](../../PERFORMANCE.md) and
+See the [current performance report](../../PERFORMANCE.md),
+[invocation-only deoptimization measurements](INVOCATION.md) and
 [historical milestone results](RESULTS.md) for measurements on Linux x64.
 
 ## Run the suite
@@ -128,7 +129,9 @@ The runner checks that each Turbolight build preserves the original JavaScript
 functions. The compiler can add private functions. The runner checks the private
 call diagnostics and the number of functions that TurboFan inlines.
 The initializer and entry must run in native code. The entry must retain
-its original bytecode and have no feedback vector.
+its original bytecode and have no feedback vector. The runner also rejects
+any reported deoptimization during a throughput sample. An entry or a
+helper can resume in Ignition while the entry still reports `native=1`.
 
 ### Comparing runtime revisions
 

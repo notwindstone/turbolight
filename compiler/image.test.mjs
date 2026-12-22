@@ -32,17 +32,17 @@ test("deploy a standalone image, reconstruct state and deopt into cached bytecod
   const exercise = `
     const native = arguments[0];
     const f = native ? Turbolight.loadImage(native) : app.makeMilestoneFixture(1);
-    function tier(expected) {
-      if (native && Turbolight.isOptimized(f.run) !== expected) throw Error("wrong tier");
+    function checkTier() {
+      if (native && !Turbolight.isOptimized(f.run)) throw Error("wrong tier");
     }
     if (native && !f.url.endsWith("relocated.tli")) throw Error("wrong module origin");
-    tier(true);
+    checkTier();
     print(f.outer.value, f.run(1000, 0.01), f.outer.value);
-    tier(true);
+    checkTier();
     print(f.run("5", 0.01), f.outer.value);
-    tier(false);
+    checkTier();
     print(f.run(10, 0.25), f.outer.value);
-    tier(false);
+    checkTier();
   `;
   const run = args => execFileSync(host, args, { cwd: dir, env: frozenEnv, encoding: "utf8" });
   const expected = run(["--jitless", "--module", "build/load.mjs", "-e", exercise]);
@@ -70,6 +70,11 @@ test("deploy a standalone image, reconstruct state and deopt into cached bytecod
   `, "--", image]).trim(), "10.999791120668457 1.25 true");
   assert.equal(execFileSync(path.join(root, "scripts/run_image.sh"), [image, "[10,0.01]"],
     { cwd: dir, encoding: "utf8" }).trim(), "10.999791120668457");
+  const trace = spawnSync(path.join(root, "scripts/run_image.sh"),
+    ["--trace", image, "[1000,0.01]", '["5",0.01]', "[10,0.25]"],
+    { cwd: dir, encoding: "utf8" });
+  assert.equal(trace.status, 0, trace.stderr);
+  checkInvocation(trace, 0, 3);
 
   const bytes = fs.readFileSync(image);
   fs.writeFileSync(image, gcImage);
@@ -136,16 +141,214 @@ function compileFixture(t, source, mode, names, options = [], filename = "test.t
   return { image, ir, run, diagnostics: build.stderr };
 }
 
-function checkNativeCalls(result, lines) {
+function checkInstalledCalls(result, lines) {
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, lines.join("\n") + "\n");
   assert.deepEqual([...result.stderr.matchAll(/^call_ns=\d+ native=([01]) feedback=0 unchanged=1$/gm)]
     .map(m => m[1]), lines.map(() => "1"), result.stderr);
 }
 
+function checkNativeCalls(result, lines) {
+  checkInstalledCalls(result, lines);
+  assert.doesNotMatch(result.stderr, /^deopt=.* function=run /m);
+}
+
+// A native post-call entry alone cannot distinguish local fallback from
+// an Ignition resume. Check the exit of the entry itself, independently
+// of any further deoptimizations in helpers called by the interpreter.
+function checkInvocation(result, input, calls) {
+  const events = [...result.stderr.matchAll(
+    /^deopt=deopt-eager function=run exit=\d+ input=(\d+) .*resume=ignition .*recovery=invocation$/gm)];
+  assert.deepEqual(events.map(m => Number(m[1])), [input], result.stderr);
+  assert.equal(result.stderr.match(/^call_ns=\d+ native=1 feedback=0 unchanged=1$/gm)?.length,
+    calls, result.stderr);
+}
+
+test("installed guard records must agree with the exit and the incoming argument", t => {
+  const { image, run } = compileFixture(t,
+    "export function run(x: number, y: number) { return x * y; }", "--module", "run");
+  const payload = fs.readFileSync(image).subarray(0, -32);
+  const entry = fs.readFileSync(path.join(path.dirname(image), "entry.aot"));
+  // Two protected literals. The bytecode is followed by two input guards.
+  // The pinned V8 reason codes are NotANumberOrOddball (39) and NotANumber (36).
+  const table = Buffer.from([2, 0, 0, 0, 1, 8, 2, 0, 0, 0, 0, 0, 39, 1, 0, 1, 0, 39]);
+  assert.ok(payload.includes(entry) && entry.includes(table));
+  const second = payload.indexOf(entry) + entry.indexOf(table) + 13;
+  function change(field, value) {
+    const data = Buffer.from(payload);
+    data[second + field] = value;
+    fs.writeFileSync(image, Buffer.concat([data, createHash("sha256").update(data).digest()]));
+    return run('[2,"4"]', "[3,4]");
+  }
+  for (const [field, value, error] of [
+    [0, 0, /Invalid input guard/], // Duplicate exit.
+    [0, 99, /Invalid deoptimization exit counts/],
+    [2, 2, /Invalid input guard/], // Past the last formal.
+    [4, 255, /Invalid input guard/],
+  ]) {
+    const result = change(field, value);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, error);
+  }
+  // In-range records can still be wrong. The relocation reason and
+  // original tagged argument are independent evidence at deoptimization.
+  for (const [field, value] of [[2, 0], [4, 36]]) {
+    const result = change(field, value);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "8\n12\n");
+    assert.match(result.stderr, /exit=1 input=-1 reason="not a Number or Oddball" .*recovery=v8/);
+    assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(m => m[1]),
+      ["0", "0"]);
+  }
+});
+
 for (const profile of [[], ["--compat"]]) {
   const mode = profile.length ? "compat" : "frozen";
   const options = ["--explain", ...profile];
+  test(`installed exits distinguish both operands and survive repeated misses (${mode})`, t => {
+    const { run } = compileFixture(t, `
+      export function run(x: number, y: number) { return x * y; }
+    `, "--module", "run", options);
+    const result = run("[2,3]", '[2,"4"]', '["5",3]', "[true,null]", "[]",
+                       ...Array(6).fill('[2,"6"]'), "[3,4]");
+    checkInstalledCalls(result, ["6", "8", "15", "0", "NaN", ...Array(6).fill("12"), "12"]);
+    const events = [...result.stderr.matchAll(
+      /^deopt=deopt-eager function=run exit=(\d+) input=(\d+) reason="not a Number or Oddball" resume=ignition offset=(\d+) recovery=invocation$/gm)];
+    assert.deepEqual(events.map(m => m[2]), ["1", "0", ...Array(6).fill("1")], result.stderr);
+    assert.notEqual(events[0][1], events[1][1]);
+    assert.equal(events[0][3], events[1][3]);
+    assert.equal(result.stderr.match(/^deopt=/gm).length, events.length);
+  });
+
+  test(`six distinct guards survive the expansion limit and extra arguments (${mode})`, t => {
+    const formals = Array.from({length: 17}, (_, i) => `x${i}: number`);
+    const { run } = compileFixture(t, `
+      export function run(${formals.join(", ")}) { return x16 * x0 - x1 * x2 - x3 * x4; }
+    `, "--module", "run", options);
+    const args = [...Array(17).fill(2), 3, 4];
+    const inputs = [16, 0, 1, 2, 3, 4];
+    const result = run(...inputs.map(i => JSON.stringify(args.with(i, "5"))), JSON.stringify(args));
+    checkInstalledCalls(result, ["2", "2", "-10", "-10", "-10", "-10", "-4"]);
+    const events = [...result.stderr.matchAll(/exit=(\d+) input=(\d+) .*recovery=invocation/g)];
+    assert.deepEqual(events.map(m => Number(m[2])), inputs, result.stderr);
+    assert.equal(new Set(events.map(m => m[1])).size, inputs.length);
+  });
+
+  test(`Ignition resumes after the prior effect and the next call enters TurboFan (${mode})`, t => {
+    const { image } = compileFixture(t, `
+      let calls = 0;
+      export function run(x: number, tier: () => string) {
+        const before = tier();
+        const id = ++calls;
+        const pair = {id};
+        const alias = pair;
+        try {
+          const value = x * 2;
+          return [before, tier(), id, value, pair === alias].join("/");
+        } catch (error) {
+          return [before, tier(), id, error === x, pair === alias].join("/");
+        } finally {
+          ++calls;
+        }
+      }
+    `, "--module", "run", options);
+    const env = profile.length ? process.env : frozenEnv;
+    enableGcForImage(image, env);
+    const output = execFileSync(host, [...flags, "--expose-gc", "-e", `
+      const a = Turbolight.loadImage(arguments[0]);
+      const b = Turbolight.loadImage(arguments[0]);
+      const tier = Turbolight.callerTier;
+      let effects = 0;
+      const bad = {valueOf() { ++effects; gc(); throw this; }};
+      print(a.run(2, tier));
+      gc();
+      print(a.run("4", tier));
+      print(a.run(3, tier));
+      print(a.run(bad, tier));
+      gc();
+      print(a.run(5, tier), effects);
+      print(b.run(7, tier));
+    `, "--", image], { env, encoding: "utf8" });
+    assert.equal(output, "turbofan/turbofan/1/4/true\nturbofan/ignition/3/8/true\n" +
+      "turbofan/turbofan/5/6/true\nturbofan/ignition/7/true/true\n" +
+      "turbofan/turbofan/9/10/true 1\nturbofan/turbofan/1/14/true\n");
+  });
+
+  test(`a numeric check on a computed value cannot claim an unrelated argument (${mode})`, t => {
+    const { run } = compileFixture(t, `
+      let count = 0;
+      export function run(x: number, y: number) {
+        const value = (++count, x + 1);
+        return [value * 2, count, typeof y].join("/");
+      }
+    `, "--module", "run", options);
+    const result = run("[3,4]", '["4","bad"]', "[5,6]");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "8/1/number\n82/2/string\n12/3/number\n");
+    assert.match(result.stderr, /deopt=deopt-eager function=run .*input=-1 .*recovery=v8/);
+    assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(m => m[1]),
+      ["1", "0", "0"], result.stderr);
+  });
+
+  test(`a store in resumed bytecode can still invalidate dependent entries (${mode})`, t => {
+    const { image, run } = compileFixture(t, `
+      let calls = 0;
+      export function run(x: number) {
+        const id = ++calls;
+        const pair = {id, x};
+        const alias = pair;
+        return [pair.x, pair === alias, x * 2, id].join("/");
+      }
+    `, "--module", "run", options);
+    const result = run("[2]", '["4"]', "[3]");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "2/true/4/1\n4/true/8/2\n3/true/6/3\n");
+    assert.match(result.stderr, /input=0 reason="not a Number" .*recovery=invocation/);
+    // Both installations depend on the same numeric field representation.
+    const output = execFileSync(host, [...flags, "-e", `
+      const a = Turbolight.loadImage(arguments[0]);
+      const b = Turbolight.loadImage(arguments[0]);
+      for (const x of [2, "4", 3])
+        print(a.run(x), Turbolight.isOptimized(a.run), Turbolight.isOptimized(b.run));
+      print(b.run(7));
+    `, "--", image], { env: profile.length ? process.env : frozenEnv, encoding: "utf8" });
+    assert.equal(output, "2/true/4/1 true true\n4/true/8/2 false false\n" +
+      "3/true/6/3 false false\n7/true/14/1\n");
+  });
+
+  test(`an uncaught coercion failure leaves the next invocation native (${mode})`, t => {
+    const { image } = compileFixture(t, `
+      let effects = 0;
+      export function run(x: number) {
+        const saved = x;
+        x = ++effects;
+        return saved * x;
+      }
+    `, "--module", "run", options);
+    const output = execFileSync(host, [...flags, "-e", `
+      const a = Turbolight.loadImage(arguments[0]);
+      let count = 0;
+      const bad = {valueOf() { ++count; throw this; }};
+      try { a.run(bad); } catch (e) { print(e === bad, count); }
+      print(Turbolight.isOptimized(a.run), a.run(4));
+    `, "--", image], { env: profile.length ? process.env : frozenEnv, encoding: "utf8" });
+    assert.equal(output, "true 1\ntrue 8\n");
+  });
+
+  test(`a recursive invocation resumes without retiring suspended scalar callers (${mode})`, t => {
+    const { run } = compileFixture(t, `
+      let visits = 0;
+      export function run(n: number, x: number): number {
+        ++visits;
+        if (n > 0) return run(n - 1, x) + 1;
+        return x * 2 + visits;
+      }
+    `, "--module", "run", [...options, "--no-inline"]);
+    const result = run("[2,1]", '[3,"4"]', "[1,5]");
+    checkInstalledCalls(result, ["7", "18", "20"]);
+    assert.equal(result.stderr.match(/input=1 .*recovery=invocation/g)?.length, 1, result.stderr);
+  });
+
   test(`local addition recovers without retiring the entry (${mode})`, t => {
     const scripts = [
       ["test.ts", "x: unknown", "(x as number)", true],
@@ -199,7 +402,7 @@ for (const profile of [[], ["--compat"]]) {
     const spill = run('[0,"b"]');
     assert.equal(spill.status, 0, spill.stderr);
     assert.equal(spill.stdout, "1/2/3/4/b5\n");
-    assert.match(spill.stderr, /call_ns=\d+ native=0 feedback=0 unchanged=1/);
+    checkInvocation(spill, 1, 1);
   });
 
   test(`local addition reuses evaluated operands and catches coercion once (${mode})`, t => {
@@ -338,8 +541,7 @@ for (const profile of [[], ["--compat"]]) {
     const result = run('["x",0]', '[0,"y"]', "[1,2]");
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, "x1/x2/x1/x3/1/2\n1/2/1/3/y1/4\n2/3/2/4/3/6\n");
-    assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(m => m[1]),
-      ["1", "0", "0"], result.stderr);
+    checkInvocation(result, 1, 3);
   });
 
   test(`private fallback preserves aliased arguments, throws and later effects (${mode})`, t => {
@@ -366,7 +568,7 @@ for (const profile of [[], ["--compat"]]) {
       ["LRvLRvv/LRvvf/0", "stop/LRvf/1", "LRvLRvv/LRvvf/2"]);
     const later = run('[false,"3"]');
     assert.equal(later.stdout, "LRvLRvv/LRvvf/2\n", later.stderr);
-    assert.match(later.stderr, /call_ns=\d+ native=0/);
+    checkInvocation(later, 1, 1);
   });
 
   for (const policy of [[], ["--no-inline"]]) {
@@ -420,7 +622,10 @@ for (const profile of [[], ["--compat"]]) {
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, inputs.map(input => reference.run(...JSON.parse(input)) + "\n").join(""));
     const tiers = [...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(m => m[1]);
-    assert.deepEqual(tiers, ["1", "1", "1", "1", "1", "1", "0", "0"], result.stderr);
+    // Frozen fusion fails on a computed element. In compat the direct
+    // input check in the scalar call is eligible for invocation recovery.
+    if (profile.length) checkInvocation(result, 0, inputs.length);
+    else assert.deepEqual(tiers, ["1", "1", "1", "1", "1", "1", "0", "0"], result.stderr);
   });
 
   test(`dead arithmetic still requires a proof before a private call (${mode})`, t => {
@@ -462,18 +667,21 @@ for (const profile of [[], ["--compat"]]) {
 
   for (const policy of ["--no-inline", "--unboxed-calls"]) {
     test(`private fallback allows independent helper deoptimization (${mode} ${policy})`, t => {
-      const { diagnostics, image } = compileFixture(t, `
+      const { diagnostics, image, run } = compileFixture(t, `
         export function times(x: number) { return x * 2; }
         export function run(x: number) { return times(x); }
       `, "--module", "run,times", ["--explain", ...profile, policy]);
       assert.match(diagnostics, /region-fallback=call function=run /);
+      const result = run("[1]", '["4"]', "[2]");
+      checkNativeCalls(result, ["2", "8", "4"]);
+      assert.match(result.stderr, /function=times .*input=0 .*recovery=invocation/);
       const output = execFileSync(host, [...flags, "-e", `
         const a = Turbolight.loadImage(arguments[0]);
         for (const x of [1, "4", 2, "5"]) {
           print(a.run(x), Turbolight.isOptimized(a.run), Turbolight.isOptimized(a.times));
         }
       `, "--", image], { env: profile.length ? process.env : frozenEnv, encoding: "utf8" });
-      assert.equal(output, "2 true true\n8 true false\n4 true false\n10 true false\n");
+      assert.equal(output, "2 true true\n8 true true\n4 true true\n10 true true\n");
     });
   }
 
@@ -490,12 +698,11 @@ for (const profile of [[], ["--compat"]]) {
     const result = run("[1.125,1.5]", '[2,"4"]', "[1,2]");
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, "8.54296875\n40.5\n10.125\n");
-    assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(m => m[1]),
-      ["1", "0", "0"], result.stderr);
+    checkInvocation(result, 1, 3);
     assert.equal(result.stderr.match(/^young_bytes=(\w+)$/m)?.[1], "24", result.stderr);
   });
 
-  test(`three calls and two additions share the recovery budget (${mode})`, t => {
+  test(`three calls and two additions share the expansion budget (${mode})`, t => {
     const { diagnostics, run } = compileFixture(t, `
       export function inc(x: number) { return x + 1; }
       export function run(x: number, y: number, z: number) { return inc(x) + inc(y) + inc(z); }
@@ -680,20 +887,27 @@ test("over-budget paths and unguarded dead property reads keep the JS call", t =
   assert.equal(result.stdout, "509\n", result.stderr);
 });
 
-test("a relocated dispatch handle follows the helper through deoptimization", t => {
-  const { image } = compileFixture(t, `
-    export function make() {
-      function twice(n: number) { return n * 2; }
-      function run(n: number) { return twice(n) + 1; }
-      return { run, twice };
-    }`, "make", "run,twice");
-  const output = execFileSync(host, [...flags, "-e", `
-    const f = Turbolight.loadImage(arguments[0]);
-    for (const n of [4, "5", 8])
-      print(f.run(n), Turbolight.isOptimized(f.run), Turbolight.isOptimized(f.twice));
-  `, "--", image], { env: frozenEnv, encoding: "utf8" });
-  assert.equal(output, "9 true true\n11 true false\n17 true false\n");
-});
+for (const [operand, expected] of [
+  ["n", "9 true true\n11 true true\n17 true true\n"],
+  // The multiplication checks a computed string. Retirement must redirect
+  // the caller's relocated dispatch handle to the interpreted helper.
+  ["(n + 0)", "9 true true\n101 true false\n17 true false\n"],
+]) {
+  test(`a relocated dispatch handle follows the helper after a miss on ${operand}`, t => {
+    const { image } = compileFixture(t, `
+      export function make() {
+        function twice(n: number) { return ${operand} * 2; }
+        function run(n: number) { return twice(n) + 1; }
+        return { run, twice };
+      }`, "make", "run,twice");
+    const output = execFileSync(host, [...flags, "-e", `
+      const f = Turbolight.loadImage(arguments[0]);
+      for (const n of [4, "5", 8])
+        print(f.run(n), Turbolight.isOptimized(f.run), Turbolight.isOptimized(f.twice));
+    `, "--", image], { env: frozenEnv, encoding: "utf8" });
+    assert.equal(output, expected);
+  });
+}
 
 test("native module initializer and reachable exports share live state", t => {
   const { run, ir, image } = compileFixture(t, `
@@ -788,7 +1002,7 @@ test("the image writer rejects duplicate entries and mismatched initializers", (
     /function table/);
 });
 
-function enableGcForImage(image) {
+function enableGcForImage(image, env = frozenEnv) {
   // Change only the bytecode cache for the GC-enabled host. Retain the
   // original native bodies, positions and linked module recipe.
   const bytes = fs.readFileSync(image);
@@ -797,7 +1011,7 @@ function enableGcForImage(image) {
   const cache = image + ".cache";
   execFileSync(host, [...flags, "--expose-gc", "-e",
     "writeFile(arguments[1], Turbolight.cacheModule(read(arguments[0])))",
-    "--", path.join(path.dirname(image), "module.mjs"), cache], { env: frozenEnv });
+    "--", path.join(path.dirname(image), "module.mjs"), cache], { env });
   const replacement = fs.readFileSync(cache);
   const length = Buffer.alloc(4);
   length.writeUInt32LE(replacement.length);
@@ -882,8 +1096,7 @@ test("frozen profile applies before initialization, including eval and Function"
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "4\n3\n5\n");
   assert.match(result.stderr, /intrinsics=frozen freeze_us=0\b/);
-  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d) feedback=0 unchanged=1/g)]
-    .map(m => m[1]), ["1", "0", "0"]);
+  checkInvocation(result, 0, 3);
 
   // A recomputed envelope digest cannot silently downgrade the native contract.
   const data = fs.readFileSync(image).subarray(0, -32);
@@ -980,7 +1193,7 @@ test("non-inlined scalar calls preserve field order, original entry and deopt st
   assert.equal(result.stdout, "31\n42\n53\n");
   assert.match(result.stderr, /inlinees=0/);
   assert.match(result.stderr, /call_ns=\d+ native=1 feedback=0 unchanged=1/);
-  assert.match(result.stderr, /call_ns=\d+ native=0 feedback=0 unchanged=1/);
+  checkInvocation(result, 0, 3);
   const original = execFileSync(host, [...flags, "-e",
     "print(Turbolight.loadImage(arguments[0]).score({x: 2, y: 1}))", "--", image],
     { encoding: "utf8", env: frozenEnv });
@@ -1092,7 +1305,14 @@ for (const abi of ["tagged", "unboxed", "pair-return", "wide", "wide-pruned", "n
     assert.equal(result.stdout, dirName === "paths" ? "2.2360744985912495\n45.87803732933936\n"
       : dirName === "wide" ? "1999.9112475823833\n84.99695005299954\n"
       : "999.9566452385321\n44.997754044839584\n");
-    assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
+    if (abi === "pair-return") {
+      // Storing the string into step's result generalizes the field
+      // representation and invalidates the dependent native caller.
+      assert.match(result.stderr, /function=step .*input=1 .*recovery=invocation/);
+      assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
+    } else {
+      checkInvocation(result, 1, 2);
+    }
   });
 }
 
@@ -1223,7 +1443,7 @@ test("pair returns reconstruct both fields at a later deopt without replaying ef
   const result = run("[2,5,3,101]", '[4,7,"s","101"]', "[3,6,2,101]");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "908\n1505s1\n1209\n");
-  assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
+  checkInvocation(result, 3, 3);
 });
 
 test("escaping pair results keep identity, order, freshness and mutable fields", t => {
@@ -1450,7 +1670,7 @@ test("a mixed literal passes only the two fields read by the numeric consumer", 
   const result = run("[9]", '["7"]');
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "11\n72\n");
-  assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
+  checkInvocation(result, 0, 2);
 });
 
 test("single tagged results forward references without a numeric conversion", t => {
@@ -1541,7 +1761,7 @@ test("pruned private results preserve argument effects, guards and public fields
   const result = run("[2]", '["5"]');
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "5\n6\n");
-  assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
+  checkInvocation(result, 0, 2);
   assert.equal(execFileSync(host, [...flags, "-e", `
     print(JSON.stringify(Turbolight.loadImage(arguments[0]).pack(4, "name", 3)));
   `, "--", image], { env: frozenEnv, encoding: "utf8" }), '{"extra":28,"tag":"name","value":4}\n');
@@ -1698,7 +1918,7 @@ test("mutation returns the original alias and later deopt sees the final stores"
   const result = run("[3,2,1,2]", '[4,3,"x","2"]');
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "true,6,10,2\ntrue,8,21,x1\n");
-  assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
+  checkInvocation(result, 3, 2);
 });
 
 test("paths that converge on the same field resume the original ordered writes", t => {
@@ -1892,6 +2112,7 @@ test("separate native borrowers and their owner deopt together without replay", 
   const result = run("[2,true]", '["3",true]', "[4,true]");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "2,8,true\n4,10,true\n6,12,true\n");
+  assert.match(result.stderr, /function=leaf .*input=1 .*recovery=coordinated/);
   assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
   const output = execFileSync(host, [...flags, "-e", `
     const a = Turbolight.loadImage(arguments[0]);
@@ -1925,30 +2146,38 @@ test("a guard after publication resumes with the published identity", t => {
     const result = run(arg);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, expected + "\n");
-    assert.match(result.stderr, /native=0 feedback=0 unchanged=1/);
+    checkInvocation(result, 0, 1);
   }
 });
 
-test("an exception after coordinated deopt reaches the original catch once", t => {
-  const { run } = compileFixture(t, `
-    type P = {x:number};
-    let count = 0;
-    export function fail(p: P, n: number) {
-      count++;
-      p.x += n * 2;
-      throw p;
-    }
-    export function relay(p: P, n: number) { fail(p, n); }
-    export function run(n: number) {
-      const p = {x: 4};
-      try { relay(p, n); } catch (e) { return count + "," + (p === e) + "," + p.x; }
-      return "unreachable";
-    }
-  `, "--module", "run", ["--no-inline"]);
-  const result = run('["3"]', "[4]");
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, "1,true,10\n2,true,12\n");
-});
+for (const [operand, input, expected] of [
+  ["n", 1, "1,true,10\n2,true,12\n"],
+  ["(n + 1)", -1, "1,true,66\n2,true,14\n"],
+]) {
+  test(`an exception after coordinated deopt of ${operand} reaches the original catch once`, t => {
+    const { run } = compileFixture(t, `
+      type P = {x:number};
+      let count = 0;
+      export function fail(p: P, n: number) {
+        count++;
+        p.x += ${operand} * 2;
+        throw p;
+      }
+      export function relay(p: P, n: number) { fail(p, n); }
+      export function run(n: number) {
+        const p = {x: 4};
+        try { relay(p, n); } catch (e) { return count + "," + (p === e) + "," + p.x; }
+        return "unreachable";
+      }
+    `, "--module", "run", ["--no-inline"]);
+    const result = run('["3"]', "[4]");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, expected);
+    assert.match(result.stderr, new RegExp(`function=fail .*input=${input} .*recovery=coordinated`));
+    assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(m => m[1]),
+      ["0", "0"]);
+  });
+}
 
 test("zero, one or two publications allocate zero, one or one young objects", t => {
   const { run } = compileFixture(t, `
@@ -2135,9 +2364,8 @@ for (const profile of [[], ["--compat"]]) {
     const result = run("[4,4,1]", "[0,0,1]", '[4,4,"2"]', "[4,4,1]");
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, "7\n2\n18\n10\n");
-    assert.equal(result.stderr.match(/buffers=1 restarts=0/g)?.length, 3);
-    assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(match => match[1]),
-      ["1", "1", "0", "0"]);
+    assert.equal(result.stderr.match(/buffers=1 restarts=0/g)?.length, 4);
+    checkInvocation(result, 2, 4);
   });
 }
 

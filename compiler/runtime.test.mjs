@@ -30,7 +30,7 @@ test("runtime link excludes compiler implementations and the d8 shell", () => {
   for (const name of forbidden) assert.ok(!linkMap.includes(name), name);
 });
 
-test("relocated runtime handles dynamic JS, native entry and sustained fallback", t => {
+test("relocated runtime handles dynamic JS, an input miss and sustained native re-entry", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-runtime-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, "fixture.ts");
@@ -70,7 +70,8 @@ test("relocated runtime handles dynamic JS, native entry and sustained fallback"
   assert.equal(result.stderr.match(/array_buffer_before=\d+ array_buffer_after=\d+/g)?.length, calls.length);
   const states = Array.from(result.stderr.matchAll(
     /call_ns=\d+ native=(\d) feedback=0 unchanged=1/g), m => m[1]);
-  assert.deepEqual(states, ["1", "0", "0", "0"]);
+  assert.match(result.stderr, /input=0 .*resume=ignition .*recovery=invocation/);
+  assert.deepEqual(states, ["1", "1", "1", "1"]);
   const badArgs = run("app.tli", "{}");
   assert.equal(badArgs.status, 1);
   assert.match(badArgs.stderr, /JSON array/);
