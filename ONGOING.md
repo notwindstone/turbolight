@@ -116,6 +116,20 @@ against `e379cec` and the original baseline.
   check both retained and retired helpers. After an interrupted combined
   run, verified all 257 image tests and 76 other tests by name.
 
+**Before extending recovery** — Reuse the [M3 frame probe](ARCHITECTURE.md#invocation-only-deoptimization)
+to test how we distinguish a retained entry from native execution. In the
+[multiplication probe](benchmarks/optimization/INVOCATION.md#evidence-from-installed-images),
+all three calls report `native=1` even though the middle call resumes in
+Ignition. The image tests already distinguish these events. The differential
+runner checks entry retention. Keep that contract for tests that only need it.
+
+- [ ] Give recovery fixtures a shared way to assert per-call execution and
+  post-call entry state separately. Use the same installed release image for
+  hit, miss and hit again in both profiles. Show that a claim of uninterrupted
+  native execution fails on the middle call even though retention passes.
+  Verify helper exits separately. Require positive evidence for M4's generic
+  path so repeated Ignition resumes cannot masquerade as successful adaptation.
+
 **Next step** — Milestone 4 should address recurrent misses. After one
 unexpected string, the frozen loop's subsequent numeric calls fell from
 11.20 to 0.95 µs. A sustained stream of strings in the multiplication
