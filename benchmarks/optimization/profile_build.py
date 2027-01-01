@@ -9,12 +9,11 @@ from time import perf_counter
 
 from build_times import rotated, sizes
 from comparison import describe
+from diagnostic_schema import BUILD_PHASES, FRONTEND_PHASES, SCHEMA, checked_events
 from measurements import Inputs, checkpoint, sha256, write_report_file
 from run import BUN, DRIVER, HERE, HOST, NODE, RUNNER, execute, native_timings
 
 SHAPES = ("same", "distinct")
-BUILD_PHASES = ("frontend", "sites", "cacheProcess", "nativeProcess", "package")
-FRONTEND_PHASES = ("program", "check", "emit", "symbols", "types", "typeNames")
 
 
 def fixture(shape, calls, fixed):
@@ -31,8 +30,9 @@ def fixture(shape, calls, fixed):
 
 def checked_diagnostics(report, fixed):
     # The native body count includes the entry and the module initializer.
-    if (report.get("version") != 1 or report["modules"] != 1 or report["native"]["bodies"] != fixed + 2
-            or any(event["kind"] == "inline" for event in report["events"])):
+    events = checked_events(report)
+    if (report["modules"] != 1 or report["native"]["bodies"] != fixed + 2
+            or any(event["kind"] == "inline" for event in events)):
         raise ValueError("Expected single-module diagnostics for all exports without inlining")
     phases = report["phases"]
     ts = report["typescript"]
@@ -93,9 +93,9 @@ def write_report(path, fixed, groups):
             lines.append(f"| {shape} | {n} | " + " | ".join(describe(column) for column in columns) + " |")
         lines.append("")
 
-    table("Build time in ms", ("Total", "Outside hosts", "Frontend", "Sites", "Cache", "Native", "Package"),
+    table("Build time in ms", ("Total", "Outside hosts", *SCHEMA["buildPhases"].values()),
           lambda r: [r["total_ms"], r["outside_hosts_ms"], *(r["phases"][k]["ms"] for k in BUILD_PHASES)])
-    table("Frontend time in ms", ("Program", "Check", "Emit", "Symbols", "Types", "Type names"),
+    table("Frontend time in ms", SCHEMA["frontendPhases"].values(),
           lambda r: [r["phases"][k]["ms"] for k in FRONTEND_PHASES])
     table("Checker queries", ("Symbol calls", "Symbol items", "Type calls", "Type items", "Type name calls"),
           lambda r: [r["phases"][k][field] for k in ("symbols", "types") for field in ("calls", "items")]
@@ -143,7 +143,8 @@ def main():
     if max(args.helpers) > 4095:
         parser.error("The host supports at most 4095 helpers plus the entry")
     inputs = Inputs()
-    for path in (HERE / "profile_build.py", HERE / "build_times.py", HERE / "run.py", NODE, BUN):
+    for path in (HERE / "profile_build.py", HERE / "diagnostic_schema.py", HERE / "build_times.py",
+                 HERE / "run.py", NODE, BUN):
         inputs.file(path)
     inputs.frontend(DRIVER)
     versions = dict(revision=execute("git", "rev-parse", "HEAD").stdout.strip(),

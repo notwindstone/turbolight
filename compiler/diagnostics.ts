@@ -1,35 +1,28 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { TimingAccumulators } from "typescript/sync";
+import schema from "./diagnostic-schema.json" with { type: "json" };
 
-const fields = {
-  "decoded-module": ["module"],
-  "indexed-exports": ["module", "slots"],
-  "bound-function": ["script", "id"],
-  binding: ["root", "caller", "operand", "module", "slot", "start", "end", "predictions"],
-  inline: ["root", "owner", "module", "id"],
-  emission: ["id", "bindNs", "optimizeNs", "serializeNs"],
-} as const;
-
-type Kind = keyof typeof fields;
+type Kind = keyof typeof schema.events;
 type EngineEvent = {
-  [K in Kind]: { kind: K } & Record<(typeof fields)[K][number], number>
+  [K in Kind]: { kind: K } & Record<keyof (typeof schema.events)[K], number>
 }[Kind];
 
 export function parseEvents(text: string): EngineEvent[] {
+  const fields = new Map(Object.entries(schema.events).map(([kind, spec]) => [kind, Object.entries(spec)]));
   return text.trimEnd().split("\n").map((line, i) => {
     const event = JSON.parse(line);
-    if (typeof event?.kind !== "string" || !Object.hasOwn(fields, event.kind) ||
-        !fields[event.kind as Kind].every(key => Number.isSafeInteger(event[key]) &&
-          (!key.endsWith("Ns") || event[key] >= 0))) {
+    const spec = fields.get(event?.kind);
+    if (!spec || Object.keys(event).length !== spec.length + 1 ||
+        !spec.every(([key, type]) => Number.isSafeInteger(event[key]) &&
+          (type === "int" || (type === "uint" && event[key] >= 0)))) {
       throw new Error(`Invalid compiler diagnostic at line ${i + 1}`);
     }
     return event as EngineEvent;
   });
 }
 
-type Phase = "frontend" | "program" | "check" | "emit" | "symbols" | "types" | "typeNames" |
-  "sites" | "cacheProcess" | "nativeProcess" | "package";
+type Phase = keyof typeof schema.buildPhases | keyof typeof schema.frontendPhases;
 
 // Timings are inclusive. Repeated queries and per-module phases accumulate
 // in the same build. A disabled build never reads the clock.
@@ -69,7 +62,7 @@ export class Diagnostics {
       totals.serializeMs += event.serializeNs / 1e6;
     }
     if (totals.bodies !== bodies) throw new Error("Incomplete compiler emission diagnostics");
-    const report = { version: 1, modules, elapsedMs, phases: this.phases,
+    const report = { version: schema.version, modules, elapsedMs, phases: this.phases,
       typescript: this.typescript, reusedUpdates: this.reusedUpdates, native: totals, events };
     fs.writeFileSync(path.join(path.dirname(this.eventPath), "diagnostics.json"), JSON.stringify(report) + "\n");
     fs.unlinkSync(this.eventPath);

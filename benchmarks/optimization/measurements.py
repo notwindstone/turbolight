@@ -87,7 +87,7 @@ class Inputs:
         self.file(driver)
         for path in sorted(driver.parent.iterdir()):
             if (path.suffix in (".ts", ".js", ".mjs") and not path.name.endswith(".test.mjs")
-                    or path.name in ("package.json", "tsconfig.json", "bun.lock")):
+                    or path.name in ("package.json", "tsconfig.json", "bun.lock", "diagnostic-schema.json")):
                 self.file(path)
         self.dependencies(driver.parent / "node_modules")
 

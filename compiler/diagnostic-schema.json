@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "buildPhases": {
+    "frontend": "Frontend",
+    "sites": "Sites",
+    "cacheProcess": "Cache",
+    "nativeProcess": "Native",
+    "package": "Package"
+  },
+  "frontendPhases": {
+    "program": "Program",
+    "check": "Check",
+    "emit": "Emit",
+    "symbols": "Symbols",
+    "types": "Types",
+    "typeNames": "Type names"
+  },
+  "events": {
+    "decoded-module": { "module": "uint" },
+    "indexed-exports": { "module": "uint", "slots": "uint" },
+    "bound-function": { "script": "int", "id": "int" },
+    "binding": {
+      "root": "uint",
+      "caller": "uint",
+      "operand": "int",
+      "module": "uint",
+      "slot": "uint",
+      "start": "int",
+      "end": "int",
+      "predictions": "uint"
+    },
+    "inline": { "root": "uint", "owner": "int", "module": "uint", "id": "int" },
+    "emission": { "id": "int", "bindNs": "uint", "optimizeNs": "uint", "serializeNs": "uint" }
+  }
+}

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { hostEnvironment, parseCli } from "./compile.ts";
+import schema from "./diagnostic-schema.json" with { type: "json" };
 import { parseEvents } from "./diagnostics.ts";
 import { compileFixture } from "./test-support.mjs";
 
@@ -22,10 +23,32 @@ test("host configuration isolates inherited options and optimizer inputs", () =>
 test("malformed engine diagnostics cannot silently become missing work", () => {
   for (const value of [null, { kind: "constructor" }, { kind: "unknown" },
     { kind: "decoded-module" }, { kind: "bound-function", id: "1", script: 7 },
+    { kind: "decoded-module", module: -1 }, { kind: "decoded-module", module: true },
+    { kind: "decoded-module", module: 2 ** 53 }, { kind: "decoded-module", module: 0, extra: 1 },
     { kind: "emission", id: 2, bindNs: -1, optimizeNs: 100, serializeNs: 20 }]) {
     assert.throws(() => parseEvents(JSON.stringify(value)), /Invalid compiler diagnostic/);
   }
   assert.throws(() => parseEvents('{"kind":"binding"'), SyntaxError);
+});
+
+test("the host emits every event in the shared diagnostic schema", t => {
+  // Named callbacks trigger export indexing, direct calls exercise inlining.
+  const { image } = compileFixture(t, `
+    export function predicted(x: number) { return x + 2; }
+    export function other(x: number) { return x * 5; }
+    export function apply(x: number, cb: (n: number) => number) { return cb(x); }
+    export function run(x: number, change: boolean) {
+      apply(x, predicted);
+      return other(apply(x, change ? other : predicted));
+    }`, "--module", "run", ["--diagnostics", "--no-scalar-calls"]);
+  const report = JSON.parse(fs.readFileSync(path.join(path.dirname(image), "diagnostics.json")));
+  assert.equal(report.version, schema.version);
+  assert.deepEqual(new Set(Object.keys(report.phases)),
+    new Set([...Object.keys(schema.buildPhases), ...Object.keys(schema.frontendPhases)]));
+  assert.deepEqual(new Set(report.events.map(event => event.kind)), new Set(Object.keys(schema.events)));
+  for (const { kind, ...fields } of report.events) {
+    assert.deepEqual(Object.keys(fields).sort(), Object.keys(schema.events[kind]).sort(), kind);
+  }
 });
 
 test("diagnostics are opt-in and separate from the image and explanation", t => {

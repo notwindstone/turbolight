@@ -60,9 +60,23 @@ remain outside these per-body timers. `bodies` includes module initializers.
 The [driver](../compiler/compile.ts) gives only the optimizing host a fresh
 event file. The host appends newline-delimited numeric records across
 synchronous emissions. The [reader](../compiler/diagnostics.ts) checks
-event kinds, numeric fields and the expected body count before publishing
+event kinds, exact field sets and the expected body count before publishing
 the report and removing the temporary file. A host predating this protocol
 can still compile without `--diagnostics`.
+
+The [shared schema](../compiler/diagnostic-schema.json) defines the report
+version, phase names and event fields. Each event carries a string `kind`
+and the listed integer fields. Both `int` and `uint` must fit the JavaScript
+safe integer range. A `uint` must also be nonnegative. TypeScript derives
+its event and phase types from these definitions. The [Python reader](../benchmarks/optimization/diagnostic_schema.py)
+checks structured events before the scaling and profile tools count them.
+The profile tables use the schema's phase labels in declaration order.
+
+When changing `v8/src/compiler/turbolight-diagnostics.h`, update the schema
+alongside the writer. Run `./tl verify --test diagnostics` to build the host
+and [exercise every declared kind and phase](../compiler/diagnostics.test.mjs).
+The test compiles direct calls and named callbacks to cover both inlining
+and export indexing. The C++ writer needs no schema file at runtime.
 
 | Event kind | Interpretation |
 | --- | --- |

@@ -32,7 +32,8 @@ class ProfileBuild(unittest.TestCase):
 
     def test_incomplete_or_inlined_profiles_are_rejected(self):
         self.assertEqual(checked_diagnostics(report(), 4)["native"]["bodies"], 6)
-        for key, value in (("modules", 2), ("events", [{"kind": "inline"}]), ("version", 0)):
+        inline = dict(kind="inline", root=0, owner=1, module=0, id=2)
+        for key, value in (("modules", 2), ("events", [inline]), ("version", 0)):
             with self.assertRaises(ValueError):
                 checked_diagnostics({**report(), key: value}, 4)
         with self.assertRaises(ValueError):
