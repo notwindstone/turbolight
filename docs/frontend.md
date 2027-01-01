@@ -138,6 +138,7 @@ identity check against the actual linked cell.
 | Lifetime | Data |
 | --- | --- |
 | Batch | `TurbolightBytecode` holds verified operations, feedback slots, literal layouts, signed loads and frame eligibility. These records contain no V8 handles. |
+| Frozen batch | Persistent handles root the native context and its resolved intrinsics across emissions. Each emission verifies isolate and context identity. |
 | One emission | `TurbolightFunction` pairs those facts with rooted closures, binding identities and the caller's private signature. |
 | One graph | `TurbolightSites` indexes those functions and owns graph nodes, maps, expansion budgets and backend labels. |
 

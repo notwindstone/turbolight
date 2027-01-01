@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { hostEnvironment, parseCli } from "./compile.ts";
 import schema from "./diagnostic-schema.json" with { type: "json" };
 import { parseEvents } from "./diagnostics.ts";
-import { compileFixture } from "./test-support.mjs";
+import { nativeFlags } from "./flags.ts";
+import { encodeSites } from "./sites.ts";
+import { compileFixture, host } from "./test-support.mjs";
 
 test("host configuration isolates inherited options and optimizer inputs", () => {
   const inherited = { TURBOLIGHT_HINTS_FILE: "stale", TURBOLIGHT_SITES_FILE: "stale",
@@ -80,6 +84,28 @@ test("diagnostics are opt-in and separate from the image and explanation", t => 
     const sum = events.filter(e => e.kind === "emission").reduce((n, e) => n + e[key + "Ns"] / 1e6, 0);
     assert.equal(native[key + "Ms"], sum);
   }
+});
+
+test("frozen intrinsic bindings survive GC between native emissions", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-frozen-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = "export function first(x) { return Math.abs(x); }\n" +
+    "export function second(x) { return Math.sqrt(x); }";
+  const sites = path.join(dir, "module.sites");
+  fs.writeFileSync(sites, encodeSites(source, []));
+  const config = parseCli(["--explain", "module.mjs", "--module", "first,second", "[]", dir]);
+  // The host reads each export name immediately before emitting that body.
+  // Trigger a full GC after the first emission's handle scope has closed.
+  const result = spawnSync(host, [...nativeFlags, "--expose-gc", "-e", `
+    const names = ["first", "second"];
+    let collected = false;
+    Object.defineProperty(names, 1, { get() { gc(); collected = true; return "second"; } });
+    const app = Turbolight.cacheModule(arguments[0], "out", true, names);
+    print(collected, Turbolight.isOptimized(app.second), app.second(16));
+  `, "--", source], { cwd: dir, env: hostEnvironment(config, process.env, sites), encoding: "utf8" });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stderr, /frozen-call=Math\.sqrt function=second /);
+  assert.equal(result.stdout, "true true 4\n");
 });
 
 test("factory sessions append every emission to one report", t => {

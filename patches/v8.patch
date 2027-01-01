@@ -4570,10 +4570,10 @@ index 00000000..be030ad8
 +}  // namespace v8::internal::compiler
 diff --git a/src/compiler/turbolight-binding.h b/src/compiler/turbolight-binding.h
 new file mode 100644
-index 00000000..fb620f2d
+index 00000000..94cc3374
 --- /dev/null
 +++ b/src/compiler/turbolight-binding.h
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,70 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_BINDING_H_
 +#define V8_COMPILER_TURBOLIGHT_BINDING_H_
 +
@@ -4586,6 +4586,7 @@ index 00000000..fb620f2d
 +
 +#include "src/compiler/turbolight-diagnostics.h"
 +#include "src/compiler/turbolight-hints.h"
++#include "src/handles/persistent-handles.h"
 +
 +namespace v8::internal::compiler {
 +
@@ -4627,6 +4628,11 @@ index 00000000..fb620f2d
 +                   size_t module);
 +
 +  TurbolightDiagnostics diagnostics_;
++  // Only frozen realm constants survive per-emission HandleScopes. The
++  // isolate traces these roots until the synchronous batch is destroyed.
++  std::optional<PersistentHandles> frozen_roots_;
++  Handle<NativeContext> frozen_context_;
++  std::vector<TurbolightSites::Intrinsic> intrinsics_;
 +  std::vector<std::string> paths_;
 +  std::unordered_map<int, SiteTable> tables_;  // Script ID, never source text.
 +  // Hoisted exports of unevaluated linked modules. Always validate the
@@ -7101,10 +7107,10 @@ index 00000000..fe93f9cc
 +#endif
 diff --git a/src/compiler/turbolight-emit.cc b/src/compiler/turbolight-emit.cc
 new file mode 100644
-index 00000000..18e39efc
+index 00000000..09539e9a
 --- /dev/null
 +++ b/src/compiler/turbolight-emit.cc
-@@ -0,0 +1,1156 @@
+@@ -0,0 +1,1211 @@
 +#include "src/compiler/turbolight-aot.h"
 +#include "src/compiler/turbolight-options.h"
 +
@@ -7284,6 +7290,15 @@ index 00000000..18e39efc
 +  return false;
 +}
 +
++void WriteExportRef(const TurbolightProgram* graph, uint32_t module,
++                    uint32_t slot, Tagged<SharedFunctionInfo> shared,
++                    BinaryWriter* w) {
++  if (graph) w->WriteU32(module);
++  w->WriteU32(slot);
++  w->WriteI32(shared->StartPosition());
++  w->WriteI32(shared->EndPosition());
++}
++
 +// A module binding is mutable. Resolve the linked declaration before
 +// evaluation and guard the live callee identity at the call site.
 +bool WriteExport(const TurbolightProgram* graph, Handle<JSFunction> owner,
@@ -7311,13 +7326,47 @@ index 00000000..18e39efc
 +        (!expected.is_null() && value != expected)) continue;
 +    auto context = Cast<JSFunction>(value)->context();
 +    if (!context->IsModuleContext() || context->module() != module) continue;
-+    if (graph) w->WriteU32(module_id);
-+    w->WriteU32(i);
-+    w->WriteI32(shared->StartPosition());
-+    w->WriteI32(shared->EndPosition());
++    WriteExportRef(graph, module_id, i, shared, w);
 +    return true;
 +  }
 +  return false;
++}
++
++// The binder has already indexed hoisted declarations. Recheck the live
++// cell by identity before using its slot. Only unevaluated modules have
++// exclusively hoisted functions, so other references still go through the
++// full search for captures, class methods and evaluated exports.
++bool TryWriteBoundExport(const TurbolightSites& sites,
++                         const TurbolightProgram* graph, Tagged<Object> obj,
++                         BinaryWriter* w) {
++  if (!sites.bytecode || !sites.owner_function->context()->IsModuleContext())
++    return false;
++  bool cell = IsCell(obj);
++  auto value = cell ? Cast<Cell>(obj)->value() : obj;
++  if (!IsJSFunction(value)) return false;
++  auto target = Cast<JSFunction>(value);
++  auto* candidate = sites.ForFunction(target->shared());
++  if (!candidate || !candidate->declaration || candidate->target.is_null() ||
++      *candidate->target != target) return false;
++  const auto& ref = *candidate->declaration;
++  auto module = target->context()->module();
++  auto local = sites.owner_function->context()->module();
++  if (module->status() != Module::kLinked ||
++      ((cell || !graph) && module != local)) return false;
++  auto exports = module->regular_exports();
++  if (ref.slot >= exports->length().value()) return false;
++  auto slot = exports->get(ref.slot);
++  if (!IsCell(slot) || Cast<Cell>(slot)->value() != target) return false;
++  if (cell) {
++    if (slot != obj) return false;
++    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kModuleCell));
++    w->WriteU32(ref.slot);
++  } else {
++    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kExportFunction));
++    WriteExportRef(graph, static_cast<uint32_t>(ref.module), ref.slot,
++                   target->shared(), w);
++  }
++  return true;
 +}
 +
 +bool ValidateNativeOwners(Handle<JSFunction> function,
@@ -7485,6 +7534,7 @@ index 00000000..18e39efc
 +    w->WriteU8(static_cast<uint8_t>(ObjectRefKind::kInitialMap));
 +    return true;
 +  }
++  if (TryWriteBoundExport(sites, graph, obj, w)) return true;
 +  if (IsFeedbackCell(obj)) {
 +    if (function->has_feedback_vector()) {
 +      auto cells = function->feedback_vector()->closure_feedback_cell_array();
@@ -8198,14 +8248,25 @@ index 00000000..18e39efc
 +  }
 +#endif
 +  if (sites.frozen) {
-+    for (uint32_t i = 0; i < std::size(kIntrinsics); ++i) {
-+      auto value = ResolveIntrinsic(isolate, i);
-+      if (value.is_null()) {
-+        *error_out = "Missing frozen intrinsic";
-+        return false;
++    if (!frozen_roots_) {
++      auto& roots = frozen_roots_.emplace(isolate);
++      frozen_context_ = roots.NewHandle(*isolate->native_context());
++      intrinsics_.reserve(std::size(kIntrinsics));
++      for (uint32_t i = 0; i < std::size(kIntrinsics); ++i) {
++        auto value = ResolveIntrinsic(isolate, i);
++        if (value.is_null()) {
++          *error_out = "Missing frozen intrinsic";
++          return false;
++        }
++        intrinsics_.push_back({kIntrinsics[i], roots.NewHandle(*value)});
 +      }
-+      sites.intrinsics.push_back({kIntrinsics[i], value});
++    } else if (frozen_roots_->isolate() != isolate ||
++               *frozen_context_ != *isolate->native_context() ||
++               intrinsics_.size() != std::size(kIntrinsics)) {
++      *error_out = "Inconsistent frozen intrinsic binding session";
++      return false;
 +    }
++    sites.intrinsics = intrinsics_;
 +  }
 +  if (!Bind(isolate, function, sites, program, error_out)) {
 +    return false;
