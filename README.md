@@ -1,57 +1,38 @@
 # Turbolight
 
-Turbolight is an experimental ahead-of-time compiler for TypeScript and
-strict JavaScript on **Linux x64**. It uses types to predict which native
-code to generate before the first call. Its goals are higher steady-state
-throughput and lower runtime memory use than Go, Node.js and Bun, with
-fast builds as programs grow. [Measurements](PERFORMANCE.md) show where
-it leads and where it still trails.
+Turbolight is an experimental compiler for **TypeScript and strict
+JavaScript on Linux x64**. It gives V8's optimizer the types you already
+write, so it can generate native code at build time. Your program can
+use that code on its very first call.
 
-[Try it](#try-the-example) · [Set up a checkout](DEVELOPMENT.md) · [Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md)
+[Try it](#try-the-example) · [See the timings](#performance) · [Set up a checkout](DEVELOPMENT.md) · [Explore the compiler](ARCHITECTURE.md)
 
-## How it works
+## What happens when a type is wrong?
 
-The compiler packages native code and bytecode in one file, `app.tli`.
-The runtime can start with optimized code and still handle values that
-don't match their TypeScript declarations.
+Suppose a TypeScript function adds one to a number.
 
-```mermaid
-flowchart TD
-    TS["TypeScript modules"] --> JS["Strict JavaScript + type predictions"]
-    JS --> V8["V8 · TurboFan and Turboshaft"]
-    V8 --> Image["app.tli · native code + bytecode"]
-    Image --> Check{"Does the runtime check pass?"}
-    Check -->|Yes| Fast["Continue in optimized code"]
-    Check -->|No| Slow["Use a generic operation or resume in Ignition"]
+```ts
+export function addOne(x: number) {
+  return x + 1;
+}
 ```
 
-For example, [`distance(p)`](benchmarks/paths/fixture.ts) reads only
-`p.position.x` and `p.position.y`. When the layout is known and the
-calculation is simple enough, the caller can pass those two numbers
-directly. If a property turns out to be a getter, JavaScript still has
-to call it. Turbolight can resume in Ignition, V8's interpreter, without
-repeating work that already had observable effects.
+Turbolight can generate a fast numeric addition for `addOne(4)`. But
+JavaScript can also call `addOne("4")`. The string changes what `+`
+means, so the correct answer is `"41"`.
+
+Turbolight checks the value when the function runs. Here it can use
+ordinary JavaScript addition for the string, then take the fast path
+again on the next number. For more complicated cases it can
+[resume in V8's interpreter](docs/recovery.md) without repeating work
+the program already did.
 
 ## Try the example
 
-Start with the [toolchains and patched V8 checkout](DEVELOPMENT.md#tools-and-frontend).
-They live outside the tracked sources. From the repository root, build
-the compiler and runtime, then compile the [tree example](benchmarks/trees/fixture.ts)
-into a **new** directory called `demo`.
-
-```sh
-python3 scripts/build.py
-tools/node-v26.15.0-linux-x64/bin/node compiler/compile.mjs \
-  benchmarks/trees/fixture.ts --module run '[]' demo
-scripts/run_image.sh demo/app.tli '[2,0.25]'
-```
-
-`--module run` selects the exported function. Module mode requires `[]`
-at compile time. The runner receives the actual arguments.
-
-This calls `run(2, 0.25)` and prints **`16.75`**. Each left child adds 1
-to its parent's value and each right child adds 2. The function sums all
-seven values.
+The [tree example](benchmarks/trees/fixture.ts) builds a binary tree and
+adds up its values. Start the root at `0.25`. Each left child adds `1` to
+its parent's value and each right child adds `2`. At depth two you get
+seven numbers.
 
 ```mermaid
 graph TD
@@ -63,19 +44,68 @@ graph TD
     C --> G((4.25))
 ```
 
-A second invocation can use the same module state. This command loads
-the image once and prints `16.75` and `54.75`. The [trace](DEVELOPMENT.md#reading-a-trace)
-goes to stderr.
+On a fresh checkout, [install the tools and set up V8](DEVELOPMENT.md#tools-and-frontend)
+first. From the repository root, build Turbolight and compile the example
+into a new directory called `demo`.
 
 ```sh
-scripts/run_image.sh --trace demo/app.tli '[2,0.25]' '[3,0.25]'
+python3 scripts/build.py
+tools/node-v26.15.0-linux-x64/bin/node compiler/compile.mjs \
+  benchmarks/trees/fixture.ts --module run '[]' demo
 ```
 
-## Static imports
+`--module run` selects the exported function. The next argument is for
+[factory functions](DEVELOPMENT.md#compile-an-application), so use `[]`
+for a plain module. Pass the depth and root value when you run the program.
 
-In `--module` mode, pass the entry file to the same command as above.
-The compiler follows relative imports and re-exports and packages the
-entire synchronous graph in `app.tli`.
+```sh
+scripts/run_image.sh demo/app.tli '[2,0.25]'
+# 16.75
+```
+
+To try a bigger tree, reuse the same file. This command loads the program
+once and calls `run` twice, printing `16.75` and `54.75`.
+
+```sh
+scripts/run_image.sh demo/app.tli '[2,0.25]' '[3,0.25]'
+```
+
+## Performance
+
+We timed the tree example in Turbolight, Node.js, Bun, Go and scriptc,
+another ahead-of-time TypeScript compiler.
+
+- **First call** at depth 10 (2,047 nodes). Turbolight was fastest at 0.060 ms.
+- **After warm-up** at depth 14 (32,767 nodes). scriptc was fastest at 0.279 ms.
+
+Compare engines within each panel because the tree sizes differ.
+
+![Time to build and sum a tree on the first call and after warm-up, in milliseconds](docs/tree-comparison.svg)
+
+These are medians from three runs on an AMD Ryzen 9 5950X. Each run
+measured the first call after loading, then made 24 warm-up calls and
+timed seven more. For a short-lived program, [launch time](PERFORMANCE.md#first-call-and-launch)
+can matter more than the calculation itself.
+
+Both trees fit in Turbolight's [4 MiB buffer](docs/runtime.md#reusable-regions).
+The compiler can see that no code outside the calculation gets a reference
+to a node. It packs each node into 16 bytes for the number and two child
+offsets. That's enough space for 262,143 nodes at depth 17. At depth 18
+the buffer runs out and Turbolight starts over with ordinary JavaScript
+objects. You can see the cost in the [depth experiment](benchmarks/optimization/COMPARISON.md#binary-trees-by-depth).
+
+See the [full comparison](PERFORMANCE.md) for all 16 workloads and peak
+memory use. To repeat the tree test, [install the benchmark tools](benchmarks/optimization/README.md#run-the-suite)
+and run the following command.
+
+```sh
+python3 benchmarks/optimization/run.py trees
+```
+
+## Try your own code
+
+Save these two files side by side. Turbolight follows relative imports,
+so you only need to name the entry file.
 
 ```ts
 // math.ts
@@ -94,43 +124,25 @@ scripts/run_image.sh math-demo/app.tli '[4]'
 # 17
 ```
 
-Relative imports accept explicit extensions, extensionless paths and
-directory indices. The entry must be a hoisted function export. It can
-be re-exported from another module. V8 links live bindings, including
-cycles, and runs each initializer once per image instance. Type-only
-imports disappear during emit.
+The resulting `app.tli` contains the modules, native code and bytecode.
+To run it on a compatible machine, copy the file and the
+[runtime distribution](docs/runtime.md) together. Only load images you
+trust. They contain executable code and readable source.
 
-## Execution profiles and limits
+## What works today?
 
-- Standard intrinsics are [frozen by default](docs/runtime.md#intrinsics-profiles).
-  Pass `--compat` to the compiler if the program changes built-ins such as
-  `Array.prototype.map`. A type assertion never guarantees a runtime value.
-- Static imports support relative TypeScript and JavaScript ESM files.
-  Package imports, application tsconfig aliases, CommonJS, import attributes
-  and top-level `await` are unsupported. The compiler rejects runtime
-  `import()` expressions. Import types such as `import("./types").Point`
-  are supported.
-- The [runner](docs/runtime.md) drains Promise microtasks. It has no timers,
-  host event loop, filesystem module resolver or WebAssembly.
-- Load only trusted images with a compatible runtime. An [image](docs/images.md)
-  contains executable code and readable source. Single-module factory mode
-  also runs initialization at build time.
+- **Modules.** Use an exported function declaration as the entry point.
+  Relative imports, re-exports and cycles work. Package imports, tsconfig
+  aliases, CommonJS, import attributes, runtime `import()` and top-level
+  `await` are unsupported.
+- **Built-ins.** Turbolight [freezes standard built-ins](docs/runtime.md#intrinsics-profiles)
+  by default. If your program changes a method such as `Array.prototype.map`,
+  pass `--compat` to the compiler.
+- **Async code.** The runner handles Promise microtasks. It has no host
+  event loop, timers, filesystem module loader or WebAssembly.
 
-## More examples
+For more examples, see how [three helpers share a calculation](benchmarks/composition/fixture.ts),
+[one helper updates an object](benchmarks/mutation/fixture.ts) or
+[two calls save the same object](benchmarks/publication/fixture.ts).
 
-| Example | What to look for |
-| --- | --- |
-| [Function composition](benchmarks/composition/fixture.ts) | Three functions create, change and read a nested value. |
-| [Mutation](benchmarks/mutation/fixture.ts) | A helper updates a numeric field. The caller sees the update through another reference to the same object. |
-| [Conditional calls](benchmarks/publication/fixture.ts) | Allocation can wait until the first call that saves the object. If both calls run, they receive the same object. |
-
-## Explore further
-
-- [Performance](PERFORMANCE.md) compares first calls, steady execution
-  and peak memory. [Benchmark instructions](benchmarks/optimization/README.md)
-  cover workloads and controls.
-- [Architecture](ARCHITECTURE.md) follows a function from source to native
-  code and explains what happens when predictions fail.
-- [Development](DEVELOPMENT.md) covers builds, traces and testing.
-  [Ongoing work](ONGOING.md) tracks immediate tasks and the
-  [roadmap](ROADMAP.md) explains proposed optimizations.
+[How the compiler works](ARCHITECTURE.md) · [Build, trace and test](DEVELOPMENT.md) · [Ongoing work](ONGOING.md) · [Roadmap](ROADMAP.md)

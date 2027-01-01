@@ -37,25 +37,26 @@ class Chart:
         (ROOT / "docs" / f"{name}.svg").write_text(ET.tostring(self.svg, encoding="unicode") + "\n")
 
 
-def trees(table):
+def trees(table, name):
     header, *rows = table
-    chart = Chart("Binary tree timings in milliseconds", 294)
-    for i, row in enumerate(rows):
-        engine = re.sub(r"\[(.*?)\]\(.*?\)", r"\1", row[0])
+    chart = Chart("Binary tree timings in milliseconds", 94 + 40 * len(rows))
+    engines = [re.sub(r"\[(.*?)\]\(.*?\)", r"\1", row[0]) for row in rows]
+    for i, engine in enumerate(engines):
         chart.label(18, 98 + 40 * i, engine, bold=engine == "Turbolight")
     for col, x in enumerate([178, 548], 1):
         title, count = header[col].split(", ", 1)
         chart.label(x, 32, title, 20, True)
         chart.label(x, 56, count + "  ·  ms, lower is better", 14)
         values = [row[col].removesuffix(" ms") for row in rows]
-        maximum = max(map(float, values))
+        maximum = max(float(value) for value in values if value != "—")
         for i, value in enumerate(values):
             y = 82 + 40 * i
-            width = round(245 * float(value) / maximum, 2)
-            chart.box(x, y, 245, 20, "#e1eaf0")
-            chart.box(x, y, width, 20, "#006960" if rows[i][0] == "Turbolight" else "#527698")
+            if value != "—":
+                width = round(245 * float(value) / maximum, 2)
+                chart.box(x, y, 245, 20, "#e1eaf0")
+                chart.box(x, y, width, 20, "#006960" if engines[i] == "Turbolight" else "#527698")
             chart.label(x + 318, y + 16, value, anchor="end")
-    chart.save("trees")
+    chart.save(name)
 
 
 def build_bars(name, table, title):
@@ -112,16 +113,33 @@ def heatmap(name, table, metric):
     chart.save(name)
 
 
+def current_charts():
+    steady, rss = tables("PERFORMANCE.md", "Workload")
+    ranges, first, launch, inputs = tables("PERFORMANCE.md", "Fixture")
+    engines = steady[0][1:]
+    workloads = [row[0] for row in steady[1:]]
+    for table in (steady, ranges, rss, first, launch, inputs):
+        if [row[0] for row in table[1:]] != workloads or any(len(row) != len(table[0]) for row in table):
+            raise ValueError("Mismatched workloads or missing cells in PERFORMANCE.md")
+        if table is not inputs and (table[0][1:] != engines or "scriptc" not in engines):
+            raise ValueError("Expected the same engines, including scriptc, in every comparison")
+
+    heatmap("throughput", steady, "Steady state (ms)")
+    heatmap("peak-rss", rss, "Peak RSS (MiB)")
+
+    # The README uses the report's tree row and input depths directly.
+    i = workloads.index("trees") + 1
+    small, large = (2 ** (int(depth) + 1) - 1 for depth in inputs[i][1:3])
+    header = ["Engine", f"First call, {small:,} nodes", f"After warm-up, {large:,} nodes"]
+    trees([header, *zip(engines, first[i][1:], steady[i][1:], strict=True)], "tree-comparison")
+
+
 if __name__ == "__main__":
-    current_time, current_rss = tables("PERFORMANCE.md", "Workload")
-    if [r[0] for r in current_time] != [r[0] for r in current_rss]:
-        raise ValueError("Mismatched workloads in PERFORMANCE.md")
-    heatmap("throughput", current_time, "Steady state (ms)")
-    heatmap("peak-rss", current_rss, "Peak RSS (MiB)")
+    current_charts()
 
     archive = "benchmarks/optimization/COMPARISON.md"
     tree_table, = tables(archive, "Engine")
-    trees(tree_table)
+    trees(tree_table, "trees")
     builds, = tables(archive, "Compiler")
     scale, = tables(archive, "Helpers")
     build_bars("builds", builds, "Tree application build")

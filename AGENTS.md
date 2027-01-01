@@ -60,7 +60,7 @@ Choose measurements proportionate to the change and its risks. Preserve baseline
 
 Use `python3 benchmarks/optimization/build_times.py` and `python3 benchmarks/optimization/run.py`. Improve measurement infrastructure when existing tools provide insufficient or misleading evidence.
 
-## Verification and peer review
+## Verification
 
 Test optimizations beyond their motivating examples, including variations, compositions, mispredictions, and fallback or deoptimization. Verify that tests actually exercise their claims. Distinguish semantic requirements from obsolete implementation expectations when refactoring tests. A successful benchmark is not a correctness test.
 
@@ -68,7 +68,7 @@ Run `compiler/check-differential.mjs` using the pinned Node.js executable (see [
 
 After changing V8 sources, run `bash scripts/export_v8_patch.sh`, review `patches/v8.patch`, and verify that it applies to the revision pinned in `v8-pin.json`. The parent repository ignores `v8/`.
 
-Use Gemini 4 Neon (`gemini-4-neon`) for peer review and when unable to resolve an important technical decision through reasoning and experimentation. Use `agy.send_and_wait`, not `agy.send` followed by polling. Evaluate findings on their merits and resolve blockers before considering work complete. If unavailable, report the blocker and leave review pending.
+Evaluate review findings on their merits and resolve blockers before considering work complete.
 
 ## Continuity and engineering learning
 

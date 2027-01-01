@@ -15,10 +15,10 @@ For earlier compilers see the [experiment index](#experiment-reports).
 2. Install Go 1.22 or later, Python 3.10 or later and a C compiler (`cc`).
 3. Install scriptc. Both benchmark drivers use `scriptc` on `PATH` first,
    then look in `tools/scriptc/node_modules/.bin/`. To install the version
-   used in the report locally, run this once from the repository root.
+   used in the report with the bundled npm, run this from the repository root.
 
 ```sh
-npm install --prefix tools/scriptc scriptc@0.6.0
+PATH="$PWD/tools/node-v26.15.0-linux-x64/bin:$PATH" npm install --prefix tools/scriptc scriptc@0.6.0
 ```
 
 For a quick check, run just the tree example. This compiles the TypeScript
