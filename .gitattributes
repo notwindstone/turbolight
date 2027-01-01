@@ -3,3 +3,4 @@ patches/*.patch whitespace=-blank-at-eol
 
 # Unified context includes the marker space before indented Go code.
 benchmarks/optimization/typescript-*.patch whitespace=-blank-at-eol,-space-before-tab
+patches/typescript.patch whitespace=-blank-at-eol,-space-before-tab

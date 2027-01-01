@@ -27,6 +27,11 @@ def fixture(directory, shape, n, fixed):
     if shape == "single":
         write_module(directory, "Turbolight", n)
         return "run", "[2,0.25]", 2 + n * (n + 1) / 8, n + 1
+    if shape == "updates":
+        # Increase checker flow depth independently of native body count.
+        source.write_text("export function run(total: number, delta: number) {\n" +
+                          "  total += delta;\n" * n + "  return total;\n}\n")
+        return "run", "[2,0.25]", 2 + n / 4, 1
     if shape == "layouts":
         readers = [f"export function read{i}(p: Point) {{ return p.x; }}" for i in range(n)]
         calls = [f"  read{i}(p);" for i in range(n)]
@@ -233,7 +238,7 @@ def summarize(series, previous):
 
 
 COLORS = {"previous": "#a54b20", "current": "#006875"}
-AXES = {"single": "Growing caller · helpers", "exports": "Fixed source · native helpers",
+AXES = {"updates": "One function · compound writes", "single": "Growing caller · helpers", "exports": "Fixed source · native helpers",
         "callbacks": "Callback wrappers", "layouts": "Field readers", "chain": "Chain · modules",
         "star": "Star · modules", "padding": "Comment · KiB"}
 
@@ -406,12 +411,12 @@ def main():
     parser.add_argument("--separate-runners", action="store_true",
                         help="Use the saved executable path even when the runtime files match")
     parser.add_argument("--previous-driver", type=Path, help="Defaults to the current frontend")
-    parser.add_argument("--cases", choices=AXES, nargs="+", default=[case for case in AXES if case != "layouts"])
+    parser.add_argument("--cases", choices=AXES, nargs="+", default=[case for case in AXES if case not in ("layouts", "updates")])
     parser.add_argument("--rounds", type=int, default=3, help="Cold/warm build pairs per point")
     parser.add_argument("--recheck", action="store_true",
                         help="Repeat points with Review signals for seven fresh rounds")
     parser.add_argument("--loads", type=int, default=3, help="Fresh runner processes per image")
-    parser.add_argument("--helpers", type=sizes, default="32,128,512", help="Single-file helper counts")
+    parser.add_argument("--helpers", type=sizes, default="32,128,512", help="Single-file helper or update counts")
     parser.add_argument("--modules", type=sizes, default="16,64,128", help="Module counts including the root")
     parser.add_argument("--padding", type=sizes, default="0,16,64", help="Trailing comment sizes in KiB")
     parser.add_argument("--fixed-helpers", type=int, default=256, help="Native helpers in the padding case")
@@ -450,7 +455,7 @@ def main():
         variants["previous"] = driver, host, Path(runners["effective_saved"])
         versions["runners"] = runners
         print("Runner paths:", runners, flush=True)
-    counts = dict(single=args.helpers, exports=args.helpers, callbacks=args.helpers, layouts=args.helpers,
+    counts = dict(updates=args.helpers, single=args.helpers, exports=args.helpers, callbacks=args.helpers, layouts=args.helpers,
                   chain=args.modules, star=args.modules, padding=args.padding)
     points = [(shape, n) for shape in args.cases for n in counts[shape]]
     report = dict(versions=versions, rounds=args.rounds, loads_per_build=args.loads,

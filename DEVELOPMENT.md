@@ -75,6 +75,33 @@ or stale, Node runs the TypeScript sources directly. Both paths read
 and check application sources and emit fresh native code on every build.
 [Checkpoints](docs/checkpoints.md) include the bundle when present.
 
+### Optional native checker
+
+For long functions with many writes, the
+[flow optimization](benchmarks/optimization/CHECKER_FLOW.md) removes
+repeated walks over consecutive assignments. To build the pinned
+checker on Linux x64, install compiler dependencies and Go 1.27.
+Use the archive for the exact commit below.
+
+```sh
+mkdir -p build-checker
+rev=75280642094620aaa7fa01077be1f456d0178655
+curl -fL "https://codeload.github.com/microsoft/TypeScript/tar.gz/$rev" -o build-checker/ts.tgz
+python3 scripts/build_checker.py build-checker/ts.tgz --allow-downloads
+```
+
+The script verifies the archive digest and compares diagnostics with
+the pinned package. Keep the installed packages on the same filesystem
+as the checkout for atomic installation. Omit `--allow-downloads` to use an installed
+toolchain and local Go modules offline. Pass `--go /path/to/go` to
+choose the executable. The driver selects `tl-tsc` beside the installed
+package's `tsc` when present. Rebuild it after changing
+`patches/typescript.patch` or reinstalling dependencies. To restore the
+package checker, move `tl-tsc` outside the package. The default Bun
+layout puts both under `compiler/node_modules/@typescript/typescript-linux-x64/lib/`.
+Checkpoints preserve both binaries. This changes how a fresh program
+is checked and creates no application build state.
+
 ## Engine checkout and patches
 
 The tracked [.gclient](.gclient) names the V8 solution. Sync its dependencies

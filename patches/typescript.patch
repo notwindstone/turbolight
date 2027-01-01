@@ -1,0 +1,95 @@
+--- a/tsc/internal/checker/checker.go
++++ b/tsc/internal/checker/checker.go
+@@ -851,4 +851,5 @@
+ 	flowInvocationCount                         int
+ 	flowTypeCache                               map[*ast.Node]*Type
++	assignments                                 assignmentRun
+ 	lastFlowNode                                *ast.FlowNode
+ 	lastFlowNodeReachable                       bool
+--- a/tsc/internal/checker/flow.go
++++ b/tsc/internal/checker/flow.go
+@@ -96,5 +96,5 @@
+ 	f.sharedFlowStart = len(c.sharedFlows)
+ 	c.flowInvocationCount++
+-	evolvedType := c.getTypeAtFlowNode(f, flowNode).t
++	evolvedType := c.getTypeAtReference(f, flowNode).t
+ 	c.sharedFlows = c.sharedFlows[:f.sharedFlowStart]
+ 	c.putFlowState(f)
+@@ -115,6 +115,76 @@
+ }
+ 
++// Only the most recent straight-line prefix is retained. Flow nodes are
++// immutable after binding. Never reuse an inferred type or reachability
++// result across queries, including queries in loops and finally blocks.
++type assignmentRun struct {
++	end, before *ast.FlowNode
++	writes      map[*ast.Symbol]assignmentHistory
++}
++
++type assignmentHistory struct {
++	definite  *ast.FlowNode
++	compounds int
++}
++
++const flowDepthLimit = 2000
++
++func (c *Checker) getTypeAtReference(f *FlowState, flow *ast.FlowNode) FlowType {
++	// Intercept only the initial lookup. Never bypass a shared-node lookup,
++	// a branch or a temporarily reduced label during recursive analysis.
++	if flow.Flags&(ast.FlowFlagsAssignment|ast.FlowFlagsShared) != ast.FlowFlagsAssignment ||
++		!ast.IsIdentifier(flow.Node) || !ast.IsIdentifier(f.reference) || ast.IsThisInTypeQuery(f.reference) {
++		return c.getTypeAtFlowNode(f, flow)
++	}
++	// This is precisely the identifier-to-identifier case of isMatchingReference.
++	// Do not resolve extra symbols or force diagnostics ahead of their normal order.
++	query := c.getResolvedSymbolOrNil(f.reference)
++	target := c.getResolvedSymbolOrNil(flow.Node)
++	if query == nil || target == nil {
++		return c.getTypeAtFlowNode(f, flow)
++	}
++	run := &c.assignments
++	if run.end != flow {
++		if run.end != flow.Antecedent {
++			*run = assignmentRun{before: flow.Antecedent, writes: make(map[*ast.Symbol]assignmentHistory)}
++		}
++		history := run.writes[target]
++		if getAssignmentTargetKind(flow.Node) == AssignmentKindCompound {
++			history.compounds++
++		} else {
++			history = assignmentHistory{definite: flow}
++		}
++		run.writes[target] = history
++		run.end = flow
++	}
++
++	// Other identifier writes have no effect. An ordinary assignment stops
++	// the walk and must still be evaluated by getTypeAtFlowAssignment.
++	history := run.writes[query]
++	start := core.Coalesce(history.definite, run.before)
++	if history.compounds == 0 {
++		return c.getTypeAtFlowNode(f, start)
++	}
++	// Every node in this prefix has the reachability of its predecessor.
++	if !c.isReachableFlowNode(run.before) {
++		return FlowType{t: c.unreachableNeverType}
++	}
++	// Charge the exact recursive depth even though the calls are elided.
++	// This preserves TS2563 at the original boundary, also inside a branch.
++	f.depth = min(history.compounds, flowDepthLimit)
++	result := c.getTypeAtFlowNode(f, start)
++	f.depth = 0
++	for range history.compounds {
++		previous := result
++		result = c.newFlowType(c.getBaseTypeOfLiteralType(result.t), result.incomplete)
++		if result == previous {
++			break
++		}
++	}
++	return result
++}
++
+ func (c *Checker) getTypeAtFlowNode(f *FlowState, flow *ast.FlowNode) FlowType {
+-	if f.depth == 2000 {
++	if f.depth == flowDepthLimit {
+ 		// We have made 2000 recursive invocations. To avoid overflowing the call stack we report an error
+ 		// and disable further control flow analysis in the containing function or module body.

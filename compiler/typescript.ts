@@ -1,5 +1,6 @@
 // The native compiler owns projects and type information. ASTs are local
 // once decoded, so parsing generated JS needs no long-lived server.
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { measure, type Diagnostics } from "./diagnostics.ts";
@@ -19,8 +20,13 @@ const typescript = createRequire(import.meta.resolve("typescript/package.json"))
 export const libraryDirectory = new URL("./lib/", pathToFileURL(
   typescript.resolve("@typescript/typescript-linux-x64/package.json")));
 
+// scripts/build_checker.py installs a flow-optimized build of the pin
+// beside the package binary. Keep the package executable as the control.
+const localChecker = new URL("tl-tsc", libraryDirectory);
+const tsserverPath = fileURLToPath(existsSync(localChecker) ? localChecker : new URL("tsc", libraryDirectory));
+
 export function openAPI(report?: Diagnostics) {
-  return new API({ tsserverPath: fileURLToPath(new URL("tsc", libraryDirectory)), collectTiming: !!report });
+  return new API({ tsserverPath, collectTiming: !!report });
 }
 
 export function parseJavaScript(text: string) {

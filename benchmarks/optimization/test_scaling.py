@@ -36,6 +36,13 @@ class Scaling(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "both field orders"):
             check_work(series, dict(counters, layout_readers=layout_readers(ir)))
 
+    def test_updates_grow_only_the_entry(self):
+        with TemporaryDirectory() as directory:
+            for n in (0, 128, 1999):
+                names, _, expected, count = fixture(Path(directory), "updates", n, 1)
+                self.assertEqual((names, count, expected), ("run", 1, 2 + n * 0.25))
+                self.assertEqual((Path(directory) / "fixture.ts").read_text().count("total += delta;"), n)
+
     def test_callback_probe_requests_indirect_target_explicitly(self):
         with TemporaryDirectory() as directory:
             for n in (0, 1, 8):

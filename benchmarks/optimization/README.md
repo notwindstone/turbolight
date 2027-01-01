@@ -248,11 +248,14 @@ counts binding events for both compilers. Saved builds without structured
 diagnostics use `--explain` for compatibility. Their local binding counts
 are unavailable because the host prints binding lines only for linked
 graphs. All runs disable inlining so the set of
-direct edges is known.
+direct edges is known. The timed builds allow parallel emission. Diagnostics
+measure a single isolate's binding work. They exclude duplicate parsing,
+linking and binding in worker isolates.
 
 | Case | Variable | Held constant |
 | --- | --- | --- |
 | `single` | Helpers and calls in one growing entry | Work per helper |
+| `updates` (opt-in) | Compound updates to a parameter, set with `--helpers` | One native entry, one initializer |
 | `callbacks` | Wrappers calling a shared exported callback | One export index per linked script with callback hints |
 | `layouts` (opt-in) | Readers of one field | Two possible field offsets, one declared type |
 | `exports` | Number of native helpers selected | Source with the largest requested helper count and a constant entry |
@@ -588,6 +591,8 @@ means private-call alternatives.
 | --- | --- |
 | [Strict TypeScript checking](CHECKER.md) | Compound assignment costs and the TS2563 boundary |
 | [Runner residency and repeated comparisons](RESIDENCY.md) | File-backed pages, anonymous memory and the effect of sharing a runner path |
+| [Strict checker implementation](CHECKER_FLOW.md) | The optional assignment summary, compatibility checks and TS2563 boundary |
+| [Native host scaling](NATIVE_BUILD.md) | Repeated export scans and batch-scoped frozen references |
 | [Compiler scaling and development workflow](ENGINEERING.md) | TypeScript queries, strict checking, callback lookup and repeated build comparisons |
 | [Binding and image loading](SCALING.md) | Shared bytecode facts, source checks and runner startup layout |
 | [Recovery tracing and timing](OBSERVABILITY.md) | Entry and helper exits, numeric recovery after a burst, timing interference and runtime controls |
