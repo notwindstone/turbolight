@@ -49,8 +49,8 @@ first. From the repository root, build Turbolight and compile the example
 into a new directory called `demo`.
 
 ```sh
-python3 scripts/build.py
-tools/node-v26.15.0-linux-x64/bin/node compiler/compile.mjs \
+./tl build
+./tl compile \
   benchmarks/trees/fixture.ts --module run '[]' demo
 ```
 
@@ -69,6 +69,10 @@ once and calls `run` twice, printing `16.75` and `54.75`.
 ```sh
 scripts/run_image.sh demo/app.tli '[2,0.25]' '[3,0.25]'
 ```
+
+For compiler development, `./tl verify` builds the checkout and runs a
+short correctness check. See the [development workflow](DEVELOPMENT.md#development-workflow)
+for checkpoints, profiling and comparisons against a saved release.
 
 ## Performance
 
@@ -99,7 +103,7 @@ memory use. To repeat the tree test, [install the benchmark tools](benchmarks/op
 and run the following command.
 
 ```sh
-python3 benchmarks/optimization/run.py trees
+./tl benchmark runtime trees
 ```
 
 ## Try your own code
@@ -119,7 +123,7 @@ export function run(x: number) { return square(x) + 1; }
 ```
 
 ```sh
-tools/node-v26.15.0-linux-x64/bin/node compiler/compile.mjs main.ts --module run '[]' math-demo
+./tl compile main.ts --module run '[]' math-demo
 scripts/run_image.sh math-demo/app.tli '[4]'
 # 17
 ```

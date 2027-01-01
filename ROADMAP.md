@@ -17,7 +17,7 @@ in generated code. Use profiling and experiments throughout.
 | Priority | Question | First useful result |
 | --- | --- | --- |
 | [Recovery](#recurrent-misses) | Can repeated misses avoid repeated deoptimization? | Lower sustained miss cost while preserving native hits after recovery. |
-| [Build scalability](#compilation-and-image-loading) | Which work repeats as a program grows? | Isolate the increasing marginal cost of a growing caller. |
+| [Build scalability](#compilation-and-image-loading) | Which work repeats as a program grows? | Reduce the cost of strict checking for repeated assignments. |
 | [Shared analysis](#facts-effects-and-specialization) | Which facts survive branches, effects and calls? | Reuse the same proof across multiple optimizations. |
 | [Allocation](#virtual-arrays-and-tuples) | Which identities or elements can remain virtual? | Remove per-iteration allocation in the tuple probes. |
 | [Representations](#numbers-and-layouts) | Where do conversions and boxes survive? | Keep numbers unboxed across more calls, fields and joins. |
@@ -56,15 +56,23 @@ A full build must at least read inputs and write outputs. Aim for bounded
 extra work per site and function. Incremental builds can skip unchanged
 units. A fresh process with a warm filesystem cache still compiles the program.
 
-- **Large callers.** The [paired sweeps](benchmarks/optimization/SCALING.md)
-  separate selecting extra native bodies in fixed source from growing
-  the source and caller together. With 1,024 helpers selected, the
-  [growing caller](benchmarks/optimization/SCALING.md#growing-the-caller)
-  costs about the same whether it calls one helper or many. Time
-  diagnostics and batched type queries separately at 128, 512 and 1,024
-  calls. Compare a repeatedly assigned accumulator with independent
-  expressions and separate functions. Preserve strict diagnostics and
-  inspect prediction coverage before removing any query.
+- **Large callers.** [Phase measurements](benchmarks/optimization/ENGINEERING.md)
+  separate TypeScript diagnostics from the frontend's own location queries.
+  The compiler now batches type display requests and reuses primitive
+  declarations for update predictions. Strict checking still costs more
+  per assignment in one long accumulator sequence than for independent
+  expressions. The [standalone checker](benchmarks/optimization/ENGINEERING.md#strict-checking-in-isolation)
+  reproduces it for a parameter, an initialized local and a narrowed
+  union. Profile repeated flow analysis on these inputs and compare the
+  same cases on the next TypeScript release. Test checker improvements
+  against the same corpus of accepted programs, type errors, library
+  diagnostics and predictions before changing dependencies. Keep the
+  [paired build controls](DEVELOPMENT.md#performance-checks).
+- **Higher-order calls.** Named callback hints now reuse a per-script
+  index while the module is linked. Keep the `callbacks` regression
+  check at one scan per linked script. The evaluated case re-reads
+  exports. Measure how often evaluated modules contain callback hints
+  before trying to reuse lookups across initialization.
 - **Deep imports.** [Batch binding](docs/frontend.md#linked-bindings)
   eliminates repeated table decoding and bytecode binding. With inlining
   enabled, a bounded lookahead can still prepare more callees than the

@@ -12,8 +12,10 @@ from statistics import median
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree as ET
 
-from build_times import rotated, write_module
-from run import BUN, DRIVER, HERE, NODE, RUNNER, execute
+from build_times import rotated, sizes, write_module
+from comparison import scaling_rows, write_report
+from measurements import Inputs, checkpoint, environment, write_report_file
+from run import BUN, DRIVER, HERE, HOST, NODE, RUNNER, execute
 
 
 def fixture(directory, shape, n, fixed):
@@ -22,6 +24,18 @@ def fixture(directory, shape, n, fixed):
     if shape == "single":
         write_module(directory, "Turbolight", n)
         return "run", "[2,0.25]", 2 + n * (n + 1) / 8, n + 1
+    if shape == "callbacks":
+        # Every wrapper specializes its callback to the same exported function.
+        # The number of distinct loads and the expected export scan are linear.
+        names = [f"apply{i}" for i in range(n)]
+        helpers = [f"export function {name}(x:number, cb:(v:number)=>number){{return cb(x);}}" for name in names]
+        calls = [f"  {name}(x,f);" for name in names]
+        source.write_text("\n".join(["export function f(x:number) {return x+2;}", *helpers,
+            "export function run(x:number){", *calls[:-1],
+            "  return " + (calls[-1].strip() if n else "f(x);"), "}", ""]))
+        # The callback is passed as a value. Select its native body explicitly
+        # because automatic selection only follows direct lexical calls.
+        return "run,f", "[2]", 4, n + 2
     if shape in ("exports", "padding"):
         # The entry and all declarations stay fixed. Select more native bodies
         # or grow the trailing comment, never both in one sweep.
@@ -55,12 +69,26 @@ def diagnostics(stderr):
                 bound_functions=stderr.count("[turbolight] bound-function=") or None)
 
 
+def event_counts(report):
+    if report.get("version") != 1:
+        raise ValueError("Unsupported compiler diagnostics")
+    events = report["events"]
+    loads = [(event["caller"], event["operand"]) for event in events if event["kind"] == "binding"]
+    return dict(bindings=len(loads), distinct_loads=len(set(loads)),
+                decoded_modules=sum(event["kind"] == "decoded-module" for event in events),
+                bound_functions=sum(event["kind"] == "bound-function" for event in events))
+
+
 def check_work(series, counters):
     n = series["size"]
     linked = series["shape"] in ("star", "chain")
     if linked and counters["distinct_loads"] != n - 1:
         raise ValueError(f"Missing binding diagnostics for {series['shape']}/{n}: {counters}")
     if series["variant"] == "current":
+        if series["shape"] == "callbacks" and (
+                counters["indexed_slots"] != ([n + 2] if n else []) or
+                counters["bindings"] != 2 * n + 1 or counters["distinct_loads"] != n + 1):
+            raise ValueError(f"Unexpected callback indexing work for {n} wrappers: {counters}")
         modules = n if linked else 1
         if (counters["decoded_modules"] != modules or
                 counters["bound_functions"] != series["native_exports"] + modules or
@@ -70,8 +98,7 @@ def check_work(series, counters):
 
 def measure(helper, directory, *command):
     # measure.c uses a small parent to keep Python's RSS out of the peak.
-    env = {k: v for k, v in os.environ.items() if not k.startswith("TURBOLIGHT_")}
-    env.update(HOME=str(directory), XDG_CACHE_HOME=str(directory / "cache"))
+    env = environment(directory)
     p = subprocess.run([helper, *command], cwd=directory, env=env, capture_output=True, text=True)
     stats = re.search(r"^wall_ns=(\d+) peak_kib=(\d+) minor_faults=\d+$", p.stderr, re.M)
     if p.returncode or not stats:
@@ -126,13 +153,20 @@ def pair(helper, directory, binaries, series, fixed, loads):
         series["emitted_bytes"] = sum(f.stat().st_size for f in output.glob("module*.mjs"))
         if shape == "padding" and n and "a" * (1024 * n) not in (output / "module.mjs").read_text():
             raise ValueError("JS emission discarded the requested padding")
-        trace = execute(*args, "--explain", "explain", cwd=directory)
-        counters = diagnostics(trace.stderr)
+        if series["variant"] == "current":
+            execute(*args, "--diagnostics", "diagnostic", cwd=directory)
+            report = json.loads((directory / "diagnostic/diagnostics.json").read_text())
+            counters = event_counts(report)
+            if shape == "callbacks":
+                counters["indexed_slots"] = [e["slots"] for e in report["events"] if e["kind"] == "indexed-exports"]
+        else:
+            trace = execute(*args, "--explain", "explain", cwd=directory)
+            counters = diagnostics(trace.stderr)
         check_work(series, counters)
         series["diagnostics"] = counters
 
 
-def summarize(series, previous):
+def samples_for(series):
     rows = series["builds"]
     samples = {f"{mode}_ms": [row["build_ms"] for row in rows if row["mode"] == mode]
                for mode in ("cold", "warm")}
@@ -140,9 +174,13 @@ def summarize(series, previous):
         samples[metric] = [x for row in rows for x in row[metric]]
     for metric in ("compiler_peak_kib", "image_bytes"):
         samples[metric] = [row[metric] for row in rows]
+    return samples
+
+
+def summarize(series, previous):
     result = {}
     n = series["size"]
-    for metric, values in samples.items():
+    for metric, values in samples_for(series).items():
         value = median(values)
         stats = dict(median=value, min=min(values), max=max(values))
         if n:
@@ -156,7 +194,7 @@ def summarize(series, previous):
 
 COLORS = {"previous": "#a54b20", "current": "#006875"}
 AXES = {"single": "Growing caller · helpers", "exports": "Fixed source · native helpers",
-        "chain": "Chain · modules",
+        "callbacks": "Callback wrappers", "chain": "Chain · modules",
         "star": "Star · modules", "padding": "Comment · KiB"}
 
 
@@ -233,14 +271,69 @@ def plot(path, groups, variants):
                     point(a, mid, variant)
                     previous = a, mid
     ET.indent(svg)
-    path.write_text(ET.tostring(svg, encoding="unicode") + "\n")
+    write_report_file(path, ".svg", ET.tostring(svg, encoding="unicode") + "\n")
 
 
-def sizes(value):
-    numbers = [int(n) for n in value.split(",")]
-    if len(set(numbers)) != len(numbers) or min(numbers) < 0:
-        raise argparse.ArgumentTypeError("Choose distinct nonnegative sizes")
-    return sorted(numbers)
+def pending_points(report, points, variants):
+    """Resume only a prefix of matched cold/warm comparisons, preserving rotation."""
+    data = {(row["shape"], row["size"], row["variant"]): row for row in report["series"]}
+    order = [(shape, n, v) for shape, n in points for v in variants]
+    if list(data) != order or len(data) != len(report["series"]):
+        raise SystemExit("Unexpected series in scaling checkpoint")
+    counts = {}
+    for key, series in data.items():
+        rows = series["builds"]
+        for i, row in enumerate(rows):
+            if (row["mode"] != ("cold", "warm")[i % 2] or
+                    any(len(row[k]) != report["loads_per_build"] for k in ("load_us", "runner_peak_kib"))):
+                raise SystemExit("Incomplete build in scaling checkpoint")
+        if rows:
+            check_work(series, series["diagnostics"])
+        counts[key] = len(rows)
+    pending = []
+    for r in range(report["rounds"]):
+        for i, (shape, n) in rotated(list(enumerate(points)), r):
+            if all(counts[shape, n, v] == 0 for v in variants):
+                pending.append((r, i, shape, n))
+                continue
+            if pending or any(counts[shape, n, v] < 2 for v in variants):
+                raise SystemExit("Incomplete comparison in scaling checkpoint")
+            for v in variants:
+                counts[shape, n, v] -= 2
+    if any(counts.values()):
+        raise SystemExit("Unexpected extra builds in scaling checkpoint")
+    return data, pending
+
+
+def run_pairs(args, variants, points, report, save):
+    data, pending = pending_points(report, points, variants)
+    if pending:
+        with TemporaryDirectory() as tmp:
+            helper = Path(tmp) / "measure"
+            execute("cc", "-O2", HERE / "measure.c", "-o", helper)
+            for r, i, shape, n in pending:
+                for v in rotated(list(variants), r + i):
+                    series = data[shape, n, v]
+                    with TemporaryDirectory() as work:
+                        fixed = max(args.helpers) if shape == "exports" else args.fixed_helpers
+                        pair(helper, Path(work), variants[v], series, fixed, args.loads)
+                    if shape == "exports" and series["js_sha256"] != data[shape, args.helpers[0], v]["js_sha256"]:
+                        raise ValueError("Changing the native selection changed the emitted source")
+                    print(r + 1, shape, n, v, *(round(b["build_ms"], 2) for b in series["builds"][-2:]),
+                          flush=True)
+                if len({data[shape, n, v]["js_sha256"] for v in variants}) != 1:
+                    raise ValueError(f"Different JavaScript across compilers for {shape}/{n}")
+                save()
+    groups = {shape: [] for shape in args.cases}
+    previous = {}
+    for series in data.values():
+        key = series["shape"], series["variant"]
+        series["stats"] = summarize(series, previous.get(key))
+        previous[key] = series
+        groups[series["shape"]].append(series)
+    save()
+    plot(args.json, groups, variants)
+    write_report(args.json, "Build and image loading", args.rounds, scaling_rows(groups, samples_for))
 
 
 def main():
@@ -256,11 +349,12 @@ def main():
     parser.add_argument("--modules", type=sizes, default="16,64,128", help="Module counts including the root")
     parser.add_argument("--padding", type=sizes, default="0,16,64", help="Trailing comment sizes in KiB")
     parser.add_argument("--fixed-helpers", type=int, default=256, help="Native helpers in the padding case")
-    parser.add_argument("--json", type=Path, required=True, help="Write JSON and an adjacent .svg")
+    parser.add_argument("--json", type=Path, required=True, help="Write JSON and adjacent SVG and Markdown reports")
+    parser.add_argument("--resume", action="store_true", help="Reuse matching complete comparisons from --json")
     args = parser.parse_args()
     if min(args.rounds, args.loads, *args.modules) < 1 or args.fixed_helpers < 0:
         parser.error("Use positive rounds, loads and modules and nonnegative fixed helpers")
-    if len(set(args.cases)) != len(args.cases) or args.json.suffix == ".svg":
+    if len(set(args.cases)) != len(args.cases):
         parser.error("Choose each case once and a distinct JSON output")
     variants = {}
     if args.previous_host or args.previous_runner or args.previous_driver:
@@ -268,48 +362,29 @@ def main():
             parser.error("Supply a matching --previous-host and --previous-runner")
         variants["previous"] = ((args.previous_driver or DRIVER).resolve(),
                                 args.previous_host.resolve(), args.previous_runner.resolve())
-    variants["current"] = (DRIVER, RUNNER.parent.parent / "tlcompile", RUNNER)
+    variants["current"] = (DRIVER, HOST, RUNNER)
     versions = dict(revision=execute("git", "rev-parse", "HEAD").stdout.strip(),
                     v8=execute("git", "-C", "v8", "rev-parse", "HEAD").stdout.strip(),
                     node=execute(NODE, "-v").stdout.strip(), bun=execute(BUN, "-v").stdout.strip(),
                     os=platform.platform(), cpus=sorted(os.sched_getaffinity(0)))
+    inputs = Inputs()
+    for path in (HERE / "scaling.py", HERE / "run.py", HERE / "build_times.py",
+                 HERE / "measure.c", NODE, BUN):
+        inputs.file(path)
+    inputs.tool("cc")
     for name, (driver, host, runner) in variants.items():
-        versions[name] = dict(driver=str(driver),
-                              host_sha256=hashlib.sha256(host.read_bytes()).hexdigest(),
-                              runner_sha256=hashlib.sha256(runner.read_bytes()).hexdigest())
-    counts = dict(single=args.helpers, exports=args.helpers, chain=args.modules,
+        inputs.frontend(driver)
+        versions[name] = dict(driver=str(driver), host_sha256=inputs.native(host),
+                              runner_sha256=inputs.native(runner))
+    counts = dict(single=args.helpers, exports=args.helpers, callbacks=args.helpers, chain=args.modules,
                   star=args.modules, padding=args.padding)
     points = [(shape, n) for shape in args.cases for n in counts[shape]]
     data = {(shape, n, v): dict(shape=shape, size=n, variant=v, builds=[])
             for shape, n in points for v in variants}
     report = dict(versions=versions, rounds=args.rounds, loads_per_build=args.loads,
                   fixed_helpers=args.fixed_helpers, series=list(data.values()))
-    with TemporaryDirectory() as tmp:
-        helper = Path(tmp) / "measure"
-        execute("cc", "-O2", HERE / "measure.c", "-o", helper)
-        for r in range(args.rounds):
-            for i, (shape, n) in rotated(list(enumerate(points)), r):
-                for v in rotated(list(variants), r + i):
-                    series = data[shape, n, v]
-                    with TemporaryDirectory() as work:
-                        fixed = max(args.helpers) if shape == "exports" else args.fixed_helpers
-                        pair(helper, Path(work), variants[v], series, fixed, args.loads)
-                    if shape == "exports" and series["js_sha256"] != data[shape, args.helpers[0], v]["js_sha256"]:
-                        raise ValueError("Changing the native selection changed the emitted source")
-                    print(r + 1, shape, n, v, *(round(b["build_ms"], 2) for b in series["builds"][-2:]),
-                          flush=True)
-                if len({data[shape, n, v]["js_sha256"] for v in variants}) != 1:
-                    raise ValueError(f"Different JavaScript across compilers for {shape}/{n}")
-            args.json.write_text(json.dumps(report, indent=2) + "\n")
-    groups = {shape: [] for shape in args.cases}
-    previous = {}
-    for series in data.values():
-        key = series["shape"], series["variant"]
-        series["stats"] = summarize(series, previous.get(key))
-        previous[key] = series
-        groups[series["shape"]].append(series)
-    args.json.write_text(json.dumps(report, indent=2) + "\n")
-    plot(args.json.with_suffix(".svg"), groups, variants)
+    with checkpoint(args, inputs, versions, report, reports=(".md", ".svg")) as (report, save):
+        run_pairs(args, variants, points, report, save)
 
 
 if __name__ == "__main__":

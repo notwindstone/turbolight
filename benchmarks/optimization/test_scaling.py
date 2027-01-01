@@ -1,7 +1,9 @@
 """Check the measurements that distinguish repeated binding from image loading."""
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from scaling import check_work, diagnostics, summarize
+from scaling import check_work, diagnostics, event_counts, fixture, summarize
 
 
 class Scaling(unittest.TestCase):
@@ -16,6 +18,22 @@ class Scaling(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_work(series, {**counters, key: counters[key] + 1})
 
+    def test_callback_probe_requests_indirect_target_explicitly(self):
+        with TemporaryDirectory() as directory:
+            for n in (0, 1, 8):
+                names, _, _, total = fixture(Path(directory), "callbacks", n, 1)
+                self.assertEqual(names, "run,f")
+                self.assertEqual(total, n + 2)
+
+    def test_callback_index_is_built_once_for_all_wrappers(self):
+        series = dict(variant="current", shape="callbacks", size=8, native_exports=10)
+        counters = dict(decoded_modules=1, bound_functions=11, indexed_slots=[10],
+                        bindings=17, distinct_loads=9)
+        check_work(series, counters)
+        for scans in ([], [10, 10], [9]):
+            with self.assertRaises(ValueError):
+                check_work(series, {**counters, "indexed_slots": scans})
+
     def test_binding_identity_and_older_hosts(self):
         trace = """[turbolight] root=0 binding=0:-1 declaration=1:0 extent=8-42 predictions=1
 [turbolight] root=0 binding=1:-1 declaration=2:0 extent=8-42 predictions=1
@@ -26,6 +44,19 @@ class Scaling(unittest.TestCase):
         trace += "[turbolight] decoded-module=0\n[turbolight] bound-function=1\n" * 2
         self.assertEqual(diagnostics(trace), dict(bindings=3, distinct_loads=2,
                                                  decoded_modules=2, bound_functions=2))
+
+    def test_structured_bindings_identify_the_load_by_caller_and_operand(self):
+        report = dict(version=1, events=[
+            dict(kind="decoded-module"), dict(kind="bound-function"), dict(kind="bound-function"),
+            dict(kind="binding", caller=0, operand=-1, root=0),
+            dict(kind="binding", caller=0, operand=-1, root=1),
+            dict(kind="binding", caller=1, operand=-1, root=0),
+            dict(kind="binding", caller=1, operand=-2, root=0),
+        ])
+        self.assertEqual(event_counts(report),
+                         dict(bindings=4, distinct_loads=3, decoded_modules=1, bound_functions=2))
+        with self.assertRaises(ValueError):
+            event_counts({**report, "version": 2})
 
     def test_build_load_and_peak_statistics(self):
         def build(mode, ms, loads):

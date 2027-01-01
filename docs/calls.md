@@ -21,6 +21,14 @@ These are compile-time decisions. Runtime guards can still select an
 [alternative JS call](recovery.md#native-fallback-for-private-calls) or
 resume at the original call in Ignition.
 
+The V8 bytecode graph builder prepares the eager checkpoint after evaluating
+arguments. An active AOT emission delegates to `BuildAotCall` in
+`turbolight-call-lowering-inl.h`. This file also owns the scalar guards,
+fallback joins and argument publication path. V8 defines the builder and
+its private environment in one translation unit, so the implementation is
+included after both definitions. Ordinary V8 calls keep their upstream
+lowering path.
+
 ## Linked calls
 
 A [linked cell](frontend.md#linked-bindings) identifies the declaration

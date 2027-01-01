@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { nativeFlags } from "./flags.ts";
 import { checkRecovery, invocation, parseTrace } from "./recovery.mjs";
 import { buildImage, parseCli } from "./compile.ts";
 import { compileProgram } from "./frontend.ts";
@@ -340,22 +341,26 @@ function explainGraph(t, sources, flags = []) {
   const dir = project(t, sources);
   const output = path.join(dir, "build");
   const result = spawnSync(process.execPath, [path.join(import.meta.dirname, "compile.mjs"),
-    "--explain", ...flags, path.join(dir, "main.ts"), "--module", "run", "[]", output], { encoding: "utf8" });
+    "--diagnostics", "--explain", ...flags, path.join(dir, "main.ts"), "--module", "run", "[]", output],
+    { encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr + result.stdout);
-  const bindings = [...result.stderr.matchAll(
-    /root=0 binding=(\d+:-?\d+) declaration=(\d+:\d+) extent=(\d+-\d+) predictions=(\d+)/g
-  )].map(([, load, declaration, extent, predictions]) => ({ load, declaration, extent, predictions }));
-  return { bindings, diagnostics: result.stderr, image: path.join(output, "app.tli") };
+  const { version, events } = JSON.parse(fs.readFileSync(path.join(output, "diagnostics.json")));
+  assert.equal(version, 1);
+  const bindings = events.filter(e => e.kind === "binding" && e.root === 0)
+    .map(e => ({ load: `${e.caller}:${e.operand}`, declaration: `${e.module}:${e.slot}`,
+      extent: `${e.start}-${e.end}`, predictions: e.predictions }));
+  return { bindings, events, diagnostics: result.stderr, image: path.join(output, "app.tli") };
 }
 
-function checkBindingWork(diagnostics, modules, functions) {
-  for (const [pattern, count] of [
-    [/^\[turbolight\] decoded-module=\d+$/gm, modules],
-    [/^\[turbolight\] bound-function=\d+ script=\d+$/gm, functions],
+function checkBindingWork(events, modules, functions) {
+  for (const [kind, key, count] of [
+    ["decoded-module", "module", modules],
+    ["bound-function", "id", functions],
+    ["emission", "id", functions],
   ]) {
-    const records = diagnostics.match(pattern) ?? [];
-    assert.equal(records.length, count, diagnostics);
-    assert.equal(new Set(records).size, count, diagnostics);
+    const records = events.filter(event => event.kind === kind);
+    assert.equal(records.length, count, kind);
+    assert.equal(new Set(records.map(e => e[key])).size, count, kind);
   }
 }
 
@@ -375,10 +380,10 @@ for (const shape of ["chain", "star"]) {
           return ${calls.join(" + ") || "x"} + 1;
         }`;
     }
-    const { diagnostics, image } = explainGraph(t, files, ["--no-inline"]);
-    checkBindingWork(diagnostics, count, count * 2); // Initializers and exports.
-    const loads = [...diagnostics.matchAll(/root=\d+ binding=(\d+:-?\d+)/g)].map(m => m[1]);
-    assert.equal(loads.length, count - 1, diagnostics);
+    const { events, image } = explainGraph(t, files, ["--no-inline"]);
+    checkBindingWork(events, count, count * 2); // Initializers and exports.
+    const loads = events.filter(e => e.kind === "binding").map(e => [e.caller, e.operand].join(":"));
+    assert.equal(loads.length, count - 1);
     assert.equal(new Set(loads).size, count - 1);
     const result = run(image, "[0]");
     assert.equal(result.stdout, count + "\n", result.stderr);
@@ -396,8 +401,8 @@ test("deep inline candidates stop at the bytecode budget and retain the remainin
         return ${leaf ? "x" : "next(x)"} + 1 + 2 + 3 + 4 + 5 + 6;
       }`;
   }
-  const { bindings, diagnostics, image } = explainGraph(t, files);
-  checkBindingWork(diagnostics, count, 2 * count);
+  const { bindings, events, image } = explainGraph(t, files);
+  checkBindingWork(events, count, 2 * count);
   assert.ok(bindings.length > 1 && bindings.length < count - 1, bindings.length);
   const result = run(image, "[0]", "[1]");
   assert.equal(result.status, 0, result.stderr);
@@ -406,13 +411,13 @@ test("deep inline candidates stop at the bytecode budget and retain the remainin
 });
 
 test("direct emissions share verified bytecode and keep each caller's field demand", t => {
-  const { diagnostics, image } = explainGraph(t, {
+  const { diagnostics, events, image } = explainGraph(t, {
     "main.ts": `export function pack(x: number) { return {a:x, b:x+1, c:x+2}; }
       export function left(x: number) { return pack(x).a; }
       export function right(x: number) { return pack(x).b; }
       export function run(x: number) { return [left(x), right(x)].join("/"); }`,
   }, ["--no-inline"]);
-  checkBindingWork(diagnostics, 1, 5);
+  checkBindingWork(events, 1, 5);
   const masks = [...diagnostics.matchAll(/field-demand=(\d+)/g)].map(m => m[1]);
   assert.deepEqual(masks.sort(), ["010", "100"], diagnostics);
   const result = run(image, "[3]", '["x"]', "[5]");
@@ -420,7 +425,7 @@ test("direct emissions share verified bytecode and keep each caller's field dema
 });
 
 test("linked predictions follow both -1 loads through a barrel and stop on a cycle", t => {
-  const { bindings, image } = explainGraph(t, {
+  const { bindings, events, image } = explainGraph(t, {
     "main.ts": `import { next } from "./barrel";
       export function run(n: number): number { return n <= 0 ? 1 : next(n - 1); }`,
     "barrel.ts": 'export * from "./step";',
@@ -428,7 +433,8 @@ test("linked predictions follow both -1 loads through a barrel and stop on a cyc
       export function next(n: number): number { return run(n) * 2; }`,
   });
   assert.deepEqual(bindings.map(b => [b.load, b.declaration]), [["0:-1", "2:0"], ["2:-1", "0:0"]]);
-  assert.ok(bindings.every(b => Number(b.predictions) > 0));
+  assert.ok(bindings.every(b => b.predictions > 0));
+  assert.ok(events.some(e => e.kind === "inline" && e.root === 0 && e.module === 2));
   const result = run(image, "[3]");
   assert.equal(result.stdout, "8\n");
   assert.match(result.stderr, /inlinees=[1-9]/);
@@ -477,8 +483,7 @@ test("linked prediction discovery rejects a foreign table for the wrong source",
   const paths = sources.map(([name]) => path.join(dir, name));
   for (const file of paths) fs.writeFileSync(file + ".sites", encodeSites(sources[0][1], []));
   const host = path.resolve(import.meta.dirname, "../v8/out/x64.release/runtime/tlcompile");
-  const result = spawnSync(host, ["--no-enable-lazy-source-positions",
-    "--minimum-invocations-before-optimization=0", "--no-concurrent-recompilation", "-e",
+  const result = spawnSync(host, [...nativeFlags, "-e",
     `Turbolight.compileGraph(${JSON.stringify(sources)}, true, ${JSON.stringify(paths)})`],
     { encoding: "utf8" });
   assert.equal(result.signal, null);

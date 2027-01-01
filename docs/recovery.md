@@ -196,7 +196,7 @@ The results are `6`, `8` and `12`. The middle call reports
 `input=1 reason="not a Number or Oddball" resume=ignition offset=2 recovery=invocation call=2 owner=entry`.
 All three calls report `native=1`, which describes the entry after return.
 All three start in TurboFan. Only the middle call has an entry exit.
-The [image tests](../compiler/image.test.mjs) check this distinction with
+The [invocation tests](../compiler/invocation.test.mjs) check this distinction with
 an independent observer. They load the same image in the host and pass
 `Turbolight.callerTier` to sample both sides of the multiplication. The running
 frames are `turbofan/turbofan`, `turbofan/ignition`, then

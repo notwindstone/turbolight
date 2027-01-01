@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { nativeFlags, sidecarFlags } from "./flags.ts";
 import { compileUnit } from "./frontend.ts";
 import { encodeSites, generatedSites } from "./sites.ts";
 
@@ -50,8 +51,7 @@ test("bind sites in the selected closure, including after folding and type erasu
   }
   function emit(factory, buffer = encodeSites(javascript, sites)) {
     fs.writeFileSync(bindings, buffer);
-    return execute(["--no-enable-lazy-source-positions", "--no-concurrent-recompilation",
-      "--minimum-invocations-before-optimization=0", "--module", "load.mjs", "-e",
+    return execute([...nativeFlags, "--module", "load.mjs", "-e",
       `Turbolight.emitAot(app.${factory}(), globalThis.arguments[0]);`],
       { TURBOLIGHT_SITES_FILE: bindings, TURBOLIGHT_TRACE_HINTS: "1" });
   }
@@ -61,8 +61,7 @@ test("bind sites in the selected closure, including after folding and type erasu
   }
   assert.deepEqual(bound(emit("first")), ["Mul"]);
   assert.deepEqual(bound(emit("second")), ["Add"]);
-  const loaded = execute(["--no-sparkplug", "--no-maglev", "--no-turbofan",
-    "--module", "load.mjs", "-e", `
+  const loaded = execute([...sidecarFlags, "--module", "load.mjs", "-e", `
       const run = app.second();
       Turbolight.loadAot(run, globalThis.arguments[0]);
       print(run(1.5), Turbolight.isOptimized(run));

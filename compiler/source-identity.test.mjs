@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { buildImage, parseCli } from "./compile.ts";
+import { sidecarFlags } from "./flags.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
 
@@ -56,7 +57,7 @@ function loadVariant(out, target, from, to, accepted) {
   assert.equal(variant.length, original.length);
   fs.writeFileSync(file, variant);
   const result = spawnSync(path.join(root, "v8/out/x64.release/d8"), [
-    "--no-sparkplug", "--no-maglev", "--no-turbofan", "--module", "load.mjs",
+    ...sidecarFlags, "--module", "load.mjs",
     "-e", `const run = ${target};
       Turbolight.loadAot(run, "entry.aot");
       print(run(3), Turbolight.isOptimized(run));`,

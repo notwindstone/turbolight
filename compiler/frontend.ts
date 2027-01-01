@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { decode, encode } from "@jridgewell/sourcemap-codec";
 import metadata from "typescript/package.json" with { type: "json" };
+import { measure, type Diagnostics } from "./diagnostics.ts";
 import * as ts from "./typescript.ts";
 import { createVirtualObjects } from "./virtual-objects.ts";
 import { analyzeEscapes, type EscapeModule } from "./escape.ts";
@@ -99,16 +100,17 @@ const options = {
   newLine: ts.NewLineKind.LF,
 };
 
-export function compileUnit(input: string): Unit {
-  const api = new ts.API();
+export function compileUnit(input: string, report?: Diagnostics): Unit {
+  const api = new ts.API(report ? { collectTiming: true } : undefined);
   try {
     const file = path.resolve(input);
-    const program = api.createProgram([file], options);
-    checkProgram(program);
+    const program = measure(report, "program", () => api.createProgram([file], options));
+    measure(report, "check", () => checkProgram(program));
     const shapes = new ProgramPredictions();
-    const unit = analyzeModule(program, file, shapes);
+    const unit = analyzeModule(api, program, file, shapes, report);
     shapes.resolve();
     checkRuntimeImports(api.createSourceFile("module.mjs", unit.javascript).sourceFile, file);
+    if (report) report.typescript = api.getTimingInfo().totals;
     return unit;
   } finally {
     api.close();
@@ -230,13 +232,14 @@ class ProgramPredictions {
   }
 }
 
-function analyzeModule(program: ts.Program, file: string, shapes: ProgramPredictions, identity?: string): Unit {
+function analyzeModule(api: ts.API, program: ts.Program, file: string, shapes: ProgramPredictions,
+                       report?: Diagnostics, identity?: string): Unit {
   const checker = program.getProject().checker;
   const source = program.getSourceFile(file);
   if (!source) throw new Error("Missing TypeScript source: " + file);
   let javascript: string | undefined;
   let mapText: string | undefined;
-  const result = program.getJavaScriptEmit([file]);
+  const result = measure(report, "emit", () => program.getJavaScriptEmit([file]));
   if (result.diagnostics.length) throw new Error(ts.formatDiagnostics(result.diagnostics, program));
   for (const [name, data] of result.outputFiles) {
     if (/\.m?js$/.test(name)) javascript = data.text;
@@ -252,7 +255,17 @@ function analyzeModule(program: ts.Program, file: string, shapes: ProgramPredict
     exports: [], moduleSites: [], moduleCalls: [], allocations: [],
   };
   const span = (node: ts.Node): Span => [node.getStart(source), node.end];
-  const queries = ts.moduleQueries(source, checker);
+  const queries = ts.moduleQueries(api, source, checker, node => {
+    if (!ts.isBinaryExpression(node)) {
+      if (!unaryOperations.has(node.operator)) return undefined;
+      return node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken
+        ? "update" : "read";
+    }
+    const op = node.operatorToken.kind;
+    if (operations.has(op)) return "read";
+    if (compoundOperations.has(op) && !ts.isElementAccessExpression(node.left)) return "update";
+    return undefined;
+  }, report);
   const type = (node: ts.Node) => queries.getTypeAtLocation(node);
   const numeric = (node: ts.Node) => isNumber(type(node));
   const stringy = (node: ts.Node) => isString(type(node));
@@ -629,10 +642,11 @@ function analyzeModule(program: ts.Program, file: string, shapes: ProgramPredict
         walk(node.operand);
         const op = unaryOperations.get(node.operator);
         if (op) {
+          const operand = queries.updatePrediction(node.operand) ?? type(node.operand);
           sites.push({
             kind: "unary", anchor: node.getStart(source), op, span: span(node),
-            operand: queries.typeToString(type(node.operand)),
-            prediction: numeric(node.operand) ? "Number" : null,
+            operand: queries.typeToString(operand),
+            prediction: isNumber(operand) ? "Number" : null,
           });
         }
         return;
@@ -678,23 +692,17 @@ function analyzeModule(program: ts.Program, file: string, shapes: ProgramPredict
         walk(node.left);
         walk(node.right);
         const op = operations.get(node.operatorToken.kind);
-        if (op) {
-          const pred = numeric(node.left) && numeric(node.right) ? "Number"
-            : (op[0] === "compare" || op[1] === "Add") && stringy(node.left) && stringy(node.right) ? "String"
+        if (op || compoundOp) {
+          const kind = op?.[0] ?? "binary";
+          const name = op?.[1] ?? compoundOp!;
+          const left = queries.updatePrediction(node.left) ?? type(node.left);
+          const right = type(node.right);
+          const prediction = isNumber(left) && isNumber(right) ? "Number"
+            : (kind === "compare" || name === "Add") && isString(left) && isString(right) ? "String"
             : null;
           sites.push({
-            kind: op[0], anchor: node.left.end, op: op[1], span: span(node),
-            operands: [node.left, node.right].map(n => queries.typeToString(type(n))),
-            prediction: pred,
-          });
-        } else if (compoundOp) {
-          const pred = numeric(node.left) && numeric(node.right) ? "Number"
-            : compoundOp === "Add" && stringy(node.left) && stringy(node.right) ? "String"
-            : null;
-          sites.push({
-            kind: "binary", anchor: node.left.end, op: compoundOp, span: span(node),
-            operands: [node.left, node.right].map(n => queries.typeToString(type(n))),
-            prediction: pred,
+            kind, anchor: node.left.end, op: name, span: span(node),
+            operands: [queries.typeToString(left), queries.typeToString(right)], prediction,
           });
         }
         return;
@@ -803,19 +811,19 @@ export function canPrepareClasses(javascript: string) {
 // Use TS's project resolution for source lookup, but only traverse requests
 // that survived emit. The graph index identifies an instance, independently
 // of source hashes. Reserve the index before following edges to close cycles.
-export function compileProgram(input: string) {
-  const api = new ts.API();
+export function compileProgram(input: string, report?: Diagnostics) {
+  const api = new ts.API(report ? { collectTiming: true } : undefined);
   try {
     const entry = fs.realpathSync(input);
-    const program = api.createProgram([entry], {
+    const program = measure(report, "program", () => api.createProgram([entry], {
       ...options, moduleResolution: ts.ModuleResolutionKind.Bundler,
       // Even side-effect-only files get their own lexical environment.
       moduleDetection: ts.ModuleDetectionKind.Force,
       allowJs: true, rewriteRelativeImportExtensions: true,
       // In-memory emit must not collide with JavaScript inputs.
       rootDir: path.parse(entry).root, outDir: path.resolve(path.dirname(entry), ".turbolight-emit"),
-    });
-    checkProgram(program);
+    }));
+    measure(report, "check", () => checkProgram(program));
     const files = [entry];
     const ids = new Map([[entry, 0]]);
     const modules: Unit[] = [];
@@ -824,7 +832,7 @@ export function compileProgram(input: string) {
     const name = (id: number) => id ? `module-${id}.mjs` : "module.mjs";
     for (const file of files) {
       const id = modules.length;
-      const unit = analyzeModule(program, file, shapes, path.relative(path.dirname(entry), file));
+      const unit = analyzeModule(api, program, file, shapes, report, path.relative(path.dirname(entry), file));
       modules.push(unit);
       using parsed = api.createSourceFile(name(id), unit.javascript);
       const js = parsed.sourceFile;
@@ -871,6 +879,7 @@ export function compileProgram(input: string) {
       unit.javascript = unit.javascript.replace(/\/\/# sourceMappingURL=.*$/, "//# sourceMappingURL=" + name(id) + ".map");
     }
     shapes.resolve();
+    if (report) report.typescript = api.getTimingInfo().totals;
     return { modules, linked };
   } finally {
     api.close();

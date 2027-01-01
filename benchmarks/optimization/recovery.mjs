@@ -16,6 +16,7 @@ const host = path.join(runtime, "tlcompile");
 const runner = path.join(runtime, "dist/tlrun");
 const { values } = parseArgs({ options: {
   rounds: { type: "string", default: "3" }, json: { type: "string" },
+  probe: { type: "string" }, list: { type: "boolean" },
 } });
 const rounds = Number(values.rounds);
 if (!Number.isSafeInteger(rounds) || rounds < 1) throw Error("Expected positive --rounds");
@@ -33,6 +34,13 @@ const probes = [
     source: `export function times(x: number) { return x * 2; }
       export function run(x: number) { return times(x); }` },
 ];
+if (values.list) {
+  console.log(JSON.stringify(probes.map(p => p.name)));
+  process.exit(0);
+}
+const selected = values.probe === undefined ? probes : probes.filter(p => p.name === values.probe);
+if (!selected.length) throw Error("Unknown probe " + values.probe);
+
 const hits = Array(1024).fill(false);
 const sequences = {
   hits, recovered: [false, true, ...hits],
@@ -163,7 +171,7 @@ try {
   const results = { node: process.version, bun: run(bun, "--version").stdout.trim(), rounds,
     hostSha256: digest(host), runnerSha256: digest(runner), probes: {} };
   console.log(`Node ${results.node}, Bun ${results.bun}, ${rounds} rounds (median, minimum, maximum)`);
-  for (const probe of probes) {
+  for (const probe of selected) {
     const frozen = benchmark(probe, "default");
     const compat = benchmark(probe, "compat");
     assert.equal(frozen.js, compat.js);

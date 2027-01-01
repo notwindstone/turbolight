@@ -31,11 +31,14 @@ Runtime          tlrun → validate → restore realm → link → install
    TypeScript program to emit strict JavaScript, source maps and predictions.
    The [driver](compiler/compile.ts) passes each module's temporary site table
    to `tlcompile`. The driver also obtains an eager bytecode cache in a
-   separate process with deployment flags.
+   separate process with [deployment flags](compiler/flags.ts). The host
+   reads its profile once from the environment the driver constructs.
 2. **Bind.** V8 links module cells. The host checks each prediction against
    the actual function and Ignition instruction. A [binding session](docs/frontend.md#linked-bindings)
    shares verified offsets, feedback slots, literal layouts and module loads
-   across the native bodies of one module build. Ambiguous sites keep
+   across the native bodies of one module build. Once candidates are
+   finalized, graph passes can look up declarations by function identity or
+   by referring script and signed load. Ambiguous sites keep
    ordinary JavaScript behavior.
 3. **Optimize.** TurboFan builds a graph with control, effects and frame
    states. Each emission owns its handles, guards, field demand and private
@@ -120,6 +123,7 @@ operations, dynamic code and recovery.
 
 | Guide | What it explains |
 | --- | --- |
+| [Compiler diagnostics](docs/diagnostics.md) | Phase boundaries, query counts, binding identities and native emission events |
 | [Frontend and binding](docs/frontend.md) | Source identity, checker queries, site tables, layout predictions and live module bindings |
 | [Calls and objects](docs/calls.md) | Inlining, private signatures, field demand, aliasing, writeback and deferred publication |
 | [Recovery](docs/recovery.md) | Local and regional alternatives, direct argument exits and coordinated deoptimization |

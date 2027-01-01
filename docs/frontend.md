@@ -36,7 +36,17 @@ declaration handles while the session is live and closes it even on errors.
 
 [Native queries](../compiler/typescript.ts) cross a process boundary.
 The frontend batches identifier and operand queries and caches results
-only for the current module. It checks library provenance from the
+only for the current module. TypeScript formats distinct operand types in
+batches of up to 256. For arithmetic updates to a simple identifier, an
+exact `number` or `string` declaration supplies a speculative operand
+prediction. The lookup uses symbol identity, including for captured locals.
+The operand label can therefore describe the declaration even where a
+flow-sensitive query would narrow it to a literal. Union types and other
+updates still use location queries. These predictions stay separate from
+the location types used by layout and escape analyses. Strict checking
+still runs on every input. See [phase measurements](diagnostics.md).
+
+The frontend checks library provenance from the
 declaration's file metadata, avoiding a transfer of the entire library
 syntax tree. After rewriting imports, one additional parser handles all
 generated JavaScript for [site binding](../compiler/sites.ts). Each temporary
@@ -99,6 +109,11 @@ and retired formats TLS2 through TLSB that carried executable plans.
 A declaration with the wrong arity cannot specialize. Rebuild the
 frontend and host together when changing this contract.
 
+The wire format stays independent of internal representations. The reader
+decodes the mode into `TurbolightCallMode`. After discarding ambiguous
+operations the binder splits callback name lists once per verified bytecode
+body. Only an emission can resolve these names to live functions.
+
 ## Linked bindings
 
 The build host and installer index the linked modules in image order.
@@ -126,6 +141,13 @@ identity check against the actual linked cell.
 | One emission | `TurbolightFunction` pairs those facts with rooted closures, binding identities and the caller's private signature. |
 | One graph | `TurbolightSites` indexes those functions and owns graph nodes, maps, expansion budgets and backend labels. |
 
+The binder grows local and imported candidate vectors before moving them
+into `TurbolightSites::Finalize`. Only then does it index candidate addresses.
+The owner cannot be copied or moved and exposes read-only candidate lists.
+`ForLoad` serves both graph building and object analysis. `CallTargets`
+keeps named callback candidates local to the referring script and preserves
+the original first-match order and four-target limit.
+
 The host considers all direct loads. It follows further loads for potential
 inlinees within a bytecode budget, charging the full caller body before
 queuing its children. Local closed groups have their own size limits.
@@ -133,7 +155,8 @@ With `--no-inline`, imported callees do not trigger a transitive walk.
 A target beyond the budget can still run through an ordinary JS call.
 Factory mode discovers closures individually and uses separate sessions.
 
-In `--explain`, `decoded-module` and `bound-function` count actual table
+In [structured diagnostics](diagnostics.md) and `--explain`,
+`decoded-module` and `bound-function` count actual table
 decodes and bytecode bindings. Each `root=… binding=…` line records a
 candidate visit for one emission. For example, `binding=1:-1 declaration=2:0`
 means the first import of module 1 resolves to the first local export of

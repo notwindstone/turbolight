@@ -8,6 +8,8 @@ import { canPrepareClasses, compileProgram, compileUnit, reachableExports } from
 import { at, type Unit } from "./ir.ts";
 import { encodeGraph, encodeImage } from "./image.ts";
 import { prepareSites, encodeSites } from "./sites.ts";
+import { cacheFlags, nativeFlags } from "./flags.ts";
+import { Diagnostics, measure } from "./diagnostics.ts";
 import { API } from "./typescript.ts";
 
 export interface CliOptions {
@@ -19,6 +21,7 @@ export interface CliOptions {
   direct: boolean;
   frozen: boolean;
   explain: boolean;
+  diagnostics: boolean;
   inline: boolean;
   scalarCalls: boolean;
   unboxed: boolean;
@@ -30,7 +33,7 @@ export interface CliOptions {
 }
 
 const USAGE =
-  "Usage: compile.mjs [--host <path>] [--no-field-pruning] [--compat|--frozen-intrinsics] [--explain] [--private-buffers|--no-private-buffers] [--keep-buffer-zeroing] [--no-inline] [--no-scalar-calls] [--unboxed-calls|--no-unboxed-calls] <input.ts> <exported factory|--module> <entry[,helper...]> <JSON argument array> <new directory>";
+  "Usage: compile.mjs [--host <path>] [--no-field-pruning] [--compat|--frozen-intrinsics] [--explain] [--diagnostics] [--private-buffers|--no-private-buffers] [--keep-buffer-zeroing] [--no-inline] [--no-scalar-calls] [--unboxed-calls|--no-unboxed-calls] <input.ts> <exported factory|--module> <entry[,helper...]> <JSON argument array> <new directory>";
 
 const DEFAULT_HOST = fileURLToPath(new URL("../v8/out/x64.release/runtime/tlcompile", import.meta.url));
 
@@ -44,6 +47,7 @@ export function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv = proce
       module: { type: "boolean", default: false },
       compat: { type: "boolean", default: false },
       "frozen-intrinsics": { type: "boolean", default: false },
+      diagnostics: { type: "boolean", default: false },
       explain: { type: "boolean", default: false },
       "private-buffers": { type: "boolean", default: false },
       "no-private-buffers": { type: "boolean", default: false },
@@ -98,6 +102,7 @@ export function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv = proce
     direct,
     frozen,
     explain: values.explain,
+    diagnostics: values.diagnostics,
     privateBuffers: !values["no-private-buffers"],
     keepZeroing: values["keep-buffer-zeroing"],
     inline: !values["no-inline"],
@@ -109,10 +114,39 @@ export function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv = proce
   };
 }
 
-const cacheFlags = ["--no-sparkplug", "--no-maglev", "--no-turbofan",
-  "--no-use-ic", "--no-concurrent-recompilation", "--regexp-interpret-all"];
-const nativeFlags = ["--no-enable-lazy-source-positions",
-  "--minimum-invocations-before-optimization=0", "--no-concurrent-recompilation"];
+// A new process for each phase keeps the cache tag independent of
+// optimization flags. Clear inherited compiler inputs before selecting the
+// current profile and give the optimizer sole ownership of the event file.
+export function hostEnvironment(config: CliOptions, inherited: NodeJS.ProcessEnv,
+                                sites?: string, diagnostics?: string) {
+  const env = { ...inherited };
+  delete env.TURBOLIGHT_HINTS_FILE;
+  delete env.TURBOLIGHT_SITES_FILE;
+  delete env.TURBOLIGHT_DIAGNOSTICS_FILE;
+  if (sites) env.TURBOLIGHT_SITES_FILE = sites;
+  if (diagnostics) env.TURBOLIGHT_DIAGNOSTICS_FILE = diagnostics;
+  for (const [key, enabled] of Object.entries({
+    TURBOLIGHT_FROZEN: config.frozen,
+    TURBOLIGHT_EXPLAIN: config.explain,
+    TURBOLIGHT_PRIVATE_BUFFERS: config.privateBuffers,
+    TURBOLIGHT_KEEP_ZEROING: config.keepZeroing,
+    TURBOLIGHT_CLOSED_CALLS: config.closedCalls,
+  })) {
+    if (enabled) env[key] = "1";
+    else delete env[key];
+  }
+  return env;
+}
+
+function runHost(config: CliOptions, report: Diagnostics | undefined,
+                 phase: "cacheProcess" | "nativeProcess", args: string[], sites?: string) {
+  const native = phase === "nativeProcess";
+  const flags = native
+    ? [...nativeFlags, ...(config.direct && config.inline ? [] : ["--no-turbo-inlining"])]
+    : cacheFlags;
+  const env = hostEnvironment(config, process.env, sites, native ? report?.eventPath : undefined);
+  measure(report, phase, () => execFileSync(config.host, [...flags, ...args], { stdio: "inherit", env }));
+}
 
 // Run in the compiler host. Never evaluate an application module here.
 // Export slots include only local declarations, so aliases and re-exports
@@ -178,112 +212,87 @@ function writeGraphInputs(config: CliOptions, units: Unit[], dir: string) {
   });
 }
 
-function buildGraph(config: CliOptions, units: Unit[], dir: string, env: NodeJS.ProcessEnv) {
+function buildGraph(config: CliOptions, units: Unit[], dir: string, report?: Diagnostics) {
   const manifest = path.join(dir, "graph.json");
-  const paths = writeGraphInputs(config, units, dir);
+  const paths = measure(report, "sites", () => writeGraphInputs(config, units, dir), units.length);
   fs.writeFileSync(manifest, JSON.stringify(paths));
   for (const link of [false, true]) {
-    const flags = link ? [...nativeFlags, ...(config.inline ? [] : ["--no-turbo-inlining"])] : cacheFlags;
-    execFileSync(config.host, [...flags, "-e", graphDriver, "--", manifest,
-      link ? "1" : "0", JSON.stringify(config.names)], { stdio: "inherit", env });
+    runHost(config, report, link ? "nativeProcess" : "cacheProcess", [
+      "-e", graphDriver, "--", manifest, link ? "1" : "0", JSON.stringify(config.names),
+    ]);
   }
-  const table: { requests: number[]; slots: number[] }[] = JSON.parse(fs.readFileSync(manifest, "utf8"));
-  const records = paths.map(([name, script], i) => {
-    const { requests, slots } = at(table, i);
-    function consume(suffix: string) {
-      const bytes = fs.readFileSync(script + suffix);
-      fs.unlinkSync(script + suffix);
-      return bytes;
-    }
-    fs.unlinkSync(script + ".sites");
-    return { name, source: at(units, i).javascript, bytecode: consume(".cache"),
-      requests, initializer: consume(".init"),
-      bodies: slots.map(slot => ({ slot, code: consume("." + slot) })) };
+  return measure(report, "package", () => {
+    const table: { requests: number[]; slots: number[] }[] = JSON.parse(fs.readFileSync(manifest, "utf8"));
+    const records = paths.map(([name, script], i) => {
+      const { requests, slots } = at(table, i);
+      function consume(suffix: string) {
+        const bytes = fs.readFileSync(script + suffix);
+        fs.unlinkSync(script + suffix);
+        return bytes;
+      }
+      fs.unlinkSync(script + ".sites");
+      return { name, source: at(units, i).javascript, bytecode: consume(".cache"),
+        requests, initializer: consume(".init"),
+        bodies: slots.map(slot => ({ slot, code: consume("." + slot) })) };
+    });
+    fs.writeFileSync(path.join(dir, "app.tli"), encodeGraph(records, at(config.names, 0), config.frozen));
+    return records.reduce((total, record) => total + 1 + record.bodies.length, 0);
   });
-  fs.writeFileSync(path.join(dir, "app.tli"), encodeGraph(records, at(config.names, 0), config.frozen));
 }
 
-export function buildImage(config: CliOptions) {
-  const { input, factory, json, output, direct, frozen, explain, inline, host } = config;
-  const program = direct ? compileProgram(input) : { modules: [compileUnit(input)], linked: false };
-  const dir = path.resolve(output);
-  let createdDir = false;
-  try {
-    fs.mkdirSync(dir);
-    createdDir = true;
-    // Keep the harness separate so all engines execute the exact emitted module.
-    fs.writeFileSync(path.join(dir, "load.mjs"),
-      'import * as app from "./module.mjs";\nglobalThis.app = app;\n');
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    delete env.TURBOLIGHT_HINTS_FILE;
-    if (config.privateBuffers) env.TURBOLIGHT_PRIVATE_BUFFERS = "1";
-    else delete env.TURBOLIGHT_PRIVATE_BUFFERS;
-    if (config.keepZeroing) env.TURBOLIGHT_KEEP_ZEROING = "1";
-    else delete env.TURBOLIGHT_KEEP_ZEROING;
-    if (config.closedCalls) env.TURBOLIGHT_CLOSED_CALLS = "1";
-    else delete env.TURBOLIGHT_CLOSED_CALLS;
-    if (frozen) env.TURBOLIGHT_FROZEN = "1";
-    else delete env.TURBOLIGHT_FROZEN;
-    delete env.TURBOLIGHT_EXPLAIN;
-    if (program.linked) {
-      if (explain) env.TURBOLIGHT_EXPLAIN = "1";
-      return buildGraph(config, program.modules, dir, env);
-    }
-    const unit = at(program.modules, 0);
-    const { sourceMap, ir } = unit;
-    const names = direct ? reachableExports(ir, config.names) : [...config.names];
+function buildSingle(config: CliOptions, unit: Unit, dir: string, report?: Diagnostics) {
+  const { factory, json, direct, frozen, explain } = config;
+  const { sourceMap, ir, javascript } = unit;
+  const names = direct ? reachableExports(ir, config.names) : [...config.names];
+  if (names.length > 4096) throw new Error("Too many native functions");
+  const script = path.join(dir, "module.mjs");
+  const bindings = path.join(dir, "module.sites");
+  const native = path.join(dir, "entry.aot");
+  measure(report, "sites", () => {
     const { sites, calls } = moduleSites(unit, config);
-    const { javascript } = unit;
-    if (names.length > 4096) throw new Error("Too many native functions");
-    const script = path.join(dir, "module.mjs");
-    const bindings = path.join(dir, "module.sites");
-    const native = path.join(dir, "entry.aot");
     fs.writeFileSync(script, javascript);
     fs.writeFileSync(script + ".map", JSON.stringify(sourceMap));
     fs.writeFileSync(path.join(dir, "module.ir.json"), JSON.stringify({ ...ir, frozenIntrinsics: frozen, nativeEntries: names, generatedSites: sites, callHints: calls }, null, 2) + "\n");
     fs.writeFileSync(bindings, encodeSites(javascript, sites, calls));
-    env.TURBOLIGHT_SITES_FILE = bindings;
-    if (explain) {
-      env.TURBOLIGHT_EXPLAIN = "1";
-      console.error(`intrinsics=${frozen ? "frozen" : "compatible"} entries=${names.join(",")}`);
-      for (const { target, span, requires } of ir.builtinCalls) {
-        console.error(`candidate=${target} span=${span.join("..")} requires=${requires.join(",")}`);
-      }
+  });
+  if (explain) {
+    console.error(`intrinsics=${frozen ? "frozen" : "compatible"} entries=${names.join(",")}`);
+    for (const { target, span, requires } of ir.builtinCalls) {
+      console.error(`candidate=${target} span=${span.join("..")} requires=${requires.join(",")}`);
     }
-    // V8 validates the runtime flag hash when deserializing. Build the eager
-    // cache with the deployment flags, without running module initialization.
-    const cache = path.join(dir, "module.cache");
-    execFileSync(host, [
-      ...cacheFlags, "-e",
-      "writeFile(arguments[1], Turbolight.cacheModule(read(arguments[0])));",
-      "--", script, cache,
-    ], { stdio: "inherit", env });
-    execFileSync(host, [
-      ...nativeFlags,
-      ...(direct && inline ? [] : ["--no-turbo-inlining"]),
-      ...(direct ? [] : ["--module", path.join(dir, "load.mjs")]), "-e", `
-        const [source, factory, names, args, output, evalModule] = globalThis.arguments;
-        if (factory && !Object.hasOwn(app, factory)) throw new Error("Missing factory export");
-        const entries = JSON.parse(names);
-        if (factory === "" && Turbolight.cacheModule.length >= 4) {
-          Turbolight.cacheModule(read(source), output, evalModule === "1", entries);
-        } else {
-          // Factory closures and saved hosts without batch emission.
-          const instance = factory === ""
-            ? Turbolight.cacheModule(read(source), output + ".init", evalModule === "1")
-            : app[factory](...JSON.parse(args));
-          const seen = new Set();
-          for (const [index, name] of entries.entries()) {
-            const closure = Object.getOwnPropertyDescriptor(instance, name)?.value;
-            if (typeof closure !== "function" || seen.has(closure))
-              throw new Error("Missing or duplicate closure " + name);
-            seen.add(closure);
-            Turbolight.emitAot(closure, index ? output + "." + index : output);
-          }
+  }
+  // V8 validates the runtime flag hash when deserializing. Build the eager
+  // cache with the deployment flags, without running module initialization.
+  const cache = path.join(dir, "module.cache");
+  runHost(config, report, "cacheProcess", [
+    "-e", "writeFile(arguments[1], Turbolight.cacheModule(read(arguments[0])));",
+    "--", script, cache,
+  ]);
+  runHost(config, report, "nativeProcess", [
+    ...(direct ? [] : ["--module", path.join(dir, "load.mjs")]), "-e", `
+      const [source, factory, names, args, output, evalModule] = globalThis.arguments;
+      if (factory && !Object.hasOwn(app, factory)) throw new Error("Missing factory export");
+      const entries = JSON.parse(names);
+      if (factory === "" && Turbolight.cacheModule.length >= 4) {
+        Turbolight.cacheModule(read(source), output, evalModule === "1", entries);
+      } else {
+        // Factory closures and saved hosts without batch emission.
+        const instance = factory === ""
+          ? Turbolight.cacheModule(read(source), output + ".init", evalModule === "1")
+          : app[factory](...JSON.parse(args));
+        const seen = new Set();
+        for (const [index, name] of entries.entries()) {
+          const closure = Object.getOwnPropertyDescriptor(instance, name)?.value;
+          if (typeof closure !== "function" || seen.has(closure))
+            throw new Error("Missing or duplicate closure " + name);
+          seen.add(closure);
+          Turbolight.emitAot(closure, index ? output + "." + index : output);
         }
-      `, "--", script, direct ? "" : factory, JSON.stringify(names), json, native,
-         direct && ir.classes?.length && canPrepareClasses(javascript) ? "1" : "0",
-    ], { stdio: "inherit", env });
+      }
+    `, "--", script, direct ? "" : factory, JSON.stringify(names), json, native,
+       direct && ir.classes?.length && canPrepareClasses(javascript) ? "1" : "0",
+  ], bindings);
+  measure(report, "package", () => {
     fs.writeFileSync(path.join(dir, "app.tli"), encodeImage({
       javascript, factory, member: at(names, 0), json, direct, frozen,
       ...(direct && { initializer: fs.readFileSync(native + ".init") }),
@@ -293,17 +302,41 @@ export function buildImage(config: CliOptions) {
       bytecode: fs.readFileSync(cache),
       native: fs.readFileSync(native),
     }));
-    if (direct) fs.unlinkSync(native + ".init");
-    names.slice(1).forEach((_, i) => fs.unlinkSync(native + "." + (i + 1)));
-    fs.unlinkSync(cache);
-    fs.unlinkSync(bindings);
+  });
+  if (direct) fs.unlinkSync(native + ".init");
+  names.slice(1).forEach((_, i) => fs.unlinkSync(native + "." + (i + 1)));
+  fs.unlinkSync(cache);
+  fs.unlinkSync(bindings);
+  return names.length + Number(direct);
+}
+
+export function buildImage(config: CliOptions) {
+  const { input, output, direct } = config;
+  const dir = path.resolve(output);
+  const report = config.diagnostics ? new Diagnostics(dir) : undefined;
+  const program = measure(report, "frontend", () => direct
+    ? compileProgram(input, report)
+    : { modules: [compileUnit(input, report)], linked: false });
+  // Refuse existing outputs before entering the cleanup scope.
+  fs.mkdirSync(dir);
+  try {
+    fs.writeFileSync(path.join(dir, "load.mjs"),
+      'import * as app from "./module.mjs";\nglobalThis.app = app;\n');
+    const bodies = program.linked
+      ? buildGraph(config, program.modules, dir, report)
+      : buildSingle(config, at(program.modules, 0), dir, report);
+    report?.finish(program.modules.length, bodies);
   } catch (error) {
-    if (createdDir) fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
     throw error;
   }
 }
 
 export function main(argv = process.argv.slice(2)) {
+  if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
+    console.log(USAGE);
+    return;
+  }
   let config: CliOptions;
   try {
     config = parseCli(argv);

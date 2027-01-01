@@ -5,16 +5,53 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { checkRecovery, invocation, parseTrace } from "./recovery.mjs";
+import { compileFixture, root } from "./test-support.mjs";
 
-const root = path.resolve(import.meta.dirname, "..");
 const runtime = path.join(root, "v8/out/x64.release/runtime");
 
-for (const profile of ["frozen", "compat"]) {
+function relocateRuntime(dir) {
+  for (const name of ["tlrun", "snapshot_blob.bin", "snapshot_frozen.bin", "icudtl.dat"]) {
+    fs.copyFileSync(path.join(runtime, "dist", name), path.join(dir, name));
+  }
+  return (...args) => spawnSync(path.join(dir, "tlrun"), args, {
+    cwd: dir, env: {}, encoding: "utf8",
+  });
+}
+
+for (const [profile, traceProfile, flags, selected, other] of [
+  ["frozen", "default", [], "snapshot_frozen.bin", "snapshot_blob.bin"],
+  ["compat", "compat", ["--compat"], "snapshot_blob.bin", "snapshot_frozen.bin"],
+]) {
+  test(`runner requires a matching snapshot before evaluating the image (${profile})`, t => {
+    const { image } = compileFixture(t, `
+      const frozen = Object.isFrozen(Array.prototype);
+      if (frozen !== ${profile === "frozen"}) throw Error("ran under wrong profile");
+      export function run() { return frozen; }
+    `, "--module", "run", flags);
+    const dir = path.dirname(image);
+    const run = relocateRuntime(dir);
+    const matched = run("--trace", image, "[]");
+    assert.equal(matched.status, 0, matched.stderr);
+    assert.equal(matched.stdout, profile === "frozen" ? "true\n" : "false\n");
+    checkRecovery(parseTrace(matched.stderr, 1, traceProfile),
+      { nativePrefix: 1, execution: "native", helpers: [[]] });
+
+    // Leave the other profile's blob available to catch accidental fallback.
+    const snapshot = path.join(dir, selected);
+    fs.unlinkSync(snapshot);
+    const missing = run(image);
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /Missing Turbolight snapshot/);
+    assert.ok(missing.stderr.includes(selected), missing.stderr);
+    fs.copyFileSync(path.join(dir, other), snapshot);
+    const swapped = run(image);
+    assert.equal(swapped.status, 1);
+    assert.match(swapped.stderr, /snapshot intrinsics profile mismatch/);
+    assert.doesNotMatch(swapped.stderr, /ran under wrong profile/);
+  });
+
   test(`runner preserves UTF-8 bytes in results and exceptions (${profile})`, t => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-output-"));
-    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const source = path.join(dir, "output.ts");
-    fs.writeFileSync(source, `
+    const { image } = compileFixture(t, `
       let conversions = 0;
       export function run(value: string, mode?: string, amount?: number) {
         if (mode === "scale") return value + amount! * 2;
@@ -27,14 +64,9 @@ for (const profile of ["frozen", "compat"]) {
         }};
         return value;
       }
-    `);
-    const output = path.join(dir, "image");
-    const flags = profile === "compat" ? ["--compat"] : [];
-    execFileSync(process.execPath, [path.join(import.meta.dirname, "compile.mjs"),
-      ...flags, source, "--module", "run", "[]", output]);
+    `, "--module", "run", flags, "output.ts");
     const run = (calls, { trace = false, ...options } = {}) => spawnSync(path.join(runtime, "dist/tlrun"),
-      [...(trace ? ["--trace"] : []), path.join(output, "app.tli"),
-       ...calls.map(args => JSON.stringify(args))], options);
+      [...(trace ? ["--trace"] : []), image, ...calls.map(args => JSON.stringify(args))], options);
 
     // Compare bytes directly. The differential observer escapes zeros in JSON.
     const values = ["", "\0", "a\0b", "\0é\n🪴\0", "\ud800"];
@@ -45,7 +77,7 @@ for (const profile of ["frozen", "compat"]) {
     const traced = run([["a\0b", "scale", "4"], ["c\0d", "scale", 5]], { trace: true });
     assert.equal(traced.status, 0, traced.stderr.toString());
     assert.deepEqual(traced.stdout, Buffer.from("a\0b8\nc\0d10\n"));
-    checkRecovery(parseTrace(traced.stderr.toString(), 2, profile === "frozen" ? "default" : "compat"),
+    checkRecovery(parseTrace(traced.stderr.toString(), 2, traceProfile),
       { nativePrefix: 2, execution: [invocation(2), "native"] });
     for (const mode of ["throw", "reject", "convert"]) {
       const failure = run([["ok"], [mode === "convert" ? "" : "bad\0é", mode], ["unreached"]]);
@@ -113,12 +145,7 @@ test("relocated runtime handles dynamic JS, an input miss and sustained native r
   fs.renameSync(path.join(build, "app.tli"), image);
   fs.rmSync(build, { recursive: true });
   fs.unlinkSync(file);
-  for (const name of ["tlrun", "snapshot_blob.bin", "snapshot_frozen.bin", "icudtl.dat"]) {
-    fs.copyFileSync(path.join(runtime, "dist", name), path.join(dir, name));
-  }
-  const run = (...args) => spawnSync(path.join(dir, "tlrun"), args, {
-    cwd: dir, env: {}, encoding: "utf8",
-  });
+  const run = relocateRuntime(dir);
   const result = run("--trace", "app.tli", ...calls);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, expected);
@@ -137,15 +164,6 @@ test("relocated runtime handles dynamic JS, an input miss and sustained native r
   assert.equal(badArgs.status, 1);
   assert.match(badArgs.stderr, /JSON array/);
   assert.match(result.stderr, /intrinsics=frozen freeze_us=0\b/);
-  const frozen = path.join(dir, "snapshot_frozen.bin");
-  fs.unlinkSync(frozen);
-  const missing = run("app.tli");
-  assert.equal(missing.status, 1);
-  assert.match(missing.stderr, /Missing Turbolight snapshot/);
-  fs.copyFileSync(path.join(dir, "snapshot_blob.bin"), frozen);
-  const swapped = run("app.tli");
-  assert.equal(swapped.status, 1);
-  assert.match(swapped.stderr, /snapshot intrinsics profile mismatch/);
   fs.truncateSync(image, 128);
   const truncated = run("app.tli");
   assert.equal(truncated.status, 1);

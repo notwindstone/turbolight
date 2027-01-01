@@ -1,26 +1,34 @@
 # Ongoing work
 
-**The code review fixes are implemented.** The revised compiler shares
-[bytecode facts](docs/frontend.md#linked-bindings) across direct and
-linked module emissions. The runner checks only the selected source
-ranges and preserves all bytes in output and exceptions. The tracked
-patch matches V8 `085d36ab1dac`. Avoid applying it again.
+**Engineering scalability.** The [development workflow](DEVELOPMENT.md#development-workflow)
+now covers checkpoints, V8 diffs, compiler diagnostics, resumable
+comparisons and release verification. `build-checkpoints/engineering-base`
+preserves the clean `2f7818e` frontend, dependencies,
+host, runtime, snapshots and engine patch. The new patch is already applied
+at V8 `085d36ab1dac`.
 
 ## Verification
 
-- Release build, unchanged rebuild, type check, eight build tests, four
-  benchmark tests, native artifact check and 349 compiler tests passed.
-  The revised startup order matches all 1,330 symbols. The host and runner
-  SHA-256 prefixes are `177413bf72d0` and `3e26ae8d0a22`.
-- At seed 73041, 1,622 differential cases in 133 programs agreed across
-  Node 26.15.0, Bun 1.4.5 and both profiles. The inventory ledger checks
-  effects on conversion failure and rejection with inlining on and off.
-  Raw byte tests cover NULs and write failures outside the JSON observer.
-- See [review measurements](benchmarks/optimization/SCALING.md).
-  Saved `624931b` binaries, original frontend, snapshots, exported patch and
-  probes are under `build-polish/baseline/`. Use `build-polish/` for the
-  new JSON and logs. The initial higher runner RSS led to a comparison
-  of six startup layouts and a second verification run on the chosen one.
+The release passed the startup check for all 1,330 symbols, pinned patch
+check, 42 Python tests, type check, 360 compiler tests, native artifact
+verification and 1,622 differential
+cases across 133 programs. The latter covered both profiles against
+Node 26.15.0 and Bun 1.4.5 at seed 73041. The host and
+runner SHA-256 prefixes are `1e48b7662384` and `3e26ae8d0a22`.
+The [phase profile](docs/diagnostics.md) resumed from one saved observation
+and verified all 18 samples. An earlier interrupted run correctly rejected
+changed compiler inputs. See `build-engineering/final/verified.log` for
+the completed release and the adjacent JSON for the raw measurements.
+
+The [engineering results](benchmarks/optimization/ENGINEERING.md) cover
+16 runtime workloads, 18 scaling points, the growing callers through
+1,024 bodies plus their entries, seven rounds of standalone builds and
+follow-up comparisons. The 1,024-update phase probe reduced TypeScript
+requests from 1,041 to 21. Indexing callback slots reduced median binding
+time from 112.80 to 32.39 ms with 1,024 wrappers. All release image sizes
+matched the reference. Build timings varied substantially. Seven-round
+graph and callback repeats had overlapping ranges. The steady call time
+change across the runtime workloads had a median of +1.02%.
 
 ## Next experiment
 
@@ -28,7 +36,8 @@ patch matches V8 `085d36ab1dac`. Avoid applying it again.
 objective. The [recovery probes](benchmarks/optimization/README.md#recovery-probes)
 now exercise alternating failing formals and unused arguments after a burst.
 
-1. Compare a selective guard for the verified failing argument on a fresh
+1. Save this release with `./tl checkpoint before-recurrent` before editing.
+   Compare a selective guard for the verified failing argument on a fresh
    multiply invocation against the unmodified release. Sustained misses
    exited 1,024 times. Switching the failing input gave 512 exits per formal
    in each profile. Keep the first numeric hit after 64 misses native.
@@ -53,13 +62,17 @@ changes when requesting follow-up review.
 
 ## Unresolved findings
 
-- **Large callers.** The [paired sweep](benchmarks/optimization/SCALING.md#marginal-work)
-  reduced the 1,024-helper load from 178.22 to 7.43 ms. The last 512
-  additional native bodies cost 0.22 ms each to compile with fixed source
-  versus 1.65 ms with a growing caller. Repeated calls to one helper
-  reproduced the increase. Most of the extra time was outside the two
-  V8 processes. [Measure checker and query costs](ROADMAP.md#compilation-and-image-loading)
-  independently before revisiting the host.
+- **Large callers.** The [independent checker experiment](benchmarks/optimization/ENGINEERING.md#strict-checking-in-isolation)
+  reproduced rising marginal costs and TS2563 at 2,048 updates with
+  TypeScript 7.1.1-rc. Compare flow analysis in the next checker build
+  against `build-engineering/final/strict-check.json`. Keep strict
+  diagnostics and check accepted and rejected programs before upgrading.
+- **Runner peak RSS.** The [crossed comparison](benchmarks/optimization/ENGINEERING.md#runner-memory)
+  moved peak RSS by about 500 KiB between identical runner copies.
+  Switching only the image moved the medians by at most 32 KiB. Use the
+  same runner path to isolate changes in compatible images. Compare
+  file-backed page residency and minor faults before attributing an RSS
+  difference to a change in allocations.
 - **Recovery eligibility.** Test a mutually recursive cycle that excludes
   the owner and a wrapper that compares a bound before an inlined loop.
   Check for extra boxing and lost hoists. The four-operation budget still

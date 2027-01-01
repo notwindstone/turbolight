@@ -148,9 +148,14 @@ const fixtures = [
       }`,
     batches: [{
       calls: ["[1,false]", "[2,false]", '["3",false]', "[1,true]", "[7,false]", "[6,false]"],
-      // An inlined miss may retire the entry. With separate bodies, both
-      // misses must hit the numeric guard in units and leave run untouched.
-      ...(inline ? { nativePrefix: 2 } : {
+      // Exercise reconstruction through both inlined calls, followed by a
+      // separate reserve exit on the throwing conversion under Ignition.
+      ...(inline ? {
+        nativePrefix: 2, attached: [true, true, false, false, false, false],
+        execution: ["native", "native", { recovery: "v8" }, "ignition", "ignition", "ignition"],
+        helpers: [[], [], [], [{ name: "reserve", recovery: "v8" }], [], []],
+      } : {
+        // With separate bodies, both misses hit the numeric guard in units.
         nativePrefix: 6, execution: "native",
         helpers: [[], [], [quantityMiss], [quantityMiss], [], []],
       }),

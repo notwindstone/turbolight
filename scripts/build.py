@@ -2,15 +2,15 @@
 """Build the patched V8 shell and Turbolight's host and deployment graphs."""
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 import os
 from pathlib import Path
 import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / "v8/out/x64.release"
-NINJA = ROOT / "v8/third_party/ninja/ninja"
+from tool_paths import NINJA, OUT
+
 # Keep these together when updating the CIPD package pinned in v8/DEPS.
 VERSION = "1.12.1"
 LOG_HEADER = b"# ninja log v6\n"
@@ -39,35 +39,58 @@ def check_toolchain(runtime):
                              f"directory aside and {recovery}.")
 
 
-def run(args):
-    targets = args.targets or ["tlcompile", "tlrun"]
+def run(*, targets=(), jobs=2, verbose=False, explain=False, dry_run=False, quiet=False):
+    """Run under locked(). Return False when a dry run finds pending work."""
+    targets = targets or ["tlcompile", "tlrun"]
     runtime = [t for t in targets if t != "d8"]
     check_toolchain(runtime)
-    flags = ["-j", str(args.jobs)]
-    if args.verbose:
+    flags = ["-j", str(jobs)]
+    if verbose:
         flags.append("-v")
-    if args.explain:
+    if explain:
         flags.extend(["-d", "explain"])
-    if args.dry_run:
+    if dry_run:
         flags.append("-n")
+
+    def graph(*command, manifest=None):
+        result = subprocess.run([NINJA, *flags, *command], text=True, input=manifest,
+                                stdout=subprocess.PIPE if dry_run else None)
+        if result.stdout and (not quiet or result.returncode):
+            print(result.stdout, end="", flush=True)
+        result.check_returncode()
+        return not dry_run or result.stdout.strip() == "ninja: no work to do."
+
     # The second graph consumes generated headers and objects from d8.
     # A dry run can't predict their new contents, timestamps or GN commands.
-    result = subprocess.run([NINJA, *flags, "d8"], text=True,
-                            stdout=subprocess.PIPE if args.dry_run else None)
-    if result.stdout:
-        print(result.stdout, end="", flush=True)
-    result.check_returncode()
-    if args.dry_run and runtime and result.stdout.strip() != "ninja: no work to do.":
-        print("Runtime plan deferred until the V8 build is up to date.")
-        return
-    if runtime:
-        from build_runtime import generate
-        manifest = generate(NINJA, args.dry_run)
-        if args.dry_run:
-            subprocess.run([NINJA, "-f", "/dev/stdin", *flags, *runtime],
-                           input=manifest, text=True, check=True)
-        else:
-            subprocess.run([NINJA, "-f", "runtime/build.ninja", *flags, *runtime], check=True)
+    if not graph("d8"):
+        if runtime and not quiet:
+            print("Runtime plan deferred until the V8 build is up to date.")
+        return False
+    if not runtime:
+        return True
+    from build_runtime import generate
+    manifest = generate(NINJA, dry_run)
+    if dry_run:
+        return graph("-f", "/dev/stdin", *runtime, manifest=manifest)
+    return graph("-f", "runtime/build.ninja", *runtime)
+
+
+@contextmanager
+def locked():
+    """Serialize graph generation, both Ninja runs and copies of build outputs."""
+    previous = Path.cwd()
+    lock = os.open(OUT, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"Waiting for another build in {OUT}", file=sys.stderr, flush=True)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        os.chdir(OUT)
+        yield
+    finally:
+        os.close(lock)
+        os.chdir(previous)
 
 
 def main():
@@ -86,20 +109,11 @@ def main():
         parser.error("jobs must be positive")
     if not (OUT / "build.ninja").is_file():
         parser.error(f"Generate {OUT}/build.ninja with GN first (see DEVELOPMENT.md).")
-    os.chdir(OUT)
-    # Serialize graph generation, response-file updates and both Ninja runs.
-    lock = os.open(".", os.O_RDONLY)
     try:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print(f"Waiting for another build in {OUT}", file=sys.stderr, flush=True)
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        run(args)
+        with locked():
+            run(**vars(args))
     except subprocess.CalledProcessError as error:
         sys.exit(error.returncode)
-    finally:
-        os.close(lock)
 
 
 if __name__ == "__main__":

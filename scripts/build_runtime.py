@@ -5,6 +5,8 @@ from pathlib import Path
 import shlex
 import subprocess
 
+RUNTIME_DATA = ("snapshot_blob.bin", "snapshot_frozen.bin", "icudtl.dat")
+
 base = "obj/v8_base_without_compiler/"
 runtime_names = ("isolate", "log", "compiler", "runtime-compiler", "runtime-test", "baseline", "stack-guard",
                  "code-serializer", "js-function", "deoptimizer", "regexp", "wasm-js")
@@ -191,11 +193,11 @@ def generate(ninja, dry_run):
     link("d8", "runtime/tlrun", deployment, runtime_objects)
     link("d8", "runtime/tlrun-plain", deployment, runtime_objects)
     # Replace the directory entry so saved hard links retain the old deployment.
-    distribution = ("tlrun", "snapshot_blob.bin", "snapshot_frozen.bin", "icudtl.dat")
+    distribution = ("tlrun", *RUNTIME_DATA)
     for name in distribution:
         edge("runtime/dist/" + name, ["runtime/" + name],
              ["cp", "--remove-destination", "runtime/" + name, "runtime/dist/" + name])
-    data = " ".join("runtime/" + name for name in distribution[1:])
+    data = " ".join("runtime/" + name for name in RUNTIME_DATA)
     lines.extend([
         "build tlcompile: phony runtime/tlcompile " + data,
         "build tlrun: phony " + " ".join("runtime/dist/" + name for name in distribution),

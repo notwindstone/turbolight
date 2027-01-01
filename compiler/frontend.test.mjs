@@ -447,3 +447,14 @@ test("batched operand queries preserve distinct types and lexical bindings", t =
   const adds = ir.functions.map(fn => fn.sites.find(s => s.kind === "binary"));
   assert.deepEqual(adds.map(s => s.prediction), ["Number", "String", "Number"]);
 });
+
+test("type display batches keep literal labels in operand order across a batch boundary", t => {
+  const terms = Array.from({ length: 270 }, (_, i) => `x += ${i};`).join("\n");
+  const { ir } = compileUnit(source(t, `export function run(x: number) { ${terms} return x; }`));
+  const sites = ir.functions[0].sites;
+  assert.equal(sites.length, 270);
+  for (const [i, site] of sites.entries()) {
+    assert.deepEqual(site.operands, ["number", String(i)]);
+    assert.equal(site.prediction, "Number");
+  }
+});

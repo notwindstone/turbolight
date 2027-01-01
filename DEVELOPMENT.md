@@ -3,9 +3,43 @@
 [Quick start](README.md#try-the-example) · [Architecture](ARCHITECTURE.md) · [Build](#incremental-builds) · [Trace](#reading-a-trace) · [Test](#verification) · [Export V8 changes](#exporting-v8-changes)
 
 Run commands in Bash from the repository root on Linux x64. If the
-checkout is already configured, start with `python3 scripts/build.py`.
+checkout is already configured, start with `./tl build`.
 A new checkout needs the tools, frontend dependencies and V8 setup below.
 The parent repository ignores `tools/`, `v8/` and `build-*/`.
+
+## Development workflow
+
+`./tl` runs the existing tools with the checkout's pinned executables.
+Use `./tl --help` for the command list. Before a compiler change, save a
+[checkpoint](docs/checkpoints.md) so you can compare the same frontend,
+host, runner and snapshots later.
+
+```sh
+./tl build
+./tl checkpoint baseline
+# Edit the frontend, V8 or runtime.
+./tl diff baseline
+./tl verify
+```
+
+For V8 changes, [export and review the patch](#exporting-v8-changes)
+before running `./tl verify full`. The [verification guide](docs/verification.md)
+explains how to select suites, replay individual cases and run the complete
+release workflow. Run measurements separately on an idle machine.
+
+```sh
+./tl profile --resume
+./tl benchmark runtime trees --against baseline --resume
+./tl benchmark scaling --against baseline --resume
+```
+
+The [phase profile](docs/diagnostics.md) isolates compilation work. The
+[benchmark drivers](benchmarks/optimization/README.md#resume-and-compare)
+save JSON, Markdown and a scaling plot under `build-measurements/` by
+default. Use a different `--json PATH` per experiment. `--resume` starts
+a missing report or validates existing measurements before reusing them.
+Omitting it starts fresh and can replace the named report.
+`--against previous` selects the most recent checkpoint.
 
 ## Tools and frontend
 
@@ -72,7 +106,9 @@ python3 scripts/build.py tlrun               # runtime/dist including data files
 python3 scripts/build.py --dry-run --explain # preview work and its causes
 ```
 
-Each invocation checks the V8 graph first. If the V8 build is current,
+The driver holds one lock across both graphs. A concurrent build or
+checkpoint waits until the outputs are available. Each invocation checks
+the V8 graph first. If the V8 build is current,
 the runtime graph can reuse its objects. Otherwise the driver waits for
 d8 to finish before reading GN's updated commands. A dry run defers the
 runtime preview when V8 has pending work. Ninja may create empty output
@@ -156,6 +192,9 @@ include all linked local hoisted function exports.
   predictions, allocation sites and source summaries. `generatedSites`
   relates spans to emitted positions. `callHints` contains policy and
   declaration predictions when enabled. The runtime reads neither file.
+* Pass [`--diagnostics`](docs/diagnostics.md) to write `diagnostics.json`
+  with compiler phase durations, TypeScript request counts and V8 events.
+  Use `--explain` for human-readable optimization decisions.
 * Graph builds also write numbered module files and a `graph.json` table
   of request targets and native export slots, indexed from zero.
 * Single-module builds retain `entry.aot` for native serializer tests and
@@ -214,21 +253,20 @@ compatibility. Use an ordinary build for execution.
 
 ## Verification
 
-Rebuild after changing the engine or runtime. Run the following checks
-with the repository toolchain.
+All levels build first. See the [verification guide](docs/verification.md)
+for coverage and release prerequisites. Print the exact underlying commands
+with `--dry-run`.
 
 ```sh
-python3 scripts/build.py
-python3 scripts/test_build.py
-python3 benchmarks/optimization/test_run.py
-python3 benchmarks/optimization/test_scaling.py
-node_bin=tools/node-v26.15.0-linux-x64/bin/node
-"$node_bin" compiler/node_modules/typescript/bin/tsc -p compiler --noEmit
-"$node_bin" --test compiler/*.test.mjs
-bash compiler/verify_native_artifact.sh
-"$node_bin" compiler/check-differential.mjs
+./tl verify
+./tl verify --test invocation --case inventory-ledger
+./tl verify full
+./tl verify release --against baseline --resume
 ```
 
+Full verification checks the startup order, exported patch, Python tools,
+TypeScript types, compiler tests, native artifacts and both execution
+profiles against Node and Bun. Release adds performance comparisons.
 The artifact test crosses the host and runtime process boundary.
 `compiler/legacy/verify_milestone1.sh` and `compiler/legacy/verify_outer_value.sh`
 provide focused code-generation checks. Check engine changes against the [exported patch](#exporting-v8-changes).
@@ -308,7 +346,7 @@ and traces. The remaining programs still run and the command exits nonzero.
 Use the [benchmark guide](benchmarks/optimization/README.md) for workload
 selection, previous-host and previous-runner controls, measurement units
 and comparison rules. Run performance tests separately from verification.
-Save the previous host, deployment directory and snapshots before rebuilding.
+Save the previous build with [`./tl checkpoint`](docs/checkpoints.md) before editing.
 The [recovery probes](benchmarks/optimization/README.md#recovery-probes)
 use the pinned Node and Bun. The throughput and build comparisons also
 require Go and [scriptc](benchmarks/optimization/README.md#run-the-suite).
@@ -391,16 +429,22 @@ it against the pinned tree without changing the engine's working files
 or real index.
 
 ```sh
+./tl diff
 bash scripts/export_v8_patch.sh
 git diff -- patches/v8.patch
 bash scripts/export_v8_patch.sh --check
 ```
 
+`./tl diff` compares the working engine against the patch at the parent
+repository's HEAD. It keeps working after export. Pass a checkpoint name
+to compare with its captured engine instead.
+
 The exporter includes tracked changes to `BUILD.gn` and `src` and new
 `src/compiler/turbolight-*.cc` and `.h` files. With `--check` it applies the
-patch to a temporary index at the pin and compares those paths with the
-build checkout. Both commands flag uncovered, non-ignored files under
-`BUILD.gn` and `src`. Check for relevant changes elsewhere in the engine.
+patch to a temporary index at the pin and compares the resulting tree with
+the build checkout. Both commands reject unsupported changes throughout the
+V8 repository, including new non-ignored files. Nested dependency checkouts
+have separate Git histories.
 
 V8 pins Abseil separately in DEPS. The runtime build patches private copies of
 `spinlock.cc` and `mutex.cc` under `v8/out/x64.release/runtime/`. On a pin

@@ -138,6 +138,10 @@ they average 5.80 and 5.65 ms per module.
 
 ### Growing the caller
 
+The [follow-up measurements](ENGINEERING.md) separate checker work,
+operand type queries, formatting and V8 compilation. They also cover
+higher-order calls and the export index introduced after this study.
+
 A diagnostic run selected the same 1,024 exported helpers in every build.
 The entry called either one helper repeatedly or a different helper on
 each line. All names had the same length. Both series used `--no-inline`.

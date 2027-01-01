@@ -1,8 +1,6 @@
 """Measure standalone application builds separately from runtime benchmarks."""
 import argparse
-import hashlib
 import json
-import os
 import platform
 import shutil
 import subprocess
@@ -11,7 +9,10 @@ from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
-from run import DRIVER, HERE, NODE, ROOT, RUNNER, SCRIPTC, execute, scriptc_version
+from comparison import build_report
+from measurements import Inputs, checkpoint, environment
+from run import (DRIVER, HERE, HOST, NODE, ROOT, RUNNER, SCRIPTC, application_inputs,
+                 execute, fixture_inputs, scriptc_version)
 
 
 def compile_app(tool, directory):
@@ -25,9 +26,7 @@ def compile_app(tool, directory):
         command = [SCRIPTC, "build", "driver.ts", "-o", "app"]
         launch = ["./app", "2", "0.25"]
 
-    env = {k: v for k, v in os.environ.items() if not k.startswith("TURBOLIGHT_")}
-    env.update(HOME=str(directory), XDG_CACHE_HOME=str(directory / "cache"),
-               GOCACHE=str(directory / "go-cache"))
+    env = environment(directory)
     start = perf_counter()
     subprocess.run(command, cwd=directory, env=env, check=True, stdout=subprocess.DEVNULL)
     elapsed = (perf_counter() - start) * 1000
@@ -39,15 +38,30 @@ def compile_app(tool, directory):
 TOOLS = ["Turbolight", "Go", "scriptc"]
 
 
+def sizes(value):
+    numbers = [int(n) for n in value.split(",")]
+    if len(set(numbers)) != len(numbers) or min(numbers) < 0:
+        raise argparse.ArgumentTypeError("Choose distinct nonnegative sizes")
+    return sorted(numbers)
+
+
 def rotated(items, index):
     offset = index % len(items)
     return items[offset:] + items[:offset]
 
 
-def trees(rounds):
-    samples = {tool: {"cold": [], "warm": []} for tool in TOOLS}
+def complete(groups, index, rounds):
+    counts = {len(group) for group in groups}
+    if len(counts) != 1 or not index <= min(counts) <= rounds:
+        raise SystemExit("Incomplete comparison in build checkpoint")
+    return min(counts) > index
+
+
+def trees(samples, rounds, save):
     for i in range(rounds):
         for tool in rotated(TOOLS, i):
+            if complete(samples[tool].values(), i, rounds):
+                continue
             with TemporaryDirectory() as temp:
                 directory = Path(temp)
                 for suffix in ("ts", "go"):
@@ -63,7 +77,7 @@ def trees(rounds):
                         shutil.rmtree(directory / "image")
                     else:
                         (directory / "app").unlink()
-    return samples
+            save()
 
 
 def write_module(directory, tool, n):
@@ -84,12 +98,12 @@ def write_module(directory, tool, n):
         shutil.copy(HERE / f"driver.{suffix}", directory)
 
 
-def scaling(rounds):
-    sizes = [1, 32, 128, 512]
-    samples = {tool: {n: [] for n in sizes} for tool in TOOLS}
+def scaling(samples, helpers, rounds, save):
     for i in range(rounds):
-        for n in rotated(sizes, i):
-            for tool in rotated(TOOLS, i + sizes.index(n)):
+        for n in rotated(helpers, i):
+            if complete([samples[tool][str(n)] for tool in TOOLS], i, rounds):
+                continue
+            for tool in rotated(TOOLS, i + helpers.index(n)):
                 with TemporaryDirectory() as temp:
                     directory = Path(temp)
                     write_module(directory, tool, n)
@@ -100,30 +114,42 @@ def scaling(rounds):
                         ir = json.loads((directory / "image/module.ir.json").read_text())
                         if len(ir["nativeEntries"]) != n + 1:
                             raise ValueError(f"Unexpected image for {n} helpers")
-                    samples[tool][n].append(elapsed)
+                    samples[tool][str(n)].append(elapsed)
                     print(i + 1, n, "helpers", tool, round(elapsed, 2), flush=True)
-    return samples
+            save()
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=7)
+    parser.add_argument("--helpers", type=sizes, default="1,32,128,512", help="Generated module helper counts")
     parser.add_argument("--scaling-only", action="store_true", help="Skip the tree builds")
-    parser.add_argument("--json", type=Path, required=True)
+    parser.add_argument("--json", type=Path, required=True, help="Write JSON and an adjacent Markdown report")
+    parser.add_argument("--resume", action="store_true", help="Reuse complete build comparisons from --json")
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("Expected positive --rounds")
-    host = RUNNER.parent.parent / "tlcompile"
-    results = dict(revision=execute("git", "rev-parse", "HEAD").stdout.strip(),
-                   host_sha256=hashlib.sha256(host.read_bytes()).hexdigest(),
-                   os=platform.platform(), node=execute(NODE, "-v").stdout.strip(),
-                   go=execute("go", "version").stdout.strip(),
-                   scriptc=scriptc_version())
+    inputs = Inputs()
+    inputs.file(HERE / "build_times.py")
+    application_inputs(inputs)
+    versions = dict(revision=execute("git", "rev-parse", "HEAD").stdout.strip(),
+                    host_sha256=inputs.native(HOST), runner_sha256=inputs.native(RUNNER),
+                    os=platform.platform(), node=execute(NODE, "-v").stdout.strip(),
+                    go=execute("go", "version").stdout.strip(), scriptc=scriptc_version())
+    initial = dict(versions, scaling_ms={tool: {str(n): [] for n in args.helpers} for tool in TOOLS})
     if not args.scaling_only:
-        results["trees_ms"] = trees(args.rounds)
-    results["scaling_ms"] = scaling(args.rounds)
+        fixture_inputs(inputs, ["trees"])
+        initial["trees_ms"] = {tool: {"cold": [], "warm": []} for tool in TOOLS}
+    with checkpoint(args, inputs, versions, initial) as (results, save):
+        if not args.scaling_only:
+            trees(results["trees_ms"], args.rounds, save)
+        scaling(results["scaling_ms"], args.helpers, args.rounds, save)
+        build_report(args.json, results)
     for tool, modes in results.get("trees_ms", {}).items():
         print(tool, {mode: median(times) for mode, times in modes.items()})
-    for tool, sizes in results["scaling_ms"].items():
-        print(tool, "by helper count", {n: median(t) for n, t in sizes.items()})
-    args.json.write_text(json.dumps(results, indent=2) + "\n")
+    for tool, observations in results["scaling_ms"].items():
+        print(tool, "by helper count", {n: median(t) for n, t in observations.items()})
+
+
+if __name__ == "__main__":
+    main()

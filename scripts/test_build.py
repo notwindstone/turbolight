@@ -9,8 +9,8 @@ import sys
 import tempfile
 import unittest
 
-from build import NINJA
 from build_runtime import templates
+from tool_paths import NINJA
 
 
 class V8Patch(unittest.TestCase):
@@ -36,12 +36,16 @@ class V8Patch(unittest.TestCase):
 
             git("init", "-q")
             (checkout / "BUILD.gn").touch()
+            outside = checkout / "DEPS"
+            outside.touch()
             source = src / "existing.cc"
             source.write_text("original\n")
             git("add", ".")
             git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "pin")
             pin = git("rev-parse", "HEAD")
             (root / "v8-pin.json").write_text(json.dumps({"commit": pin}))
+            git("config", "diff.noprefix", "true")
+            git("config", "color.ui", "always")
             source.write_text("staged\n")
             git("add", ".")
             source.write_text("built\n")
@@ -57,6 +61,15 @@ class V8Patch(unittest.TestCase):
             (src / "uncovered.cc").touch()
             for args in [(), ("--check",)]:
                 self.assertIn("uncovered.cc", export(*args, fails=True))
+            (src / "uncovered.cc").unlink()
+            outside.write_text("edited\n")
+            (checkout / "new file").touch()
+            for args in [(), ("--check",)]:
+                message = export(*args, fails=True)
+                self.assertIn("DEPS", message)
+                self.assertIn("new file", message)
+            self.assertIn("DEPS", export("--snapshot"))
+            self.assertIn("new file", export("--diff", patch))
             self.assertEqual(patch.read_bytes(), saved)
             self.assertEqual(git("show", ":src/compiler/existing.cc"), "staged")
 
@@ -70,7 +83,7 @@ class IncrementalBuild(unittest.TestCase):
         (self.out / "obj").mkdir(parents=True)
         self.scripts = self.root / "scripts"
         self.scripts.mkdir()
-        for name in ("build.py", "build_runtime.py", "build_d8.sh"):
+        for name in ("build.py", "build_runtime.py", "build_d8.sh", "tool_paths.py"):
             shutil.copy(Path(__file__).with_name(name), self.scripts)
         self.ninja = self.root / "v8/third_party/ninja/ninja"
         self.ninja.parent.mkdir(parents=True)
@@ -221,6 +234,104 @@ class IncrementalBuild(unittest.TestCase):
         self.assertEqual(log.read_bytes(), original)
         self.ninja.unlink()
         self.assertIn("Missing executable", manual("--version").stdout)
+
+    def checkpoint_project(self):
+        """Build, pin and export the tiny project used by the other tests."""
+        for name in ("checkpoint.py", "export_v8_patch.sh"):
+            shutil.copy(Path(__file__).with_name(name), self.scripts)
+
+        def commit(root):
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+            git("init", "-q")
+            git("add", ".")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "pin")
+            return git("rev-parse", "HEAD")
+
+        v8 = self.root / "v8"
+        (v8 / ".gitignore").write_text("/third_party/\n/out/\n")
+        pin = commit(v8)
+        (self.root / "v8-pin.json").write_text(json.dumps({"commit": pin}))
+        (self.root / "patches").mkdir()
+        (self.root / "patches/v8.patch").touch()
+        (self.root / ".gitignore").write_text("/v8/\n/build-*/\nnode_modules/\n__pycache__/\n")
+        modules = self.root / "compiler/node_modules"
+        (modules / "typescript").mkdir(parents=True)
+        (modules / "typescript/package.json").write_text("{}")
+        (modules / ".bin").mkdir()
+        (modules / ".bin/tsserver").symlink_to("../typescript/missing")
+        (self.root / "compiler/compile.mjs").touch()
+        commit(self.root)
+        self.build()
+        (self.out / "args.gn").touch()
+        for binary in ("tlcompile", "dist/tlrun"):
+            (self.out / "runtime" / binary).chmod(0o755)
+        return self.root / "build-checkpoints"
+
+    def checkpoint(self, *args, **kwargs):
+        return self.build(*args, script="checkpoint.py", **kwargs)
+
+    def test_checkpoint(self):
+        saved = self.checkpoint_project()
+        driver = self.root / "compiler/compile.mjs"
+        driver.write_text("staged\n")
+        subprocess.run(["git", "add", driver], cwd=self.root, check=True)
+        driver.write_text("working\n")
+        (self.root / "compiler/new.ts").touch()
+        (self.root / "tl").touch()
+        (self.root / "personal").touch()
+        source = self.root / "v8/src/compiler/turbolight-new.h"
+        source.write_text("saved\n")
+        self.checkpoint("before")
+        before = saved / "before"
+        self.assertEqual(before, (saved / "previous").resolve())
+        self.assertTrue(json.loads((before / "manifest.json").read_text())["build_current"])
+        patch = (before / "project.patch").read_text()
+        self.assertIn("+working", patch)
+        self.assertIn("compiler/new.ts", patch)
+        self.assertIn("a/tl b/tl", patch)
+        self.assertNotIn("personal", patch)
+        staged = subprocess.check_output(["git", "show", ":compiler/compile.mjs"], cwd=self.root)
+        self.assertEqual(staged, b"staged\n")
+        self.assertEqual(self.checkpoint("--diff", "previous"), "")
+        driver.write_text("later\n")
+        source.write_text("later\n")
+        (self.out / "runtime/tlcompile").write_bytes(b"changed")
+        self.assertEqual((before / "compiler/compile.mjs").read_text(), "working\n")
+        self.assertEqual((before / "tlcompile").read_bytes(), b"")
+        self.assertIn("-saved\n+later", self.checkpoint("--diff", "before"))
+        # A local re-export must not hide engine edits relative to parent HEAD.
+        subprocess.run(["bash", self.scripts / "export_v8_patch.sh"], cwd=self.root, check=True)
+        self.assertIn("+later", self.checkpoint("--diff"))
+        source.unlink()
+        self.assertIn("deleted file", self.checkpoint("--diff", "before"))
+        for name, change in [("runtime", self.root / "runtime/main.cc"), ("engine", self.header)]:
+            change.write_text("// edited\n")
+            self.assertIn("pending build work", self.checkpoint(name))
+            self.assertEqual((saved / "previous").resolve(), saved / name)
+            self.assertIn("pending build work", self.checkpoint("--diff", "previous"))
+
+    def test_checkpoint_validation(self):
+        saved = self.checkpoint_project()
+        self.assertIn("Save a build first", self.checkpoint("--diff", "previous", fails=True))
+        self.checkpoint("safe")
+        for name in ("previous", "../other", "/tmp/other"):
+            self.assertIn("Invalid checkpoint name", self.checkpoint(name, fails=True))
+        self.assertIn("already exists", self.checkpoint("safe", fails=True))
+        (self.out / "runtime/dist/snapshot_blob.bin").write_bytes(b"mismatch")
+        self.assertIn("different snapshot_blob.bin", self.checkpoint("broken", fails=True))
+        self.assertEqual((saved / "previous").resolve(), saved / "safe")
+        self.assertFalse((saved / "broken").exists())
+        (self.root / "v8-pin.json").write_text(json.dumps({"commit": "other"}))
+        self.assertIn("differs", self.checkpoint("--diff", "previous", fails=True))
+        driver = saved / "safe/compiler/compile.mjs"
+        driver.write_text("tampered")
+        self.assertIn("integrity", self.checkpoint("--diff", "safe", fails=True))
+        driver.unlink()
+        self.assertIn("Missing checkpoint file", self.checkpoint("--diff", "previous", fails=True))
+        driver.symlink_to(self.root / "compiler/compile.mjs")
+        self.assertIn("Unexpected link", self.checkpoint("--diff", "previous", fails=True))
 
     def test_missing_or_changed_tool(self):
         self.ninja.unlink()

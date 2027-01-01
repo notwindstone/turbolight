@@ -7,14 +7,14 @@ the array test uses a `Float64Array` in TypeScript and a `[]float64` slice in Go
 The [current report](../../PERFORMANCE.md) covers the default workloads.
 For earlier compilers see the [experiment index](#experiment-reports).
 
-[Run](#run-the-suite) · [Build times](#application-build-times) · [Workloads](#workloads) · [Configurations](#configurations) · [Timing](#timing) · [Diagnostics](#performance-diagnostics)
+[Run](#run-the-suite) · [Resume and compare](#resume-and-compare) · [Build times](#application-build-times) · [Workloads](#workloads) · [Configurations](#configurations) · [Timing](#timing) · [Diagnostics](#performance-diagnostics)
 
 ## Run the suite
 
 1. [Build the compiler and runtime](../../DEVELOPMENT.md).
 2. Install Go 1.22 or later, Python 3.10 or later and a C compiler (`cc`).
-3. Install scriptc. Both benchmark drivers use `scriptc` on `PATH` first,
-   then look in `tools/scriptc/node_modules/.bin/`. To install the version
+3. Install scriptc. The runtime and build time drivers look for `scriptc`
+   on `PATH`, then in `tools/scriptc/node_modules/.bin/`. To install the version
    used in the report with the bundled npm, run this from the repository root.
 
 ```sh
@@ -64,6 +64,83 @@ inlinee counts and validates results against each engine. Pass
 `--previous-host /path/to/tlcompile` to include a compatible earlier host.
 The previous host's inlinee count is recorded independently.
 
+## Resume and compare
+
+The runtime, build, scaling, recovery and phase profiling Python drivers accept
+`--resume --json PATH`. A missing file starts a new run. Repeat the
+same command after an interruption.
+
+```sh
+python3 benchmarks/optimization/run.py trees inventory --rounds 3 \
+  --resume --json build-results/runtime.json
+python3 benchmarks/optimization/build_times.py --rounds 3 \
+  --resume --json build-results/builds.json
+python3 benchmarks/optimization/scaling.py --cases single chain --rounds 3 \
+  --resume --json build-results/scaling.json
+```
+
+The drivers create the output directory and replace the JSON atomically.
+They save only complete, validated measurements.
+
+- `run.py` saves each workload or tree depth after all engines, rounds,
+  allocation probes and any requested perf runs.
+- `build_times.py` saves each compiler's cold and warm tree builds together
+  and all tools for one helper count together.
+- `scaling.py` saves a size in one round after both cold and warm builds,
+  all loads and all requested versions. A partial comparison reruns in
+  the original order.
+- `recovery_suite.py` saves a probe after both execution profiles pass.
+- `profile_build.py` saves one complete build after checking the diagnostics,
+  native execution and both JavaScript engines.
+
+Resume checks the JSON checksum, options, workload order, revisions,
+tool versions, CPU affinity and hashes of the benchmark and fixture
+sources, frontend, installed dependencies, binaries and runtime data.
+It also compares environment settings that affect generated code,
+caching or execution, including `NODE_COMPILE_CACHE`, `GOAMD64`,
+`CGO_ENABLED` and `GOGC`. The JSON stores a digest of these settings.
+A mismatch or unreadable checkpoint leaves the existing results intact.
+Use a fresh path to change the experiment. Omitting `--resume` starts over.
+
+Choose a separate output name for each experiment. For example,
+`build-results/check.json` also uses `check.md` and, for scaling,
+`check.svg`. The drivers protect measured inputs, unrelated files and
+edited reports. An older report without a generated marker needs a new
+output name. A fresh run removes the prior generated reports when it
+saves the first result. Completing the run writes the reports again.
+Repeating a completed command with `--resume` regenerates missing reports.
+
+With a [checkpoint](../../docs/checkpoints.md), run
+`./tl benchmark runtime trees inventory --against previous --resume` or
+`./tl benchmark scaling --against previous --resume`. The dispatcher
+resolves the saved files and writes reports under `build-measurements/`
+by default. Supply explicit paths to `run.py` or `scaling.py` for a
+manually saved release.
+
+```sh
+python3 benchmarks/optimization/run.py trees inventory --rounds 5 \
+  --previous-driver /path/to/saved/compiler/compile.mjs \
+  --previous-host /path/to/saved/tlcompile \
+  --previous-runner /path/to/saved/dist/tlrun \
+  --resume --json build-results/comparison.json
+```
+
+For compatible releases, `run.py` includes the saved frontend, host and
+runner together (`saved`), the saved host alone (`previous`) and the saved
+runner alone (`old-runner`). The report compares each control with
+`default`. `scaling.py` compares the two complete configurations directly.
+Use the latter for repeated build timings. Runtime rounds reuse each
+image, so build time, compiler peak RSS and image bytes are single
+observations in the runtime summary.
+
+The report shows medians, observed ranges and percentage changes.
+Throughput in calls per second uses the reciprocal of each process's
+steady call time. **Review** identifies a worsening of at least 5% with
+disjoint observed ranges and at least three rounds and samples per side.
+Treat it as a reason to repeat the experiment on an idle machine.
+**Larger** identifies an image size increase when every new image is
+larger than every matching baseline image. Neither signal fails the run.
+
 ## Application build times
 
 With the same tools installed, run the [compilation benchmark](build_times.py)
@@ -75,12 +152,15 @@ python3 benchmarks/optimization/build_times.py --rounds 7 --json /tmp/turbolight
 
 Each round builds the tree application twice per compiler, first with
 fresh user caches and then with the same caches and the output removed.
+Both build drivers give each cold and warm pair a fresh home directory
+and cache paths. If Node's compile cache is enabled, each pair uses its
+own directory for that cache too.
 
 The [scaling experiment](COMPARISON.md#how-build-time-changes-with-module-size)
 builds generated modules with 1, 32, 128 and 512 helpers. Turbolight and
 scriptc share the TypeScript source. Go uses equivalent functions. Each
 build starts with fresh user caches. Add `--scaling-only` to skip the tree
-builds.
+builds. For a short check, use `--scaling-only --helpers 1,4 --rounds 1`.
 
 The script validates every artifact outside the timed interval. The JSON
 groups individual timings in milliseconds by compiler under `trees_ms`
@@ -107,12 +187,15 @@ python3 benchmarks/optimization/scaling.py \
 Omit all three previous paths to measure the current build alone. Omit
 only `--previous-driver` to compare hosts with the same frontend.
 The script checks the emitted JavaScript across builds, runs it in Node
-and Bun, and checks each image result. A separate `--explain` pass counts
-binding work. All runs disable inlining so the set of direct edges is known.
+and Bun, and checks each image result. A separate `--diagnostics` pass
+counts binding events for the current compiler. Earlier hosts use
+`--explain` for compatibility. All runs disable inlining so the set of
+direct edges is known.
 
 | Case | Variable | Held constant |
 | --- | --- | --- |
 | `single` | Helpers and calls in one growing entry | Work per helper |
+| `callbacks` | Wrappers calling a shared exported callback | One export index per linked script with callback hints |
 | `exports` | Number of native helpers selected | Source with the largest requested helper count and a constant entry |
 | `chain`, `star` | Number of modules | One export per module and one edge per additional module |
 | `padding` | Trailing comment length in KiB | Native selection and function bodies |
@@ -121,6 +204,35 @@ Use `--cases chain star` to select a subset. The JSON includes individual
 observations, peaks, medians, ranges, cost per unit and marginal costs.
 The adjacent SVG plots the times. See the [review measurements](SCALING.md)
 for timing boundaries and interpretation.
+
+### Compiler phase profile
+
+[Read the results](ENGINEERING.md) or use [profile_build.py](profile_build.py) to reproduce the
+[growing caller experiment](SCALING.md#marginal-work) using structured
+compiler diagnostics. Run `./tl profile --resume` separately from the
+timing benchmarks, or set the output path and call counts explicitly.
+
+```sh
+python3 benchmarks/optimization/profile_build.py --helpers 128,512,1024 \
+  --rounds 3 --resume --json build-results/caller.json
+```
+
+The largest call count fixes the number of helper declarations and native
+exports throughout the sweep. At each size the entry either calls one
+helper repeatedly or uses a different target on each line. Equal-width
+function names keep source size constant across the two variants.
+Each fresh build requests every helper with inlining disabled. The driver
+checks the selected exports, native body count, initializer and entry
+execution, and matching results in Turbolight, Node and Bun.
+
+The JSON retains each build's phase timings, checker query counts, server
+timings, image size and JavaScript digest. The Markdown summary reports
+medians and observed ranges. Query calls can process many items in one
+batch. The TypeScript request count also includes other API operations.
+Timings nest within larger phases. For example, checking and batched
+queries contribute to frontend time. Total wall time includes process
+startup and diagnostic output, so use [scaling.py](scaling.py) for
+uninstrumented build comparisons.
 
 ## Workloads
 
@@ -165,6 +277,7 @@ and the allocation probe uses 1,024. The default suite remains at 16 workloads.
 | plain | `--compare-layout` runs the default image with the unordered deployment executable. |
 | old-runner | `--previous-runner PATH` runs the same default image with a saved compatible `tlrun`. |
 | previous | `--previous-host PATH` adds a saved `tlcompile` with default options. |
+| saved | `--previous-driver PATH` with the previous host and runner adds a full saved release. |
 | managed-buffers | Added by `--private-buffers`: compile with `--no-private-buffers` to compare with the enabled default in the same run. |
 | zeroed-buffers | Also added by `--private-buffers`: use `--keep-buffer-zeroing` to isolate the benefit of omitting initialization. |
 | Go | Standard `go build` |
@@ -195,7 +308,11 @@ helper can resume in Ignition while the entry still reports `native=1`.
 
 ### Recovery probes
 
-Use the pinned Node executable to run the [recovery probes](recovery.mjs).
+Use `./tl benchmark recovery --rounds 7 --resume` to run the
+[recovery probes](recovery.mjs) with the pinned Node executable. The
+[driver](recovery_suite.py) saves completed profile pairs and writes
+a Markdown summary. To collect all probes in a single Node invocation,
+use the command below.
 The driver needs a C compiler for the process measurement helper.
 
 ```sh
@@ -408,6 +525,8 @@ means private-call alternatives.
 
 | Report | What changed or was measured |
 | --- | --- |
+| [Compiler scaling and development workflow](ENGINEERING.md) | TypeScript queries, strict checking, callback lookup and repeated build comparisons |
+| [Binding and image loading](SCALING.md) | Shared bytecode facts, source checks and runner startup layout |
 | [Recovery tracing and timing](OBSERVABILITY.md) | Entry and helper exits, numeric recovery after a burst, timing interference and runtime controls |
 | [Invocation-only deoptimization](INVOCATION.md) | Guard provenance, isolated and sustained misses, re-entry and image overhead |
 | [Private call alternatives](REGIONS.md) | Captured targets, closed groups, guard sharing and the expansion budget |

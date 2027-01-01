@@ -5,10 +5,10 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
-ROOT = Path(__file__).resolve().parents[1]
-PLAIN = ROOT / "v8/out/x64.release/runtime/tlrun-plain"
+from tool_paths import NODE, OUT, ROOT
+
+PLAIN = OUT / "runtime/tlrun-plain"
 ORDER = ROOT / "runtime/tlrun.order"
-NODE = ROOT / "tools/node-v26.15.0-linux-x64/bin/node"
 
 
 def text_symbols(binary):

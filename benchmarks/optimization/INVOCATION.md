@@ -35,7 +35,7 @@ In M3 both checks resume at bytecode offset 2. Passing a string on the
 left instead identifies exit 0 and argument 0. Both release builds emitted
 344 x64 instruction bytes. Only relocated operands differed in disassembly.
 The M3 image grew by 18 relocation bytes and a 13-byte table.
-The [image tests](../../compiler/image.test.mjs) used a frame observer to verify
+The [invocation tests](../../compiler/invocation.test.mjs) used a frame observer to verify
 the actual Ignition resume and TurboFan re-entry, including after a
 throwing coercion and garbage collection.
 

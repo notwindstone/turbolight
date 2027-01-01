@@ -1,6 +1,6 @@
 """Compare Turbolight, Go, Node, Bun and scriptc on equivalent workloads."""
 import argparse
-import hashlib
+from dataclasses import dataclass
 import json
 import os
 import platform
@@ -10,17 +10,21 @@ import re
 import shutil
 from statistics import median, quantiles
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
-ROOT = Path(__file__).resolve().parents[2]
-NODE = ROOT / "tools/node-v26.15.0-linux-x64/bin/node"
-BUN = ROOT / "tools/bun-linux-x64/bun"
+from comparison import runtime_rows, write_report
+from measurements import Inputs, checkpoint, environment
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from tool_paths import BUN, NODE, OUT, ROOT
+
 SCRIPTC = Path(shutil.which("scriptc") or ROOT / "tools/scriptc/node_modules/.bin/scriptc").absolute()
-RUNNER = ROOT / "v8/out/x64.release/runtime/dist/tlrun"
+RUNNER = OUT / "runtime/dist/tlrun"
 PLAIN = RUNNER.parent.parent / "tlrun-plain"
-EXTRA_RUNNERS = {}
-D8 = ROOT / "v8/out/x64.release/d8"
+HOST = RUNNER.parent.parent / "tlcompile"
+D8 = OUT / "d8"
 DRIVER = ROOT / "compiler/compile.mjs"
 INLINE_COUNTS = {"chain-single": 2, "chain-direct": 2, "chain-barrel": 2, "inventory": 3,
                  "numeric": 0, "trees": 0, "arrays": 0, "maps": 0, "matrix": 0,
@@ -49,8 +53,10 @@ SAVED_INLINE_COUNTS = {
     # 624931b, before shared binding and range-based source checks
     "32ed8bea2b80963e6f91aa173b13ae4061d0711201f91681f5cc3c4e49c60401":
         {**RECOVERY_INLINE_COUNTS, "trees": 0, "inventory": 3},
+    # 2f7818e, shared bindings and range-based source checks
+    "177413bf72d06881a1c25e565b6ffa97c37cbff1bacf7316815954287c1a199f":
+        {**RECOVERY_INLINE_COUNTS, "trees": 0, "inventory": 3},
 }
-PREVIOUS_INLINE_COUNTS = {}
 FIXTURES = {
     "chain-single": (), "chain-direct": (), "chain-barrel": (),
     "numeric": (), "arrays": (), "trees": ("closed-call=run functions=3 record-bytes=16",), "maps": (), "matrix": (),
@@ -97,12 +103,38 @@ def layout_source(name, directory):
     return work
 
 
-CONFIGS = {
-    "ordinary": ["--no-inline", "--no-scalar-calls"],
-    "private": ["--no-inline"],
-    "default": [],
-    "no-unboxed": ["--no-unboxed-calls"],
-}
+@dataclass(frozen=True)
+class Native:
+    flags: tuple = ()
+    driver: Path = DRIVER
+    runner: Path = RUNNER
+    use_default_image: bool = False
+    saved_counts: dict | None = None
+
+
+def configurations(args, versions):
+    variants = {
+        "ordinary": Native(("--no-inline", "--no-scalar-calls")),
+        "private": Native(("--no-inline",)),
+        "default": Native(),
+        "no-unboxed": Native(("--no-unboxed-calls",)),
+    }
+    if args.previous_host:
+        host = ("--host", str(args.previous_host))
+        counts = SAVED_INLINE_COUNTS.get(versions["previous_host_sha256"], {})
+        variants["previous"] = Native(host, saved_counts=counts)
+        if args.previous_driver:
+            variants["saved"] = Native(host, args.previous_driver, args.previous_runner, saved_counts=counts)
+    if args.private_buffers:
+        variants["managed-buffers"] = Native(("--no-private-buffers",))
+        variants["zeroed-buffers"] = Native(("--keep-buffer-zeroing",))
+    if args.compare_layout:
+        variants["plain"] = Native(runner=PLAIN, use_default_image=True)
+    if args.previous_runner:
+        variants["old-runner"] = Native(runner=args.previous_runner, use_default_image=True)
+    return variants
+
+
 KERNELS = ["array-alloc", "array-touch", "array-reuse", "array-fill", "array-sum", "array-copy",
            "array-reuse-zero", "array-mirror", "array-private-reverse", "array-private-partial",
            "array-private-f32", "array-private-i16", "array-private-pair", "array-private-publish",
@@ -144,8 +176,7 @@ console.log(JSON.stringify(rows));
 
 
 def execute(*command, cwd=ROOT):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("TURBOLIGHT_")}
-    process = subprocess.run(command, cwd=cwd, env=env, text=True, capture_output=True)
+    process = subprocess.run(command, cwd=cwd, env=environment(), text=True, capture_output=True)
     if process.returncode:
         raise RuntimeError(f"{command} failed\n{process.stdout}\n{process.stderr}")
     return process
@@ -185,19 +216,18 @@ def deployment_bytes(runner):
     return runner.stat().st_size + sum((runner.parent / f).stat().st_size for f in files)
 
 
-def build(name, directory, include_d8):
+def build(name, directory, include_d8, variants):
     source = ROOT / "benchmarks" / ("trees" if name == "trees-depth" else name)
     if name in LAYOUTS:
         source = layout_source(name, directory)
     artifacts = {}
-    runtime = deployment_bytes(RUNNER)
     original = {}
-    for label, flags in CONFIGS.items():
-        if label == "no-unboxed" and name != "trees-depth":
+    for label, native in variants.items():
+        if native.use_default_image or (label == "no-unboxed" and name != "trees-depth"):
             continue
         dest = directory / label
-        proc = execute(directory.parent / "measure", NODE, DRIVER, "--explain", *flags, source / "fixture.ts",
-                       "--module", "run", "[]", dest)
+        proc = execute(directory.parent / "measure", NODE, native.driver, "--explain", *native.flags,
+                       source / "fixture.ts", "--module", "run", "[]", dest)
         build_stats = re.search(r"^wall_ns=(\d+) peak_kib=(\d+) ", proc.stderr, re.MULTILINE)
         markers = FIXTURES.get(name, ())
         if label == "private" and any(marker not in proc.stderr for marker in markers):
@@ -210,7 +240,7 @@ def build(name, directory, include_d8):
             raise RuntimeError("The configurations changed the source functions")
         size = (dest / "app.tli").stat().st_size
         artifacts[label] = dict(build_ms=int(build_stats[1]) / 1e6, compiler_peak_kib=int(build_stats[2]),
-                                image_bytes=size, deploy_bytes=runtime + size)
+                                image_bytes=size, deploy_bytes=deployment_bytes(native.runner) + size)
     (directory / "ordinary/measure.mjs").write_text(MEASURE)
     shutil.copy(HERE / "driver.go", directory)
     go_source = source.parent / "chain-single" if name in ("chain-direct", "chain-barrel") else source
@@ -233,14 +263,17 @@ def build(name, directory, include_d8):
         if label == "d8":
             size += sum((D8.parent / file).stat().st_size for file in ("snapshot_blob.bin", "icudtl.dat"))
         artifacts[label] = dict(deploy_bytes=engine.stat().st_size + size)
+    for label, native in variants.items():
+        if native.use_default_image:
+            size = artifacts["default"]["image_bytes"]
+            artifacts[label] = dict(image_bytes=size, deploy_bytes=deployment_bytes(native.runner) + size)
     return artifacts
 
 
-def command_for(directory, label, calls, probe=False):
-    if label in CONFIGS or label in EXTRA_RUNNERS:
-        runner = EXTRA_RUNNERS.get(label, RUNNER)
-        image = "default" if label in EXTRA_RUNNERS else label
-        command = [runner, "--trace", directory / image / "app.tli", *map(json.dumps, calls)]
+def command_for(directory, label, calls, native, probe=False):
+    if native:
+        image = "default" if native.use_default_image else label
+        command = [native.runner, "--trace", directory / image / "app.tli", *map(json.dumps, calls)]
     elif label.startswith("Go"):
         command = [directory / label]
         if probe:
@@ -274,12 +307,12 @@ def native_timings(trace, count, allow_legacy=False):
     return times
 
 
-def invoke(name, directory, label, calls, probe=False):
-    command = command_for(directory, label, calls, probe)
+def invoke(name, directory, label, calls, native, probe=False):
+    command = command_for(directory, label, calls, native, probe)
     proc = execute(directory.parent / "measure", *command)
     stats = re.search(r"wall_ns=(\d+) peak_kib=(\d+) minor_faults=(\d+)", proc.stderr)
     record = dict(wall_ms=int(stats[1]) / 1e6, peak_kib=int(stats[2]), minor_faults=int(stats[3]))
-    if label in CONFIGS or label in EXTRA_RUNNERS:
+    if native:
         initialization = re.search(r"isolate_context_us=(\d+)", proc.stderr)
         if not initialization:
             raise RuntimeError(f"Missing isolate_context_us in trace for {name}/{label}")
@@ -288,8 +321,8 @@ def invoke(name, directory, label, calls, probe=False):
         if name == "trees" and label == "no-unboxed":
             # Disabling the closed group restores inlining of build and sum.
             expected = 2
-        if label == "previous":
-            expected = PREVIOUS_INLINE_COUNTS.get(name)
+        if native.saved_counts is not None:
+            expected = native.saved_counts.get(name)
         record["expected_inlinees"] = expected
         inlinees = re.search(r"^inlinees=(\d+)$", proc.stderr, re.MULTILINE)
         record["inlinees"] = int(inlinees[1]) if inlinees else None
@@ -328,15 +361,15 @@ def invoke(name, directory, label, calls, probe=False):
     return record
 
 
-def profile(directory, key, result, destination):
+def profile(directory, key, result, destination, variants):
     events = "cycles,instructions,branches,branch-misses,minor-faults"
     for label in ("default", "Go"):
-        command = command_for(directory, label, result["calls"])
+        command = command_for(directory, label, result["calls"], variants.get(label))
         output = destination / f"{key}-{label}.csv"
         execute("perf", "stat", "-x,", "-e", events, "-o", output, "--", *command)
 
 
-def benchmark(name, directory, rounds, builds, depth=None):
+def benchmark(name, directory, rounds, builds, variants, depth=None):
     first, steady, probe = (depth, depth, depth) if depth else SIZES.get(name, DEFAULT_SIZES)
     # Short workloads can still be tiering up after several full-size calls.
     warmup = 24 if name in SIZES else 2
@@ -352,7 +385,7 @@ def benchmark(name, directory, rounds, builds, depth=None):
     samples = {label: [] for label in labels}
 
     def checked(label, kind, inputs):
-        row = invoke(name, directory, label, inputs, kind == "probe")
+        row = invoke(name, directory, label, inputs, variants.get(label), kind == "probe")
         expected = reference.setdefault(kind, row["values"])
         if row["values"] != expected:
             raise RuntimeError(f"{name}/{label}/{kind}: {row['values']} != {expected}")
@@ -391,7 +424,86 @@ def benchmark(name, directory, rounds, builds, depth=None):
     return dict(calls=calls, warmup=warmup, probe_n=probe, engines=artifacts)
 
 
-if __name__ == "__main__":
+def application_inputs(inputs):
+    for path in (NODE, SCRIPTC, HERE / "run.py", HERE / "driver.ts", HERE / "driver.go"):
+        inputs.file(path)
+    inputs.tool("go")
+    inputs.frontend(DRIVER)
+    # The npm distribution launches separate compiler and linker tools.
+    scriptc = SCRIPTC.resolve()
+    config = scriptc.with_name(scriptc.name + ".json")
+    if config.is_file():
+        inputs.file(config)
+        inputs.dependencies(config.parent.parent.parent / "@scriptc")
+
+
+def fixture_inputs(inputs, names):
+    sources = {LAYOUTS.get(name, (name,))[0] for name in names}
+    if "trees-depth" in sources:
+        sources.remove("trees-depth")
+        sources.add("trees")
+    if "chain-barrel" in sources:
+        sources.add("chain-direct")
+    if "chain-direct" in sources:
+        sources.add("chain-single")
+    for name in sorted(sources):
+        directory = ROOT / "benchmarks" / name
+        for path in sorted(directory.rglob("*")):
+            if path.suffix in (".ts", ".go"):
+                inputs.file(path)
+
+
+def workloads(names):
+    return {name: [(f"trees-{depth}", depth) for depth in DEPTHS]
+            if name == "trees-depth" else [(name, None)] for name in names}
+
+
+def run_suite(args, variants, results, save):
+    plan = workloads(args.fixtures)
+    order = [key for depths in plan.values() for key, _ in depths]
+    done = results["fixtures"]
+    if list(done) != order[:len(done)] or any(
+            len(engine["samples"]) != args.rounds for row in done.values() for engine in row["engines"].values()):
+        raise SystemExit("Unexpected or incomplete fixture in checkpoint")
+    if args.perf:
+        args.perf.mkdir(exist_ok=args.resume)
+        for key in done:
+            for label in ("default", "Go"):
+                path = args.perf / f"{key}-{label}.csv"
+                if not path.is_file():
+                    raise SystemExit(f"Missing perf output for completed fixture: {path}")
+    if len(done) == len(order):
+        return
+    with TemporaryDirectory() as temp:
+        base = Path(temp)
+        execute("cc", "-O2", HERE / "measure.c", "-o", base / "measure")
+        for name, depths in plan.items():
+            pending = [(key, depth) for key, depth in depths if key not in done]
+            if not pending:
+                continue
+            directory = base / name
+            directory.mkdir()
+            builds = build(name, directory, args.d8, variants)
+            skipped = {}
+            try:
+                builds["scriptc"] = build_scriptc(name, directory)
+            except RuntimeError as error:
+                diagnostic = re.search(r"error SC1090: .*", str(error))
+                if not diagnostic:
+                    raise
+                skipped["scriptc"] = diagnostic[0]
+                print(f"{name}: skipping scriptc ({diagnostic[0]})", flush=True)
+            for key, depth in pending:
+                result = benchmark("trees" if depth else name, directory, args.rounds, builds, variants, depth)
+                if skipped:
+                    result["skipped"] = skipped
+                if args.perf:
+                    profile(directory, key, result, args.perf, variants)
+                done[key] = result
+                save()
+
+
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     choices = [*FIXTURES, *LAYOUTS, *KERNELS, "trees-depth", "inventory"]
     parser.add_argument("fixtures", nargs="*", help=", ".join(choices))
@@ -404,50 +516,56 @@ if __name__ == "__main__":
                         help="Also run the default image with a saved compatible tlrun and its runtime data")
     parser.add_argument("--previous-host", type=Path,
                         help="Also compile with a saved tlcompile compatible with this frontend and runtime")
+    parser.add_argument("--previous-driver", type=Path,
+                        help="Also benchmark the saved frontend, host and runner together")
     parser.add_argument("--private-buffers", action="store_true", help="Compare default with private buffers disabled")
     parser.add_argument("--perf", type=Path, help="Save separate whole-process perf stat runs in a new directory")
     parser.add_argument("--rounds", type=int, default=3)
-    parser.add_argument("--json", type=Path, help="Record each process and its individual calls")
+    parser.add_argument("--json", type=Path, help="Record each process and write an adjacent Markdown report")
+    parser.add_argument("--resume", action="store_true", help="Reuse complete workloads from matching --json")
     args = parser.parse_args()
-    if args.previous_host:
-        previous = args.previous_host.resolve()
-        if not previous.is_file() or not os.access(previous, os.X_OK):
-            parser.error("--previous-host must name an executable tlcompile")
-        CONFIGS["previous"] = ["--host", str(previous)]
-    if args.private_buffers:
-        CONFIGS["managed-buffers"] = ["--no-private-buffers"]
-        CONFIGS["zeroed-buffers"] = ["--keep-buffer-zeroing"]
+    if args.resume and not args.json:
+        parser.error("--resume requires --json")
+    if args.previous_driver and not (args.previous_host and args.previous_runner):
+        parser.error("--previous-driver requires --previous-host and --previous-runner")
+    for key in ("previous_host", "previous_runner", "previous_driver", "perf"):
+        path = getattr(args, key)
+        if path:
+            setattr(args, key, path.resolve())
+    for path in (args.previous_host, args.previous_runner, PLAIN if args.compare_layout else None):
+        if path and (not path.is_file() or not os.access(path, os.X_OK)):
+            parser.error(f"Missing executable: {path}")
+    if args.previous_driver and not args.previous_driver.is_file():
+        parser.error("--previous-driver must name a saved frontend")
     if args.linked:
         args.fixtures.extend(LAYOUTS)
     if args.diagnostics:
         args.fixtures.extend([*KERNELS, "trees-depth"])
+    if not args.fixtures:
+        args.fixtures = list(FIXTURES)
     if args.rounds < 1 or any(name not in choices for name in args.fixtures):
         parser.error("Choose known fixtures and a positive round count")
     if len(set(args.fixtures)) != len(args.fixtures):
         parser.error("Choose each fixture only once")
     versions = {"scriptc": scriptc_version(), "Node": execute(NODE, "-v").stdout.strip(),
                 "Bun": execute(BUN, "-v").stdout.strip(), "Go": execute("go", "version").stdout.strip()}
-    if args.perf:
-        args.perf = args.perf.resolve()
-        args.perf.mkdir()
-    if args.previous_host:
-        for key, host in [("previous", previous), ("default", RUNNER.parent.parent / "tlcompile")]:
-            digest = hashlib.sha256()
-            with host.open("rb") as binary:
-                for chunk in iter(lambda: binary.read(1 << 20), b""):
-                    digest.update(chunk)
-            versions[f"{key}_host_sha256"] = digest.hexdigest()
-        PREVIOUS_INLINE_COUNTS = SAVED_INLINE_COUNTS.get(versions["previous_host_sha256"], {})
-    if args.compare_layout:
-        EXTRA_RUNNERS["plain"] = PLAIN
-    if args.previous_runner:
-        EXTRA_RUNNERS["old-runner"] = args.previous_runner.resolve()
-    if EXTRA_RUNNERS:
-        for key, runner in {"default": RUNNER, **EXTRA_RUNNERS}.items():
-            if not runner.is_file() or not os.access(runner, os.X_OK):
-                parser.error(f"Missing executable for {key}: {runner}")
-            prefix = "previous" if key == "old-runner" else key
-            versions[f"{prefix}_runner_sha256"] = hashlib.sha256(runner.read_bytes()).hexdigest()
+    inputs = Inputs()
+    if args.json:
+        application_inputs(inputs)
+        fixture_inputs(inputs, args.fixtures)
+        inputs.file(BUN)
+        inputs.file(HERE / "measure.c")
+        inputs.tool("cc")
+        if args.previous_driver:
+            inputs.frontend(args.previous_driver)
+        if args.perf:
+            inputs.tool("perf")
+        if args.d8:
+            inputs.native(D8, frozen=False)
+    for key, path in (("default_host", HOST), ("default_runner", RUNNER), ("previous_host", args.previous_host),
+                      ("previous_runner", args.previous_runner), ("plain_runner", PLAIN if args.compare_layout else None)):
+        if path:
+            versions[f"{key}_sha256"] = inputs.native(path)
     if args.d8:
         versions["d8"] = execute(D8, "--version").stdout.strip()
     cpu = next(line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
@@ -457,32 +575,13 @@ if __name__ == "__main__":
                     os=platform.platform(), cpu=cpu)
     print(versions, flush=True)
     results = dict(versions=versions, rounds=args.rounds, fixtures={})
-    with TemporaryDirectory() as temp:
-        base = Path(temp)
-        execute("cc", "-O2", HERE / "measure.c", "-o", base / "measure")
-        for name in args.fixtures or FIXTURES:
-            directory = base / name
-            directory.mkdir()
-            builds = build(name, directory, args.d8)
-            for label, runner in EXTRA_RUNNERS.items():
-                size = builds["default"]["image_bytes"]
-                builds[label] = dict(image_bytes=size, deploy_bytes=deployment_bytes(runner) + size)
-            skipped = {}
-            try:
-                builds["scriptc"] = build_scriptc(name, directory)
-            except RuntimeError as error:
-                diagnostic = re.search(r"error SC1090: .*", str(error))
-                if not diagnostic:
-                    raise
-                skipped["scriptc"] = diagnostic[0]
-                print(f"{name}: skipping scriptc ({diagnostic[0]})", flush=True)
-            for depth in DEPTHS if name == "trees-depth" else (None,):
-                key = f"trees-{depth}" if depth else name
-                results["fixtures"][key] = benchmark("trees" if depth else name, directory,
-                                                     args.rounds, builds, depth)
-                if skipped:
-                    results["fixtures"][key]["skipped"] = skipped
-                if args.json:
-                    args.json.write_text(json.dumps(results, indent=2) + "\n")
-                if args.perf:
-                    profile(directory, key, results["fixtures"][key], args.perf)
+    variants = configurations(args, versions)
+    with checkpoint(args, inputs, versions, results) as (report, save):
+        run_suite(args, variants, report, save)
+        if args.json:
+            write_report(args.json, "Runtime measurements", args.rounds, runtime_rows(report["fixtures"]),
+                         single_build=True)
+
+
+if __name__ == "__main__":
+    main()
