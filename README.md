@@ -76,17 +76,21 @@ for checkpoints, profiling and comparisons against a saved release.
 
 ## Performance
 
-We timed the tree example in Turbolight, Node.js, Bun, Go and scriptc,
-another ahead-of-time TypeScript compiler.
+We timed the tree example on 1 January 2027 with Turbolight at
+`16a7857`, Node.js, Bun, Go and scriptc, another ahead-of-time
+TypeScript compiler.
 
-- **First call** at depth 10 (2,047 nodes). Turbolight was fastest at 0.060 ms.
-- **After warm-up** at depth 14 (32,767 nodes). scriptc was fastest at 0.279 ms.
+- **First call** at depth 10 (2,047 nodes) took 0.070 ms in Turbolight
+  and 0.063 ms in scriptc. Their ranges overlapped and the order
+  reversed in a [repeat run](PERFORMANCE.md#first-call-and-launch).
+- **After warm-up** at depth 14 (32,767 nodes), scriptc had the lowest
+  median at 0.224 ms, followed by Turbolight at 0.405 ms.
 
 Compare engines within each panel because the tree sizes differ.
 
 ![Time to build and sum a tree on the first call and after warm-up, in milliseconds](docs/tree-comparison.svg)
 
-These are medians from three runs on an AMD Ryzen 9 5950X. Each run
+These are medians from five runs on an AMD Ryzen 9 5950X. Each run
 measured the first call after loading, then made 24 warm-up calls and
 timed seven more. For a short-lived program, [launch time](PERFORMANCE.md#first-call-and-launch)
 can matter more than the calculation itself.
@@ -99,11 +103,13 @@ the buffer runs out and Turbolight starts over with ordinary JavaScript
 objects. You can see the cost in the [depth experiment](benchmarks/optimization/COMPARISON.md#binary-trees-by-depth).
 
 See the [full comparison](PERFORMANCE.md) for all 16 workloads and peak
-memory use. To repeat the tree test, [install the benchmark tools](benchmarks/optimization/README.md#run-the-suite)
-and run the following command.
+memory use. For the tree test with the checkout's tools, [install the
+benchmark dependencies](benchmarks/optimization/README.md#run-the-suite)
+and run the command below. The [report](PERFORMANCE.md#reproduction)
+lists the exact versions used for the chart.
 
 ```sh
-./tl benchmark runtime trees
+./tl benchmark runtime trees --rounds 5 --json build-results/trees.json
 ```
 
 ## Try your own code

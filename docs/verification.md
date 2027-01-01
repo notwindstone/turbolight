@@ -102,13 +102,35 @@ Application build measurements compare Turbolight, Go and scriptc.
 Replace `baseline` with a saved checkpoint name. By default, the drivers
 write `runtime.json`, `scaling.json` and `builds.json` under
 `build-verification/`, with adjacent Markdown reports and an SVG scaling plot.
-Use a new output directory to preserve previous measurements. With
-`--resume`, each benchmark driver validates its own [measurement inputs](../benchmarks/optimization/README.md#resume-and-compare)
-independently of the correctness results. A changed experiment needs a
-fresh measurement path.
-
 `--smoke` keeps the full correctness suite. It runs one round of the
 numeric runtime workload, single-file scaling and generated application
 builds with one and four helpers. It writes benchmark reports under
-`smoke/` and shares correctness results in the chosen output directory. Use this mode to check the workflow. Use repeated
-measurements on an idle machine to assess performance.
+`smoke/` and shares correctness results in the chosen output directory.
+Use this mode to check the workflow. Use repeated measurements on an
+idle machine to assess performance.
+
+### Resuming after a commit
+
+The compiler suites and differential shards can still be reused when
+their inputs match. The three release benchmarks also record the Git
+revision. Even a documentation-only commit changes it. In that case,
+`--resume` can reuse the correctness checks and then stop at the first
+benchmark with `changed versions`. The saved measurements remain intact.
+
+Choose a new output directory for the new revision. To reuse checks
+from the same trusted checkout, copy only `correctness.json` into the
+new directory. The verifier checks each result against the current
+inputs. Skip the copy to start with fresh checks.
+
+```sh
+out="build-review-$(git rev-parse --short HEAD)"
+mkdir -p "$out"
+if [ -f build-review/correctness.json ] && [ ! -e "$out/correctness.json" ]; then
+  cp build-review/correctness.json "$out/"
+fi
+./tl verify release --against baseline --output "$out" --resume
+```
+
+Repeat the command with the same checkpoint, options and output directory
+to continue an interrupted run. If [measurement inputs](../benchmarks/optimization/README.md#resume-and-compare)
+change again within the same revision, choose another output directory.

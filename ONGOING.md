@@ -24,13 +24,39 @@ comparison tools. The host and runner SHA-256 prefixes remain
 See `build-workflow/{full,selective,resume,release-smoke,release-resume,final}.log`.
 The full run took 498.5 s, the selective run 24.3 s and unchanged
 full verification resumed in 14.1 s. Two release smoke resumes took
-16.7 s and 25.2 s. Machine load varied. Reuse the results with
+16.7 s and 25.2 s. Machine load varied. For correctness alone, use
 `./tl verify full --resume --output build-workflow/verification`.
-For the smoke reports add `--against before-workflow --smoke` and
-select `release` instead of `full`. The `previous` alias now points
-to the verified working build at `before-recurrent`.
-The [previous full measurements](benchmarks/optimization/ENGINEERING.md)
-remain the runtime comparison baseline. This round focused on
+
+The original smoke reports recorded `aa5f7bf` before the workflow changes
+were committed. All three benchmark drivers rejected those reports at
+`16a7857` with `changed versions`. Keep them for reference. For a new
+smoke run in this checkout, [reuse the correctness results](docs/verification.md#resuming-after-a-commit)
+and give the measurements a fresh directory. The `previous` alias moved
+to `before-recurrent`, so name the original control explicitly.
+
+```sh
+out="build-workflow/verification-$(git rev-parse --short HEAD)"
+mkdir -p "$out"
+if [ ! -e "$out/correctness.json" ]; then
+  cp build-workflow/verification/correctness.json "$out/"
+fi
+./tl verify release --against before-workflow --smoke --output "$out" --resume
+```
+
+At `16a7857` this reused all 20 compiler suites and eight differential
+shards. After an interruption, the command resumed all three smoke
+reports with unchanged JSON checksums. See `build-docs/smoke.log` and
+`build-docs/smoke-resume.log`.
+
+The [five-engine report](PERFORMANCE.md) covers all 16 workloads at
+`16a7857` with five rounds and updated reference engines. Local samples
+are in `build-docs/runtime.json`. The separate seven-round tree run in
+`build-docs/tree-recheck.json` reversed the first-call ordering of
+Turbolight and scriptc. Keep these results separate from comparisons
+with `before-recurrent`, which should use fixed reference versions.
+
+The [previous engineering comparison](benchmarks/optimization/ENGINEERING.md)
+used fixed engine versions. The workflow changes focused on
 [layout predictions](benchmarks/optimization/ENGINEERING.md#layout-predictions),
 [runner residency](benchmarks/optimization/RESIDENCY.md) and
 [strict checking](benchmarks/optimization/CHECKER.md).
@@ -60,7 +86,6 @@ Use `3c630fc` as the original recovery baseline, `23a4f08` for
 [local recovery](benchmarks/optimization/RECOVERY.md), `e379cec` for
 [private call alternatives](benchmarks/optimization/REGIONS.md#review-measurements)
 and `a69b64a` for [invocation-only recovery](benchmarks/optimization/INVOCATION.md).
-The [performance report](PERFORMANCE.md) identifies the measured binaries.
 
 **Open reviews.** Gemini approved the invocation-only implementation and
 its interaction with private calls. Separate reviews of the final local

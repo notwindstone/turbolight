@@ -20,178 +20,178 @@
   <text x="817" y="71" fill="#122d42" font-size="16" text-anchor="middle" font-weight="bold">scriptc</text>
   <text x="18" y="104" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">chain-single</text>
   <rect x="238" y="82" width="118" height="32" rx="4" fill="#e0eaf0" />
-  <text x="297" y="104" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">13.653</text>
+  <text x="297" y="104" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">13.459</text>
   <rect x="368" y="82" width="118" height="32" rx="4" fill="#cce9e3" />
-  <text x="427" y="104" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">10.748</text>
+  <text x="427" y="104" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">9.903</text>
   <rect x="498" y="82" width="118" height="32" rx="4" fill="#cce9e3" />
-  <text x="557" y="104" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">11.377</text>
-  <rect x="628" y="82" width="118" height="32" rx="4" fill="#e0eaf0" />
-  <text x="687" y="104" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.232</text>
+  <text x="557" y="104" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">11.276</text>
+  <rect x="628" y="82" width="118" height="32" rx="4" fill="#cce9e3" />
+  <text x="687" y="104" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">11.922</text>
   <rect x="758" y="82" width="118" height="32" rx="4" fill="#006960" />
-  <text x="817" y="104" fill="white" font-size="16" text-anchor="middle" font-weight="bold">7.992</text>
+  <text x="817" y="104" fill="white" font-size="16" text-anchor="middle" font-weight="bold">8.028</text>
   <text x="18" y="140" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">chain-direct</text>
   <rect x="238" y="118" width="118" height="32" rx="4" fill="#e0eaf0" />
-  <text x="297" y="140" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">13.644</text>
+  <text x="297" y="140" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">13.926</text>
   <rect x="368" y="118" width="118" height="32" rx="4" fill="#cce9e3" />
-  <text x="427" y="140" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">9.680</text>
+  <text x="427" y="140" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">11.332</text>
   <rect x="498" y="118" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="557" y="140" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">96.723</text>
+  <text x="557" y="140" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">67.663</text>
   <rect x="628" y="118" width="118" height="32" rx="4" fill="#cce9e3" />
-  <text x="687" y="140" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">11.709</text>
+  <text x="687" y="140" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">11.277</text>
   <rect x="758" y="118" width="118" height="32" rx="4" fill="#006960" />
-  <text x="817" y="140" fill="white" font-size="16" text-anchor="middle" font-weight="bold">7.862</text>
+  <text x="817" y="140" fill="white" font-size="16" text-anchor="middle" font-weight="bold">7.764</text>
   <text x="18" y="176" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">chain-barrel</text>
   <rect x="238" y="154" width="118" height="32" rx="4" fill="#e0eaf0" />
-  <text x="297" y="176" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">14.247</text>
-  <rect x="368" y="154" width="118" height="32" rx="4" fill="#cce9e3" />
-  <text x="427" y="176" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">11.498</text>
+  <text x="297" y="176" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">13.036</text>
+  <rect x="368" y="154" width="118" height="32" rx="4" fill="#a2ddd0" />
+  <text x="427" y="176" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">8.078</text>
   <rect x="498" y="154" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="557" y="176" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">112.629</text>
+  <text x="557" y="176" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">66.821</text>
   <rect x="628" y="154" width="118" height="32" rx="4" fill="#e0eaf0" />
-  <text x="687" y="176" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">13.572</text>
+  <text x="687" y="176" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">12.057</text>
   <rect x="758" y="154" width="118" height="32" rx="4" fill="#006960" />
-  <text x="817" y="176" fill="white" font-size="16" text-anchor="middle" font-weight="bold">7.809</text>
+  <text x="817" y="176" fill="white" font-size="16" text-anchor="middle" font-weight="bold">7.831</text>
   <text x="18" y="212" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">numeric</text>
-  <rect x="238" y="190" width="118" height="32" rx="4" fill="#a2ddd0" />
-  <text x="297" y="212" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">14.993</text>
+  <rect x="238" y="190" width="118" height="32" rx="4" fill="#006960" />
+  <text x="297" y="212" fill="white" font-size="16" text-anchor="middle" font-weight="bold">15.232</text>
   <rect x="368" y="190" width="118" height="32" rx="4" fill="#a2ddd0" />
-  <text x="427" y="212" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.061</text>
+  <text x="427" y="212" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">16.615</text>
   <rect x="498" y="190" width="118" height="32" rx="4" fill="#a2ddd0" />
-  <text x="557" y="212" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">14.795</text>
+  <text x="557" y="212" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.518</text>
   <rect x="628" y="190" width="118" height="32" rx="4" fill="#a2ddd0" />
-  <text x="687" y="212" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.653</text>
-  <rect x="758" y="190" width="118" height="32" rx="4" fill="#006960" />
-  <text x="817" y="212" fill="white" font-size="16" text-anchor="middle" font-weight="bold">14.778</text>
+  <text x="687" y="212" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.530</text>
+  <rect x="758" y="190" width="118" height="32" rx="4" fill="#a2ddd0" />
+  <text x="817" y="212" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.299</text>
   <text x="18" y="248" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">arrays</text>
   <rect x="238" y="226" width="118" height="32" rx="4" fill="#006960" />
-  <text x="297" y="248" fill="white" font-size="16" text-anchor="middle" font-weight="bold">0.325</text>
+  <text x="297" y="248" fill="white" font-size="16" text-anchor="middle" font-weight="bold">0.297</text>
   <rect x="368" y="226" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="427" y="248" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">1.212</text>
+  <text x="427" y="248" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.679</text>
   <rect x="498" y="226" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="557" y="248" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">1.871</text>
-  <rect x="628" y="226" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="687" y="248" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.763</text>
+  <text x="557" y="248" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">1.623</text>
+  <rect x="628" y="226" width="118" height="32" rx="4" fill="#e0eaf0" />
+  <text x="687" y="248" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.534</text>
   <rect x="758" y="226" width="118" height="32" rx="4" fill="#cce9e3" />
-  <text x="817" y="248" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.425</text>
+  <text x="817" y="248" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.405</text>
   <text x="18" y="284" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">trees</text>
   <rect x="238" y="262" width="118" height="32" rx="4" fill="#e0eaf0" />
-  <text x="297" y="284" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.483</text>
+  <text x="297" y="284" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.405</text>
   <rect x="368" y="262" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="427" y="284" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">2.145</text>
+  <text x="427" y="284" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">1.022</text>
   <rect x="498" y="262" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="557" y="284" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">1.071</text>
+  <text x="557" y="284" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.741</text>
   <rect x="628" y="262" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="687" y="284" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">1.123</text>
+  <text x="687" y="284" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.557</text>
   <rect x="758" y="262" width="118" height="32" rx="4" fill="#006960" />
-  <text x="817" y="284" fill="white" font-size="16" text-anchor="middle" font-weight="bold">0.279</text>
+  <text x="817" y="284" fill="white" font-size="16" text-anchor="middle" font-weight="bold">0.224</text>
   <text x="18" y="320" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">maps</text>
   <rect x="238" y="298" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="297" y="320" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">2.519</text>
+  <text x="297" y="320" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">2.330</text>
   <rect x="368" y="298" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="427" y="320" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">2.922</text>
+  <text x="427" y="320" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">2.127</text>
   <rect x="498" y="298" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="557" y="320" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">3.515</text>
+  <text x="557" y="320" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">3.363</text>
   <rect x="628" y="298" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="687" y="320" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">4.318</text>
+  <text x="687" y="320" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">2.132</text>
   <rect x="758" y="298" width="118" height="32" rx="4" fill="#006960" />
-  <text x="817" y="320" fill="white" font-size="16" text-anchor="middle" font-weight="bold">0.451</text>
+  <text x="817" y="320" fill="white" font-size="16" text-anchor="middle" font-weight="bold">0.345</text>
   <text x="18" y="356" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">matrix</text>
   <rect x="238" y="334" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="297" y="356" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.409</text>
+  <text x="297" y="356" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.371</text>
   <rect x="368" y="334" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="427" y="356" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.380</text>
+  <text x="427" y="356" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.290</text>
   <rect x="498" y="334" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="557" y="356" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.535</text>
+  <text x="557" y="356" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.502</text>
   <rect x="628" y="334" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="687" y="356" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">0.907</text>
+  <text x="687" y="356" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">1.153</text>
   <rect x="758" y="334" width="118" height="32" rx="4" fill="#006960" />
-  <text x="817" y="356" fill="white" font-size="16" text-anchor="middle" font-weight="bold">0.101</text>
+  <text x="817" y="356" fill="white" font-size="16" text-anchor="middle" font-weight="bold">0.106</text>
   <text x="18" y="392" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">publication</text>
   <rect x="238" y="370" width="118" height="32" rx="4" fill="#006960" />
-  <text x="297" y="392" fill="white" font-size="16" text-anchor="middle" font-weight="bold">40.477</text>
+  <text x="297" y="392" fill="white" font-size="16" text-anchor="middle" font-weight="bold">42.582</text>
   <rect x="368" y="370" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="427" y="392" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">445.010</text>
+  <text x="427" y="392" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">155.896</text>
   <rect x="498" y="370" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="557" y="392" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">128.964</text>
-  <rect x="628" y="370" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="687" y="392" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">113.978</text>
-  <rect x="758" y="370" width="118" height="32" rx="4" fill="#cce9e3" />
-  <text x="817" y="392" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">50.129</text>
+  <text x="557" y="392" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">86.716</text>
+  <rect x="628" y="370" width="118" height="32" rx="4" fill="#e0eaf0" />
+  <text x="687" y="392" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">75.600</text>
+  <rect x="758" y="370" width="118" height="32" rx="4" fill="#a2ddd0" />
+  <text x="817" y="392" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">45.227</text>
   <text x="18" y="428" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">mutation</text>
-  <rect x="238" y="406" width="118" height="32" rx="4" fill="#006960" />
-  <text x="297" y="428" fill="white" font-size="16" text-anchor="middle" font-weight="bold">15.008</text>
-  <rect x="368" y="406" width="118" height="32" rx="4" fill="#a2ddd0" />
-  <text x="427" y="428" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.954</text>
+  <rect x="238" y="406" width="118" height="32" rx="4" fill="#a2ddd0" />
+  <text x="297" y="428" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.182</text>
+  <rect x="368" y="406" width="118" height="32" rx="4" fill="#006960" />
+  <text x="427" y="428" fill="white" font-size="16" text-anchor="middle" font-weight="bold">15.092</text>
   <rect x="498" y="406" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="557" y="428" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">101.368</text>
+  <text x="557" y="428" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">70.580</text>
   <rect x="628" y="406" width="118" height="32" rx="4" fill="#a2ddd0" />
-  <text x="687" y="428" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.504</text>
+  <text x="687" y="428" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.196</text>
   <rect x="758" y="406" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="817" y="428" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">509.772</text>
+  <text x="817" y="428" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">499.281</text>
   <text x="18" y="464" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">composition</text>
   <rect x="238" y="442" width="118" height="32" rx="4" fill="#006960" />
-  <text x="297" y="464" fill="white" font-size="16" text-anchor="middle" font-weight="bold">15.046</text>
+  <text x="297" y="464" fill="white" font-size="16" text-anchor="middle" font-weight="bold">15.243</text>
   <rect x="368" y="442" width="118" height="32" rx="4" fill="#a2ddd0" />
-  <text x="427" y="464" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.082</text>
+  <text x="427" y="464" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.256</text>
   <rect x="498" y="442" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="557" y="464" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">184.684</text>
+  <text x="557" y="464" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">139.875</text>
   <rect x="628" y="442" width="118" height="32" rx="4" fill="#a2ddd0" />
-  <text x="687" y="464" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.543</text>
+  <text x="687" y="464" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.908</text>
   <rect x="758" y="442" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="817" y="464" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">102.255</text>
+  <text x="817" y="464" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">93.815</text>
   <text x="18" y="500" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">paths</text>
   <rect x="238" y="478" width="118" height="32" rx="4" fill="#006960" />
-  <text x="297" y="500" fill="white" font-size="16" text-anchor="middle" font-weight="bold">73.118</text>
-  <rect x="368" y="478" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="427" y="500" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">162.107</text>
+  <text x="297" y="500" fill="white" font-size="16" text-anchor="middle" font-weight="bold">74.046</text>
+  <rect x="368" y="478" width="118" height="32" rx="4" fill="#cce9e3" />
+  <text x="427" y="500" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">98.128</text>
   <rect x="498" y="478" width="118" height="32" rx="4" fill="#e0eaf0" />
-  <text x="557" y="500" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">133.754</text>
+  <text x="557" y="500" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">125.264</text>
   <rect x="628" y="478" width="118" height="32" rx="4" fill="#a2ddd0" />
-  <text x="687" y="500" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">76.577</text>
+  <text x="687" y="500" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">76.025</text>
   <rect x="758" y="478" width="118" height="32" rx="4" fill="#e0eaf0" />
-  <text x="817" y="500" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">145.618</text>
+  <text x="817" y="500" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">145.895</text>
   <text x="18" y="536" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">nested</text>
-  <rect x="238" y="514" width="118" height="32" rx="4" fill="#a2ddd0" />
-  <text x="297" y="536" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.294</text>
+  <rect x="238" y="514" width="118" height="32" rx="4" fill="#006960" />
+  <text x="297" y="536" fill="white" font-size="16" text-anchor="middle" font-weight="bold">14.742</text>
   <rect x="368" y="514" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="427" y="536" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">101.743</text>
+  <text x="427" y="536" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">38.717</text>
   <rect x="498" y="514" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="557" y="536" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">84.255</text>
-  <rect x="628" y="514" width="118" height="32" rx="4" fill="#006960" />
-  <text x="687" y="536" fill="white" font-size="16" text-anchor="middle" font-weight="bold">14.925</text>
+  <text x="557" y="536" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">64.371</text>
+  <rect x="628" y="514" width="118" height="32" rx="4" fill="#a2ddd0" />
+  <text x="687" y="536" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.057</text>
   <rect x="758" y="514" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="817" y="536" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">95.950</text>
+  <text x="817" y="536" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">85.648</text>
   <text x="18" y="572" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">wide</text>
   <rect x="238" y="550" width="118" height="32" rx="4" fill="#a2ddd0" />
-  <text x="297" y="572" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.093</text>
+  <text x="297" y="572" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.500</text>
   <rect x="368" y="550" width="118" height="32" rx="4" fill="#fce2c4" />
-  <text x="427" y="572" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">106.983</text>
+  <text x="427" y="572" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">38.637</text>
   <rect x="498" y="550" width="118" height="32" rx="4" fill="#a2ddd0" />
-  <text x="557" y="572" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.043</text>
+  <text x="557" y="572" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.404</text>
   <rect x="628" y="550" width="118" height="32" rx="4" fill="#a2ddd0" />
-  <text x="687" y="572" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.007</text>
+  <text x="687" y="572" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.724</text>
   <rect x="758" y="550" width="118" height="32" rx="4" fill="#006960" />
-  <text x="817" y="572" fill="white" font-size="16" text-anchor="middle" font-weight="bold">14.953</text>
+  <text x="817" y="572" fill="white" font-size="16" text-anchor="middle" font-weight="bold">14.932</text>
   <text x="18" y="608" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">escape</text>
   <rect x="238" y="586" width="118" height="32" rx="4" fill="#a2ddd0" />
-  <text x="297" y="608" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">14.849</text>
-  <rect x="368" y="586" width="118" height="32" rx="4" fill="#a2ddd0" />
-  <text x="427" y="608" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">14.834</text>
+  <text x="297" y="608" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.400</text>
+  <rect x="368" y="586" width="118" height="32" rx="4" fill="#006960" />
+  <text x="427" y="608" fill="white" font-size="16" text-anchor="middle" font-weight="bold">15.261</text>
   <rect x="498" y="586" width="118" height="32" rx="4" fill="#a2ddd0" />
-  <text x="557" y="608" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">14.976</text>
+  <text x="557" y="608" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.545</text>
   <rect x="628" y="586" width="118" height="32" rx="4" fill="#a2ddd0" />
-  <text x="687" y="608" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.043</text>
-  <rect x="758" y="586" width="118" height="32" rx="4" fill="#006960" />
-  <text x="817" y="608" fill="white" font-size="16" text-anchor="middle" font-weight="bold">14.689</text>
+  <text x="687" y="608" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.580</text>
+  <rect x="758" y="586" width="118" height="32" rx="4" fill="#a2ddd0" />
+  <text x="817" y="608" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.539</text>
   <text x="18" y="644" fill="#122d42" font-size="16" text-anchor="start" font-weight="normal">returns</text>
   <rect x="238" y="622" width="118" height="32" rx="4" fill="#a2ddd0" />
-  <text x="297" y="644" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">15.253</text>
-  <rect x="368" y="622" width="118" height="32" rx="4" fill="#006960" />
-  <text x="427" y="644" fill="white" font-size="16" text-anchor="middle" font-weight="bold">14.721</text>
+  <text x="297" y="644" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">14.913</text>
+  <rect x="368" y="622" width="118" height="32" rx="4" fill="#a2ddd0" />
+  <text x="427" y="644" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">14.685</text>
   <rect x="498" y="622" width="118" height="32" rx="4" fill="#a2ddd0" />
-  <text x="557" y="644" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">14.935</text>
+  <text x="557" y="644" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">14.791</text>
   <rect x="628" y="622" width="118" height="32" rx="4" fill="#a2ddd0" />
-  <text x="687" y="644" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">14.997</text>
-  <rect x="758" y="622" width="118" height="32" rx="4" fill="#a2ddd0" />
-  <text x="817" y="644" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">14.851</text>
+  <text x="687" y="644" fill="#122d42" font-size="16" text-anchor="middle" font-weight="normal">14.954</text>
+  <rect x="758" y="622" width="118" height="32" rx="4" fill="#006960" />
+  <text x="817" y="644" fill="white" font-size="16" text-anchor="middle" font-weight="bold">14.670</text>
 </svg>

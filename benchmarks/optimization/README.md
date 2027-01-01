@@ -14,14 +14,21 @@ For earlier compilers see the [experiment index](#experiment-reports).
 1. [Build the compiler and runtime](../../DEVELOPMENT.md).
 2. Install Go 1.22 or later, Python 3.10 or later and a C compiler (`cc`).
 3. Install scriptc. The runtime and build time drivers look for `scriptc`
-   on `PATH`, then in `tools/scriptc/node_modules/.bin/`. To install the version
-   used in the report with the bundled npm, run this from the repository root.
+   on `PATH`, then in `tools/scriptc/node_modules/.bin/`. To match the
+   [engineering comparison](ENGINEERING.md), install 0.6.0 with the
+   bundled npm from the repository root. For the latest published
+   comparison, use the [report's setup](../../PERFORMANCE.md#reproduction)
+   with scriptc 0.6.1 and separate Node.js and Bun installations.
 
 ```sh
 PATH="$PWD/tools/node-v26.15.0-linux-x64/bin:$PATH" npm install --prefix tools/scriptc scriptc@0.6.0
 ```
 
-For a quick check, run just the tree example. This compiles the TypeScript
+Run the tree example once before recording measurements on a new
+installation. The first build can write `runtime-pack.verified.json`
+inside scriptc's package directory. Doing this during a recorded run
+triggers the driver's input change check. The following command runs
+without a checkpoint. It compiles the TypeScript
 with Turbolight and scriptc, runs the emitted JavaScript in Node.js and Bun,
 and builds the equivalent Go program. All five must agree on every result.
 
@@ -39,7 +46,7 @@ python3 benchmarks/optimization/run.py wide nested paths --rounds 1
 The first command runs all 16 default workloads and saves results after
 each complete test. The second checks the three stages of dead-field
 elimination in one round.
-The runner uses the Node.js and Bun executables in `tools/`.
+By default the runner uses the Node.js and Bun executables in `tools/`.
 It builds each program under one temporary directory. If `/tmp` is
 small, point `TMPDIR` at a writable filesystem with space for all builds.
 
@@ -94,14 +101,24 @@ They save only complete, validated measurements.
 - `profile_build.py` saves one complete build after checking the diagnostics,
   native execution and both JavaScript engines.
 
-Resume checks the JSON checksum, options, workload order, revisions,
-tool versions, CPU affinity and hashes of the benchmark and fixture
-sources, frontend, installed dependencies, binaries and runtime data.
+Resume checks the JSON checksum, options, workload order, tool versions,
+CPU affinity and hashes of the inputs used by the driver. These include
+benchmark and fixture sources, the frontend, installed dependencies,
+binaries and runtime data where applicable.
 It also compares environment settings that affect generated code,
 caching or execution, including `NODE_COMPILE_CACHE`, `GOAMD64`,
 `CGO_ENABLED` and `GOGC`. The JSON stores a digest of these settings.
 A mismatch or unreadable checkpoint leaves the existing results intact.
 Use a fresh path to change the experiment. Omitting `--resume` starts over.
+
+Runtime, build, scaling, recovery and phase profile results also record
+the parent Git revision. A commit can therefore cause `changed versions`
+even when all executable hashes match. Choose a new `--json` path to
+preserve the old measurements. For example, use
+`--json "build-results/$(git rev-parse --short HEAD)/runtime.json"`.
+For a combined release run, see [resuming after a commit](../../docs/verification.md#resuming-after-a-commit).
+The standalone [checker probe](CHECKER.md) tracks the checker, libraries,
+probe code and settings independently of the parent revision.
 
 Choose a separate output name for each experiment. For example,
 `build-results/check.json` also uses `check.md` and, for scaling,

@@ -38,7 +38,8 @@ The [phase profile](docs/diagnostics.md) isolates compilation work. The
 save JSON, Markdown and a scaling plot under `build-measurements/` by
 default. Use a different `--json PATH` per experiment. `--resume` starts
 a missing report or validates existing measurements before reusing them.
-Omitting it starts fresh and can replace the named report.
+Omitting it starts fresh and can replace the named report. After a
+commit, choose new paths for runtime, scaling and profile results.
 `--against previous` selects the most recent checkpoint.
 
 ## Tools and frontend
@@ -270,7 +271,9 @@ TypeScript types, compiler tests, native artifacts and both execution
 profiles against Node and Bun. Full and release runs save successful
 compiler suites and differential shards. Add `--resume` to [reuse results
 whose inputs match](docs/verification.md#incremental-verification). Release
-adds performance comparisons.
+adds performance comparisons tied to the Git revision. See
+[resuming after a commit](docs/verification.md#resuming-after-a-commit)
+to keep both the earlier measurements and any reusable checks.
 The artifact test crosses the host and runtime process boundary.
 `compiler/legacy/verify_milestone1.sh` and `compiler/legacy/verify_outer_value.sh`
 provide focused code-generation checks. Check engine changes against the [exported patch](#exporting-v8-changes).
