@@ -186,9 +186,15 @@ supplies a layout for the same declaration. A type-only import can supply
 declaration identity without adding a module to the image. All layouts
 remain speculative.
 
-`ProgramPredictions` accepts up to 64 layouts for one field access. Above
-four, they must agree on field offset and representation. A field access
-still checks the real receiver and descriptor or uses valid dependencies.
+After [escape summaries](../compiler/escape.ts) reach a fixed point,
+the [layout pass](../compiler/layouts.ts) indexes producers and resolves
+the field accesses recorded during module analysis. The selector requires
+a producer for every union arm. It counts distinct layouts across arms
+and accepts up to 64. Above four, they must agree on field offset and
+representation. Selection uses ordered fields and their representations
+directly. Allocation hints and receiver predictions use the same encoder.
+A field access still checks the real receiver and descriptor or uses
+valid dependencies.
 Descriptor changes can invalidate code even when the map identity survives.
 
 ## Logical objects in the frontend

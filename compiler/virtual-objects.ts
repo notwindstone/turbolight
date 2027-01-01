@@ -50,12 +50,6 @@ export function createVirtualObjects(source: ts.SourceFile, checker: ts.ModuleQu
     return object;
   }
 
-  function fields(object: VirtualObject) {
-    return at(shapes, object.shape).keys.map((name, i) => ({
-      name, value: at(values, at(object.fields, i)),
-    }));
-  }
-
   function recordUses(node: ts.ObjectLiteralExpression, info: UseInfo) {
     const object = byNode.get(node);
     if (!object) return;
@@ -87,5 +81,5 @@ export function createVirtualObjects(source: ts.SourceFile, checker: ts.ModuleQu
     object.effects = [...info.effects].sort();
   }
 
-  return { declare, lookup: (node: ts.ObjectLiteralExpression) => byNode.get(node), fields, recordUses };
+  return { declare, lookup: (node: ts.ObjectLiteralExpression) => byNode.get(node), recordUses };
 }

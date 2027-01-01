@@ -5,6 +5,8 @@ import { decode, encode } from "@jridgewell/sourcemap-codec";
 import metadata from "typescript/package.json" with { type: "json" };
 import { measure, type Diagnostics } from "./diagnostics.ts";
 import * as ts from "./typescript.ts";
+import { literalFields, maxFields, maxLayouts, predictLayouts,
+  type LayoutModule, type LayoutParameter, type ShapeKey } from "./layouts.ts";
 import { createVirtualObjects } from "./virtual-objects.ts";
 import { analyzeEscapes, type EscapeModule } from "./escape.ts";
 import { builtinSummary } from "./builtins.ts";
@@ -106,9 +108,9 @@ export function compileUnit(input: string, report?: Diagnostics): Unit {
     const file = path.resolve(input);
     const program = measure(report, "program", () => api.createProgram([file], options));
     measure(report, "check", () => checkProgram(program));
-    const shapes = new ProgramPredictions();
-    const unit = analyzeModule(api, program, file, shapes, report);
-    shapes.resolve();
+    const analysis = new ProgramAnalysis();
+    const unit = analyzeModule(api, program, file, analysis, report);
+    analysis.resolve();
     checkRuntimeImports(api.createSourceFile("module.mjs", unit.javascript).sourceFile, file);
     if (report) report.typescript = api.getTimingInfo().totals;
     return unit;
@@ -126,113 +128,17 @@ function checkProgram(program: ts.Program) {
   if (diagnostics.length) throw new Error(ts.formatDiagnostics(diagnostics, program));
 }
 
-type ShapeKey = { key: string; structural?: () => string | null };
-
-function structuralLayout(fields: { name: string; value: { type: string } }[]) {
-  return "struct:" + fields.map(({ name, value }) =>
-    `${name}:${value.type === "number" ? "D" : "T"}`).sort().join(",");
-}
-
-// Collect layouts across executable modules before resolving any access.
-// The keys live only for this TS program. V8 still checks the producer and
-// descriptor before specializing a load or store.
-class ProgramPredictions {
-  private readonly typeShapes = new Map<string, Set<string>>();
-  readonly publishedParameterKeys = new Map<string, (index: number) => string | undefined>();
-  readonly siteReceiverTypes = new Map<Site, ShapeKey[]>();
-  readonly modules: (EscapeModule & { contextualKeys: Map<number, string> })[] = [];
-
-  private record(key: string, layout: string) {
-    let layouts = this.typeShapes.get(key);
-    if (!layouts) this.typeShapes.set(key, layouts = new Set());
-    layouts.add(layout);
-  }
+class ProgramAnalysis {
+  readonly modules: (EscapeModule & LayoutModule)[] = [];
+  readonly parameters = new Map<string, LayoutParameter>();
 
   resolve() {
     analyzeEscapes(this.modules);
-    const modules = this.modules.map(({ ir, objects, contextualKeys }) => {
-      const taggedKeys = new Set<string>();
-      for (const object of ir.virtualObjects.objects) {
-        const fields = objects.fields(object);
-        for (const { name, value } of fields) {
-          if (value.type !== "number") taggedKeys.add(name);
-        }
-        if (!fields.length || fields.length > 252) continue;
-        const names = fields.map(f => f.name).join(",");
-        const reps = fields.map(f => f.value.type === "number" ? "D" : "T").join("");
-        const layout = reps.includes("T") ? names + "|" + reps : names;
-        // V8 can choose tagged storage for call arguments, including
-        // conditionally published literals. Predict both possible maps.
-        const keys = new Set([contextualKeys.get(object.id), structuralLayout(fields)]);
-        // A fallback use also describes ordinary containment in another
-        // object. Only calls can introduce the private argument layout.
-        let published = object.effects?.includes("unknown-call") ?? false;
-        if (object.effects?.length) {
-          for (const use of object.uses) {
-            if (use.op === "argument") {
-              // An inferred literal can reach a declared reader even when
-              // another producer already supplied that declaration's layout.
-              keys.add(this.publishedParameterKeys.get(use.target)?.(use.parameter));
-              published = true;
-            }
-          }
-        }
-        for (const key of keys) {
-          if (!key) continue;
-          this.record(key, layout);
-          if (published) this.record(key, names + "|" + "T".repeat(fields.length));
-        }
-      }
-      return { ir, taggedKeys };
-    });
-    for (const { ir, taggedKeys } of modules) {
-      for (const sites of [ir.moduleSites, ...ir.functions.map(f => f.sites)]) {
-        for (const site of sites) {
-          if (site.kind !== "load" && site.kind !== "store") continue;
-          if (!site.receiverShape) this.predict(site);
-          if (site.key && !site.prediction && taggedKeys.has(site.key)) site.prediction = "Tagged";
-        }
-      }
-    }
-  }
-
-  private predict(site: Extract<Site, { kind: "load" | "store" }>) {
-    const keys = this.siteReceiverTypes.get(site);
-    if (!keys) return;
-    const layouts = new Set<string>();
-    for (const { key, structural } of keys) {
-      // A literal held in an inferred variable can lack a contextual
-      // declaration. Prefer declared producers, then try the field set.
-      let candidates = this.typeShapes.get(key);
-      if (!candidates && structural) {
-        const fallback = structural();
-        if (fallback) candidates = this.typeShapes.get(fallback);
-      }
-      if (!candidates?.size) return;
-      for (const layout of candidates) {
-        layouts.add(layout);
-        if (layouts.size > 64) return;
-      }
-    }
-    // More than four maps are supported only with a common field
-    // offset and representation across every predicted layout.
-    const fields = new Set<string>();
-    let tagged = false;
-    for (const layout of layouts) {
-      const [names = "", reps] = layout.split("|");
-      const index = names.split(",").indexOf(site.key);
-      if (index < 0) return;
-      const rep = reps?.[index] ?? "D";
-      if (rep === "T") tagged = true;
-      fields.add(`${index}:${rep}`);
-    }
-    if (!layouts.size || (layouts.size > 4 && fields.size !== 1)) return;
-    site.receiverShape = [...layouts].join(";");
-    site.prediction ??= tagged ? "Tagged" : "Double";
+    predictLayouts(this.modules, this.parameters);
   }
 }
 
-function analyzeModule(api: ts.API, program: ts.Program, file: string, shapes: ProgramPredictions,
+function analyzeModule(api: ts.API, program: ts.Program, file: string, analysis: ProgramAnalysis,
                        report?: Diagnostics, identity?: string): Unit {
   const checker = program.getProject().checker;
   const source = program.getSourceFile(file);
@@ -283,7 +189,7 @@ function analyzeModule(api: ts.API, program: ts.Program, file: string, shapes: P
       return null;
     }
     const props = t.getProperties();
-    if (!props.length || props.length > 252) return null;
+    if (!props.length || props.length > maxFields) return null;
     const entries: string[] = [];
     for (const p of props) {
       if (p.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Optional)) return null;
@@ -307,18 +213,20 @@ function analyzeModule(api: ts.API, program: ts.Program, file: string, shapes: P
   const typeKeys = (t: ts.Type): ShapeKey[] | null => {
     const nonNull = checker.getNonNullableType(t);
     if (nonNull.isUnionType()) {
-      const keys: ShapeKey[] = [];
+      const keys = new Map<string, ShapeKey>();
       for (const arm of nonNull.getTypes()) {
         const k = singleTypeKey(arm);
         if (!k) return null;
-        if (!keys.some(other => other.key === k.key)) keys.push(k);
+        if (!keys.has(k.key)) keys.set(k.key, k);
+        if (keys.size > maxLayouts) return null;
       }
-      return keys.length >= 1 && keys.length <= 64 ? keys : null;
+      return keys.size ? [...keys.values()] : null;
     }
     const k = singleTypeKey(nonNull);
     return k ? [k] : null;
   };
   const classShapes = new Map<string, string>();
+  const receivers: LayoutModule["receivers"] = new Map();
   const contextualKeys = new Map<number, string>();
   const parameterKeys = new Map<ts.ParameterDeclaration, string | undefined>();
   const exportedFnNames = new Map<string, string>();
@@ -417,7 +325,7 @@ function analyzeModule(api: ts.API, program: ts.Program, file: string, shapes: P
         ir.shapes.push({ name: stmt.name.text, span: span(stmt), fields: fields.map(({ name, type: t }) => ({ name, type: t })) });
         const isExported = stmt.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword);
         const hasStaticBlock = stmt.members.some(ts.isClassStaticBlockDeclaration);
-        if (isExported && !hasStaticBlock && fields.length <= 252) {
+        if (isExported && !hasStaticBlock && fields.length <= maxFields) {
           const layout = fields.map(f => f.rep).join("");
           const shape = `class:${stmt.name.text}:${fields.map(f => f.name).join(",")}|${layout}`;
           (ir.classes ??= []).push({ name: stmt.name.text, shape });
@@ -463,17 +371,14 @@ function analyzeModule(api: ts.API, program: ts.Program, file: string, shapes: P
           .map(p => numeric(p.name) ? "Number" : "Unknown"),
       };
       ir.functions.push(declaration);
-      shapes.publishedParameterKeys.set(fnId, index => {
-        // Consult the solved parameter summary. An unrelated effect (e.g.
-        // a recursive path limit) need not widen a read-only parameter.
-        if (!at(declaration.parameters, index).effects.includes("publish")) return undefined;
+      analysis.parameters.set(fnId, { fn: declaration, key(index) {
         const parameter = at(fn.parameters, index);
         if (!parameterKeys.has(parameter)) {
           const keys = typeKeys(type(parameter.name));
           parameterKeys.set(parameter, keys?.length === 1 ? at(keys, 0).key : undefined);
         }
         return parameterKeys.get(parameter);
-      });
+      } });
     }
     const fnId = ts.isSourceFile(fn) ? "" : id(fn);
     const paramIndexByDecl = new Map<ts.Node, number>();
@@ -532,8 +437,7 @@ function analyzeModule(api: ts.API, program: ts.Program, file: string, shapes: P
         prediction: numeric(node) && (!value || numeric(value)) ? "Double"
           : builtinShape?.startsWith("class:") ? "Tagged" : null,
       };
-      const rKeys = typeKeys(type(receiver));
-      if (rKeys) shapes.siteReceiverTypes.set(site, rKeys);
+      receivers.set(site, builtinShape ? null : typeKeys(type(receiver)));
       sites.push(site);
     }
 
@@ -607,13 +511,13 @@ function analyzeModule(api: ts.API, program: ts.Program, file: string, shapes: P
         node.forEachChild(walk);
         const object = objects.declare(node, ts.isSourceFile(fn) ? undefined : fn);
         if (object?.fields.length) {
-          const layout = objects.fields(object);
+          const layout = literalFields(ir, object);
           const fields = layout.map(({ name, value }, i) =>
             ({ name, span: span(at(node.properties, i)),
                prediction: (value.type === "number" ? "Double" : "Tagged") as "Double" | "Tagged" }));
           sites.push({ kind: "allocation", object: object.id, anchor: node.getStart(source),
             span: object.span, fields });
-          if (fields.length <= 252) {
+          if (fields.length <= maxFields) {
             const ctx = checker.getContextualType(node);
             const tKeys = ctx ? typeKeys(ctx) : null;
             if (tKeys?.length === 1) contextualKeys.set(object.id, at(tKeys, 0).key);
@@ -743,7 +647,7 @@ function analyzeModule(api: ts.API, program: ts.Program, file: string, shapes: P
       }
     }
   }
-  shapes.modules.push({ source, checker: queries, ir, id, objects, contextualKeys });
+  analysis.modules.push({ source, checker: queries, ir, id, objects, contextualKeys, receivers });
   // Preserve generated positions when publishing under the driver's fixed name.
   javascript = javascript.replace(/\/\/# sourceMappingURL=.*$/, "//# sourceMappingURL=module.mjs.map");
   const map: unknown = JSON.parse(mapText);
@@ -827,12 +731,12 @@ export function compileProgram(input: string, report?: Diagnostics) {
     const files = [entry];
     const ids = new Map([[entry, 0]]);
     const modules: Unit[] = [];
-    const shapes = new ProgramPredictions();
+    const analysis = new ProgramAnalysis();
     let linked = false;
     const name = (id: number) => id ? `module-${id}.mjs` : "module.mjs";
     for (const file of files) {
       const id = modules.length;
-      const unit = analyzeModule(api, program, file, shapes, report, path.relative(path.dirname(entry), file));
+      const unit = analyzeModule(api, program, file, analysis, report, path.relative(path.dirname(entry), file));
       modules.push(unit);
       using parsed = api.createSourceFile(name(id), unit.javascript);
       const js = parsed.sourceFile;
@@ -878,7 +782,7 @@ export function compileProgram(input: string, report?: Diagnostics) {
       unit.sourceMap.file = name(id);
       unit.javascript = unit.javascript.replace(/\/\/# sourceMappingURL=.*$/, "//# sourceMappingURL=" + name(id) + ".map");
     }
-    shapes.resolve();
+    analysis.resolve();
     if (report) report.typescript = api.getTimingInfo().totals;
     return { modules, linked };
   } finally {

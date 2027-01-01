@@ -1,3 +1,4 @@
+import { encodeLayout } from "./layouts.ts";
 import { SourceMap } from "node:module";
 import * as ts from "./typescript.ts";
 import type { Site, Span, Unit } from "./ir.ts";
@@ -57,9 +58,8 @@ export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
       if (!site || ("key" in site && site.key !== key)) return;
       let operation;
       if (site.kind === "allocation") {
-        operation = "literal:" + site.fields.map(f => f.name).join(",");
-        const layout = site.fields.map(f => f.prediction === "Double" ? "D" : "T").join("");
-        if (layout.includes("T")) operation += "|" + layout;
+        const reps = site.fields.map(f => f.prediction === "Double" ? "D" : "T").join("");
+        operation = "literal:" + encodeLayout(site.fields.map(f => f.name), reps);
       } else if (site.kind === "empty-array") {
         operation = "empty-array:" + site.elementsKind;
       } else if (site.kind === "for-of") {
