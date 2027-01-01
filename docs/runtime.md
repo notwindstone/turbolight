@@ -166,7 +166,7 @@ are unchanged.
 ## Startup code layout
 
 LLD uses [runtime/tlrun.order](../runtime/tlrun.order) to place functions
-sampled during initialization near each other in the Linux x64 runner.
+used during initialization near each other in the Linux x64 runner.
 The aim is to touch fewer executable pages before the first result.
 The order file is a Ninja input to the `tlrun` link only. The compiler host,
 snapshot generators and application images keep their existing layouts.
@@ -177,5 +177,20 @@ tested an updated order against the saved runner, the unordered build
 and a fresh profile. Check symbol names even after a local signature
 change. A successful link can silently omit stale entries.
 
-See [checking the startup profile](../DEVELOPMENT.md#startup-code-layout)
-for the unordered control and the profile refresh procedure.
+Linux can map many neighboring pages on a single fault. A short function
+that happens to share an already mapped page can escape both fault and
+CPU sampling. Moving only its sampled neighbors can then leave a costly
+gap in the layout. The [extended profile](../benchmarks/optimization/RESIDENCY.md#startup-block-coverage)
+keeps the sampled functions first and adds text symbols from blocks
+translated during a complete startup, small call and exit.
+
+Build the [unordered control](../DEVELOPMENT.md#startup-code-layout)
+before profiling. To extend a valid order, use
+`python3 scripts/profile_runtime.py --extend-qemu` with
+`qemu-x86_64` on PATH (tested with Linux user-mode QEMU 10.2).
+To regenerate both parts use `--refresh --extend-qemu`. The first
+part uses native perf samples. The extension traces numeric calls in
+both profiles and a linked inventory call in the frozen profile. The
+script checks the result against native execution before writing the
+order. Thread scheduling and CPU features can change the set and order
+of symbols. Rebuild and measure the resulting runner natively.

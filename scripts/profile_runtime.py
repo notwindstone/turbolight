@@ -40,14 +40,15 @@ def sample(directory, images, event, period, repeats):
             yield symbol
 
 
-def collect(directory, symbols):
-    images = []
-    for profile, flags in [("default", []), ("compat", ["--compat"])]:
-        dest = directory / profile
-        subprocess.run([NODE, ROOT / "compiler/compile.mjs", *flags,
-                        ROOT / "benchmarks/numeric/fixture.ts", "--module", "run", "[]", dest],
-                       check=True)
-        images.append(dest / "app.tli")
+def build_image(directory, fixture, *flags):
+    dest = directory / (fixture + "".join(flags))
+    subprocess.run([NODE, ROOT / "compiler/compile.mjs", *flags,
+                    ROOT / "benchmarks" / fixture / "fixture.ts", "--module", "run", "[]", dest],
+                   check=True)
+    return dest / "app.tli"
+
+
+def collect(directory, symbols, images):
     # First seen on a page fault, then additional functions found by CPU sampling.
     order = {}
     for event, period, repeats in [("minor-faults", 1, 5), ("cycles:u", 40000, 50)]:
@@ -58,22 +59,50 @@ def collect(directory, symbols):
     return list(order)
 
 
+def extend(directory, symbols, images, order):
+    # Translated blocks cover short functions that are unlikely to incur a
+    # page fault or collect a cycle sample. Keep the native samples first.
+    trace = directory / "translation.log"
+    names = dict.fromkeys(order)
+    for image in images:
+        command = [PLAIN, image, "[1,0.25]"]
+        expected = subprocess.check_output(command)
+        actual = subprocess.check_output(["qemu-x86_64", "-cpu", "max",
+                                          "-d", "in_asm", "-D", trace, *command])
+        if actual != expected:
+            raise SystemExit(f"Emulated result differs for {image}")
+        with trace.open() as source:
+            hits = [line[4:].strip() for line in source if line.startswith("IN: ")]
+        if "main" not in hits:
+            raise SystemExit(f"No tlrun main in QEMU trace for {image}")
+        names.update(dict.fromkeys(name for name in hits if name in symbols))
+    return list(names)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--refresh", action="store_true", help="Replace the checked-in order using perf")
+    parser.add_argument("--extend-qemu", action="store_true",
+                        help="Append startup symbols from qemu-x86_64 block translation")
     args = parser.parse_args()
     symbols = {name for name, _ in text_symbols(PLAIN)}
-    if args.refresh:
+    order = [] if args.refresh else ORDER.read_text().splitlines()
+    if args.refresh or args.extend_qemu:
         with TemporaryDirectory() as temp:
-            order = collect(Path(temp), symbols)
-        ORDER.write_text("".join(s + "\n" for s in order))
-    else:
-        order = ORDER.read_text().splitlines()
+            directory = Path(temp)
+            images = [build_image(directory, "numeric"), build_image(directory, "numeric", "--compat")]
+            if args.refresh:
+                order = collect(directory, symbols, images)
+            if args.extend_qemu:
+                images.append(build_image(directory, "inventory"))
+                order = extend(directory, symbols, images, order)
     matched = symbols.intersection(order)
     print(f"{len(matched)} of {len(order)} order entries match distinct tlrun-plain text symbols")
     if not order or len(matched) != len(order):
         raise SystemExit("Check for stale or duplicate entries and refresh the profile")
-    if not args.refresh:
+    if args.refresh or args.extend_qemu:
+        ORDER.write_text("".join(s + "\n" for s in order))
+    else:
         for binary in (PLAIN, PLAIN.with_name("tlrun")):
             pages = {address // 4096 for name, address in text_symbols(binary) if name in matched}
             print(f"{binary.name}: entry points span {len(pages)} distinct 4 KiB pages")

@@ -418,12 +418,16 @@ The check uses `nm` to flag stale or duplicate entries and counts the
 This count measures layout. Use the [benchmark runner](benchmarks/optimization/README.md#comparing-runtime-layouts)
 to measure actual resident memory and steady-state performance.
 
-To replace the profile, run `python3 scripts/profile_runtime.py --refresh`
-after building the control. This requires Linux `perf` access to minor faults
+To replace the full profile after building the control, run
+`python3 scripts/profile_runtime.py --refresh --extend-qemu`. This requires
+`qemu-x86_64` on PATH and Linux `perf` access to minor faults
 and user CPU cycles. The script runs one iteration of the numeric fixture in
 fresh processes under both profiles. It records symbols in first-seen order
 from minor faults, then appends additional symbols from cycle samples.
-Only text symbols in the unordered executable qualify. Sampling varies
+It then traces translated blocks for both numeric profiles and frozen
+inventory. Only text symbols in the unordered executable qualify.
+Use `--refresh` alone for a sampling-only profile or `--extend-qemu`
+alone to append missing symbols to a valid order. Sampling varies
 between runs. Review the generated change, rebuild the deployment, repeat
 the check and benchmark, and run differential tests before adopting it.
 

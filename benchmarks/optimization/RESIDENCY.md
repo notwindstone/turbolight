@@ -1,5 +1,75 @@
 # Runner residency and repeated comparisons
 
+## Startup block coverage
+
+The [startup order](../../docs/runtime.md#startup-code-layout) now includes
+1,490 more text symbols found by tracing translated blocks in QEMU.
+The previous 1,330 symbols came from CPU samples and page faults. Short
+functions can avoid both kinds of samples and still pull in many pages
+after relinking. The full set of 2,820 entry points occupies 243 distinct
+4 KiB pages in the ordered executable and 619 in the unordered control.
+The trace covered numeric startup in both profiles and a frozen linked
+inventory program. Trees and maps were outside the training set.
+
+We ran the same application image on both runners, with unchanged snapshots
+and ICU data. The saved runner from `11ccbe7` had hash prefix `3e26ae8d0a22`
+and the new runner `87a76ec8949d`. Both were 23,254,312 bytes. These tests
+ran natively on CPU 1 of a Ryzen 9 5950X under Linux x64. Other work shared
+the machine. Each of 24 rounds rotated the two runners and two additional
+copies of each. Every process made one call without tracing under
+[measure.c](measure.c), with arguments `[1,0.25]` for numeric and inventory
+and `[2,0.25]` for trees and maps.
+
+| Peak RSS in KiB, median [range] | Saved runner | Extended order |
+| --- | ---: | ---: |
+| Numeric | 13,872 [13,056–14,852] | 9,494 [9,172–9,680] |
+| Numeric, compatible | 13,880 [13,492–14,792] | 9,444 [9,188–9,540] |
+| Inventory | 14,180 [13,928–15,068] | 9,846 [9,352–10,024] |
+| Trees | 14,312 [13,216–14,852] | 10,550 [10,304–10,796] |
+| Maps | 14,770 [13,308–15,188] | 10,406 [9,600–10,584] |
+
+The table shows the two original paths. Adding the extra copies kept the
+ranges disjoint for each workload. We also took 24 [mapping snapshots](#mapping-the-difference)
+per runner and workload during small repeated calls. For numeric, the
+median resident file-backed executable pages in `tlrun` fell from 6,184
+to 2,214 KiB. Anonymous memory stayed at 2,964 KiB on both runners.
+The savings come largely from executable pages which can be shared by
+processes using the same file. Applications with large heaps or much
+broader code coverage can see smaller percentage changes.
+
+We used the [runtime suite](run.py) with just the two runner variants
+and the same saved images to isolate execution effects. Each cell below
+gives the median [range] over 12 fresh processes per side. The steady
+metric is the process median of seven calls after warmup. All calls had
+matching results and native dispatch without deoptimization.
+
+| Workload | Steady ms saved | Steady ms extended | Batch peak KiB saved | Batch peak KiB extended |
+| --- | ---: | ---: | ---: | ---: |
+| Numeric | 14.714 [14.565–15.231] | 14.753 [14.483–15.358] | 14,078 [13,832–14,940] | 10,004 [9,440–10,104] |
+| Inventory | 2.818 [2.622–3.083] | 2.716 [2.656–3.092] | 14,764 [14,320–15,528] | 10,824 [10,700–10,944] |
+| Trees | 0.427 [0.389–0.759] | 0.408 [0.358–0.450] | 15,006 [14,080–15,328] | 11,368 [10,532–11,456] |
+| Maps | 1.793 [1.596–2.239] | 1.841 [1.655–2.078] | 29,424 [28,952–30,080] | 27,874 [27,108–28,216] |
+
+The maps median rose 2.7% and again by 4.8% in 36 more rounds. We extended
+the measured window to 128 calls after 24 warmups and alternated process
+order over 20 pairs with all four CPUs available and 20 pairs on CPU 1.
+For each pair we divided the new runner's median call time by the saved
+runner's. The median ratios were 0.981 with all CPUs and 1.013 on CPU 1.
+For mean time per call over those 128
+calls, including collection pauses, the median paired ratios were 1.005
+and 1.000. The two runs had wide interquartile ranges of 0.878–1.106
+and 0.940–1.060 for the mean ratios. A small throughput change remains
+possible. To compare layouts on a fresh build, use the
+[previous runner option](README.md#comparing-runtime-layouts) with the
+saved executable and the same deployment files.
+
+An experimental link using `-z pack-relative-relocs` lowered numeric
+peak RSS by about another 0.7 MiB on an earlier layout, but added the
+`GLIBC_ABI_DT_RELR` runtime requirement. The deployed runner retains
+the existing loader compatibility.
+
+## Controlling for identical copies
+
 A [previous experiment](ENGINEERING.md#runner-memory) found a roughly
 500 KiB change in peak RSS between two identical runner copies. We
 reproduced the effect and isolated a large difference in the pages
