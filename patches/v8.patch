@@ -15141,17 +15141,26 @@ index d1367e50..45906b67 100644
    }
  
 diff --git a/src/logging/log.cc b/src/logging/log.cc
-index c26c83b2..7a73eb2a 100644
+index c26c83b2..f8ca94b5 100644
 --- a/src/logging/log.cc
 +++ b/src/logging/log.cc
-@@ -2430,15 +2430,23 @@ bool V8FileLogger::SetUp(Isolate* isolate) {
+@@ -2430,15 +2430,31 @@ bool V8FileLogger::SetUp(Isolate* isolate) {
          std::make_unique<LowLevelLogger>(isolate, log_file_name.str().c_str());
      CHECK(logger()->AddListener(ll_logger_.get()));
    }
+-  ticker_ = std::make_unique<Ticker>(isolate, v8_flags.prof_sampling_interval);
 +#ifndef TURBOLIGHT_RUNTIME
-+  // tlrun has no sampling profiler. Constructing even an idle Ticker
-+  // pre-calibrates Abseil's cycle clock for signal-based sampling.
-   ticker_ = std::make_unique<Ticker>(isolate, v8_flags.prof_sampling_interval);
++  // Constructing an idle Ticker pre-calibrates Abseil's cycle clock.
++  // In tlcompile only the C++ profiler below uses this sampler. Keep
++  // calibration before it starts delivering signals. tlrun has no profiler.
++#ifdef TURBOLIGHT_HOST
++  const bool need_ticker = v8_flags.prof_cpp;
++#else
++  constexpr bool need_ticker = true;
++#endif
++  if (need_ticker) {
++    ticker_ = std::make_unique<Ticker>(isolate, v8_flags.prof_sampling_interval);
++  }
 +#endif
    if (v8_flags.log) UpdateIsLogging(true);
    timer_.Start();
@@ -15168,7 +15177,7 @@ index c26c83b2..7a73eb2a 100644
    if (is_logging_) {
      CHECK(logger()->AddListener(this));
    }
-@@ -2533,10 +2541,12 @@ std::string V8FileLogger::file_name() const {
+@@ -2533,10 +2549,12 @@ std::string V8FileLogger::file_name() const {
  }
  
  void V8FileLogger::StopProfilerThread() {

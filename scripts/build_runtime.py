@@ -12,6 +12,7 @@ runtime_names = ("isolate", "log", "compiler", "runtime-compiler", "runtime-test
                  "code-serializer", "js-function", "deoptimizer", "regexp", "wasm-js")
 host_objects = [
     base + "deoptimizer.o",
+    base + "log.o",
     base + "runtime-compiler.o",
     "obj/v8_compiler/turbolight-emit.o",
     "obj/v8_compiler/pipeline.o",
@@ -87,9 +88,11 @@ def generate(ninja, dry_run):
         obj = base + name + ".o"
         overrides[obj] = compile_object(obj, name)
 
+    # Share the monotonic-clock lock implementations between tlrun and
+    # tlcompile. Keep d8 and the snapshot generators on stock Abseil.
+    locks = {}
+
     def override_abseil(component, source):
-        # Abseil is a separate DEPS checkout. Patch only the runner's private
-        # copies so d8, tlcompile and the snapshot generators use stock objects.
         name = Path(source).stem
         obj = f"obj/third_party/abseil-cpp/absl/{component}/{component}/{name}.o"
         original = "../../third_party/abseil-cpp/absl/" + source
@@ -97,10 +100,11 @@ def generate(ninja, dry_run):
         private = f"runtime/{name}.cc"
         edge(private, [original, patch],
              ["patch", "--force", "--fuzz=0", "--reject-file=-", "-o", private, original, patch])
-        overrides[obj] = compile_object(obj, name, private)
+        locks[obj] = compile_object(obj, name, private)
 
     override_abseil("base", "base/internal/spinlock.cc")
     override_abseil("synchronization", "synchronization/mutex.cc")
+    overrides.update(locks)
 
     generator = compile_object(csa, "code-stub-assembler")
 
@@ -180,6 +184,7 @@ def generate(ninja, dry_run):
         obj: compile_object(obj, "host-" + Path(obj).stem)
         for obj in host_objects
     }
+    host_overrides.update(locks)
 
     def host_object(obj):
         if obj == "obj/d8/d8.o":

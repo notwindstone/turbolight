@@ -145,12 +145,16 @@ The deployment build omits the V8 file logger's sampling ticker and C++
 profiler. Constructing even an idle ticker calls Abseil's
 `NominalCPUFrequency()` before signal sampling can begin. On Linux x64
 without a kernel-provided TSC frequency, calibration can sleep for several
-milliseconds. The host retains the sampler's protection against repeated
-signal interruptions during calibration. The runner's own `--trace`
-measurements use a separate monotonic clock.
+milliseconds. The compiler host constructs the ticker only for
+`--prof-cpp` (also implied by `--prof`). It still calibrates before
+delivering sampling signals, which could otherwise repeatedly interrupt
+the calibration sleep. The runner's own `--trace` measurements use a
+separate monotonic clock.
 
 Abseil can also request the frequency on first lock contention. The
-[deployment patch](../patches/abseil-spinlock.patch) measures the existing
+runner and compiler host share two private Abseil objects. The d8 shell
+and snapshot generators still use the original objects. The
+[spinlock patch](../patches/abseil-spinlock.patch) measures the existing
 spin probes directly with `CLOCK_MONOTONIC`. It keeps the fastest positive
 duration across four readings, the 500–12,000 iteration bounds and the
 minimum fallback on clock failure or no progress.
@@ -158,10 +162,40 @@ minimum fallback on clock failure or no progress.
 The [mutex patch](../patches/abseil-mutex.patch) uses the same clock for
 the one-second thread priority cache. Otherwise the first queued waiter
 can trigger frequency calibration during garbage collection. The existing
-per-thread deadline field holds monotonic nanoseconds in the runner.
+per-thread deadline field holds monotonic nanoseconds in both binaries.
 If the clock fails, the waiter queries its priority and retries the clock
 on the next enqueue. Scheduling policy and cycle-based wait counters
 are unchanged.
+
+### Compiler host launch
+
+On a Linux x64 Ryzen 9 5950X, 20 fresh `tlcompile -e 'print(1)'` launches
+gave 40 calls to `clock_nanosleep` with host `376174b7767a` at `5a6c21b`.
+Applying either the ticker change or the lock changes alone still gave
+40 calls. Together they gave zero. The new host `e3de161fea24` produced
+sampling ticks under both profiler flags in both profiles. The d8 shell,
+runner and snapshots retained their binary hashes.
+
+We rotated all four variants over 16 rounds using the emitted trees
+module and the [driver flags](../compiler/flags.ts). Times are median
+[range] in milliseconds per fresh host process, including launch and
+exit. The cache host wrote bytecode. The native host emitted the
+initializer and `run` without site hints. These measurements exclude
+TypeScript and packaging.
+
+| Host invocation | Saved | Both changes |
+| --- | ---: | ---: |
+| Frozen cache | 12.4 [10.0–14.8] | 9.5 [8.1–12.6] |
+| Frozen native | 15.0 [13.1–18.6] | 11.1 [9.3–13.1] |
+| Compatible cache | 12.7 [10.0–16.6] | 9.5 [8.4–13.9] |
+| Compatible native | 14.5 [11.0–18.0] | 10.7 [9.3–13.2] |
+
+Wall time varied under load. A separate 32-round comparison during
+concurrent builds had overlapping ranges for every phase. The saved
+and revised frozen cache medians rose to 27.4 and 25.6 ms respectively.
+To isolate the cause on another host, count the sleep calls with
+`perf stat -e syscalls:sys_enter_clock_nanosleep`. Machines that already
+provide a clock frequency may see little benefit.
 
 ## Startup code layout
 
