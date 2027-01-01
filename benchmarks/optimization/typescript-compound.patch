@@ -1,0 +1,104 @@
+diff --git a/tsc/internal/checker/checker.go b/tsc/internal/checker/checker.go
+index af5be32..755f94a 100644
+--- a/tsc/internal/checker/checker.go
++++ b/tsc/internal/checker/checker.go
+@@ -850,6 +850,8 @@ type Checker struct {
+ 	flowAnalysisDisabled                        bool
+ 	flowInvocationCount                         int
+ 	flowTypeCache                               map[*ast.Node]*Type
++	lastCompound, firstCompound                 *ast.FlowNode
++	compoundSpan                                int
+ 	lastFlowNode                                *ast.FlowNode
+ 	lastFlowNodeReachable                       bool
+ 	flowNodeReachable                           map[*ast.FlowNode]bool
+diff --git a/tsc/internal/checker/flow.go b/tsc/internal/checker/flow.go
+index e0621db..63d118a 100644
+--- a/tsc/internal/checker/flow.go
++++ b/tsc/internal/checker/flow.go
+@@ -2,6 +2,7 @@ package checker
+ 
+ import (
+ 	"math"
++	"os"
+ 	"slices"
+ 	"strconv"
+ 	"strings"
+@@ -146,6 +147,11 @@ func (c *Checker) getTypeAtFlowNode(f *FlowState, flow *ast.FlowNode) FlowType {
+ 		case flags&ast.FlowFlagsAssignment != 0:
+ 			t = c.getTypeAtFlowAssignment(f, flow)
+ 			if t.isNil() {
++				// The write did not affect this identifier. Every write in
++				// the recorded run targets the very same resolved symbol.
++				if flow == c.lastCompound && ast.IsIdentifier(f.reference) {
++					flow = c.firstCompound
++				}
+ 				flow = flow.Antecedent
+ 				continue
+ 			}
+@@ -226,8 +232,16 @@ func (c *Checker) getTypeAtFlowAssignment(f *FlowState, flow *ast.FlowNode) Flow
+ 			return FlowType{t: c.unreachableNeverType}
+ 		}
+ 		if getAssignmentTargetKind(node) == AssignmentKindCompound {
+-			flowType := c.getTypeAtFlowNode(f, flow.Antecedent)
+-			return c.newFlowType(c.getBaseTypeOfLiteralType(flowType.t), flowType.incomplete)
++			first, count := c.compoundPrefix(flow, f.reference)
++			result := c.getTypeAtFlowNode(f, first.Antecedent)
++			for range count {
++				previous := result
++				result = c.newFlowType(c.getBaseTypeOfLiteralType(result.t), result.incomplete)
++				if result == previous {
++					break
++				}
++			}
++			return result
+ 		}
+ 		if f.declaredType == c.autoType || f.declaredType == c.autoArrayType {
+ 			if c.isEmptyArrayAssignment(node) {
+@@ -2550,6 +2564,11 @@ func (c *Checker) isReachableFlowNodeWorker(f *FlowState, flow *ast.FlowNode, no
+ 		}
+ 		switch {
+ 		case flags&(ast.FlowFlagsAssignment|ast.FlowFlagsCondition|ast.FlowFlagsArrayMutation) != 0:
++			// Every node in the run has the same reachability and no
++			// intermediate node is shared.
++			if flow == c.lastCompound {
++				flow = c.firstCompound
++			}
+ 			flow = flow.Antecedent
+ 		case flags&ast.FlowFlagsCall != 0:
+ 			if signature := c.getEffectsSignature(flow.Node); signature != nil {
+@@ -2772,3 +2791,35 @@ func (c *Checker) extendAssignmentPosition(node *ast.Node, declaration *ast.Node
+ 	}
+ 	return pos
+ }
++
++// Adjacent compound assignments to one identifier widen the incoming
++// flow type repeatedly and preserve reachability. Remember the last run
++// of these nodes only. Never cache a type from a different flow query.
++var collapse = os.Getenv("COLLAPSE") == "1"
++
++func (c *Checker) compoundPrefix(flow *ast.FlowNode, reference *ast.Node) (*ast.FlowNode, int) {
++	if !collapse || !ast.IsIdentifier(reference) || !ast.IsIdentifier(flow.Node) {
++		return flow, 1
++	}
++	count := 1
++	first := flow
++	for {
++		if first == c.lastCompound {
++			count += c.compoundSpan - 1
++			first = c.firstCompound
++			break
++		}
++		prior := first.Antecedent
++		if prior.Flags&(ast.FlowFlagsShared|ast.FlowFlagsAssignment) != ast.FlowFlagsAssignment ||
++			!ast.IsIdentifier(prior.Node) || getAssignmentTargetKind(prior.Node) != AssignmentKindCompound ||
++			!c.isMatchingReference(reference, prior.Node) {
++			break
++		}
++		count++
++		first = prior
++	}
++	c.lastCompound = flow
++	c.firstCompound = first
++	c.compoundSpan = count
++	return first, count
++}

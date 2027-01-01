@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 386" width="1160" height="386" font-family="DejaVu Sans, sans-serif">
+  <title>TypeScript check time with and without grouping compound assignments</title>
+  <desc>Check time for the original walk and the experimental shortcut by number of compound assignments, and longer functions using the shortcut. Intervals cover the three measured rounds. The two panels use different scales.</desc>
+  <rect width="100%" height="100%" fill="#ffffff" />
+  <text x="24" y="31" fill="#18364b" font-size="23" text-anchor="start">Strict TypeScript checking of repeated compound assignments</text>
+  <text x="24" y="56" fill="#18364b" font-size="14" text-anchor="start">Check time in milliseconds  ·  Median and range of three rounds  ·  Each panel has its own scale</text>
+  <text x="319" y="92" fill="#18364b" font-size="17" text-anchor="middle">Numeric parameter</text>
+  <path d="M84.0 314.0 L554.0 314.0" stroke="#d4dfe8" stroke-width="1" />
+  <text x="78" y="319.0" fill="#18364b" font-size="13" text-anchor="end">0</text>
+  <path d="M84.0 274.0 L554.0 274.0" stroke="#d4dfe8" stroke-width="1" />
+  <text x="78" y="279.0" fill="#18364b" font-size="13" text-anchor="end">700</text>
+  <path d="M84.0 234.0 L554.0 234.0" stroke="#d4dfe8" stroke-width="1" />
+  <text x="78" y="239.0" fill="#18364b" font-size="13" text-anchor="end">1,400</text>
+  <path d="M84.0 194.0 L554.0 194.0" stroke="#d4dfe8" stroke-width="1" />
+  <text x="78" y="199.0" fill="#18364b" font-size="13" text-anchor="end">2,100</text>
+  <path d="M84.0 154.0 L554.0 154.0" stroke="#d4dfe8" stroke-width="1" />
+  <text x="78" y="159.0" fill="#18364b" font-size="13" text-anchor="end">2,800</text>
+  <text x="94.0" y="337" fill="#18364b" font-size="13" text-anchor="middle">128</text>
+  <text x="186.3570283270978" y="337" fill="#18364b" font-size="13" text-anchor="middle">512</text>
+  <text x="309.4997327632282" y="337" fill="#18364b" font-size="13" text-anchor="middle">1,024</text>
+  <text x="432.64243719935865" y="337" fill="#18364b" font-size="13" text-anchor="middle">1,536</text>
+  <text x="544.0" y="337" fill="#18364b" font-size="13" text-anchor="middle">1,999</text>
+  <text x="319" y="366" fill="#18364b" font-size="14" text-anchor="middle">Compound assignments</text>
+  <rect x="173.8" y="113.5" width="7" height="7" fill="#a54b20" />
+  <text x="190.3" y="122" fill="#a54b20" font-size="14" text-anchor="start">Original walk</text>
+  <path d="M89.0 305.9 L89.0 303.8" stroke="#a54b20" stroke-width="1.3" />
+  <path d="M86.0 305.9 L92.0 305.9" stroke="#a54b20" stroke-width="1.3" />
+  <path d="M86.0 303.8 L92.0 303.8" stroke="#a54b20" stroke-width="1.3" />
+  <rect x="85.5" y="300.3" width="7" height="7" fill="#a54b20" />
+  <path d="M89.0 303.8 L181.4 304.9" stroke="#a54b20" stroke-width="2" />
+  <path d="M181.4 305.4 L181.4 303.0" stroke="#a54b20" stroke-width="1.3" />
+  <path d="M178.4 305.4 L184.4 305.4" stroke="#a54b20" stroke-width="1.3" />
+  <path d="M178.4 303.0 L184.4 303.0" stroke="#a54b20" stroke-width="1.3" />
+  <rect x="177.9" y="301.4" width="7" height="7" fill="#a54b20" />
+  <path d="M181.4 304.9 L304.5 292.4" stroke="#a54b20" stroke-width="2" />
+  <path d="M304.5 293.2 L304.5 292.3" stroke="#a54b20" stroke-width="1.3" />
+  <path d="M301.5 293.2 L307.5 293.2" stroke="#a54b20" stroke-width="1.3" />
+  <path d="M301.5 292.3 L307.5 292.3" stroke="#a54b20" stroke-width="1.3" />
+  <rect x="301.0" y="288.9" width="7" height="7" fill="#a54b20" />
+  <path d="M304.5 292.4 L427.6 253.4" stroke="#a54b20" stroke-width="2" />
+  <path d="M427.6 255.1 L427.6 243.3" stroke="#a54b20" stroke-width="1.3" />
+  <path d="M424.6 255.1 L430.6 255.1" stroke="#a54b20" stroke-width="1.3" />
+  <path d="M424.6 243.3 L430.6 243.3" stroke="#a54b20" stroke-width="1.3" />
+  <rect x="424.1" y="249.9" width="7" height="7" fill="#a54b20" />
+  <path d="M427.6 253.4 L539.0 172.0" stroke="#a54b20" stroke-width="2" />
+  <path d="M539.0 181.7 L539.0 163.9" stroke="#a54b20" stroke-width="1.3" />
+  <path d="M536.0 181.7 L542.0 181.7" stroke="#a54b20" stroke-width="1.3" />
+  <path d="M536.0 163.9 L542.0 163.9" stroke="#a54b20" stroke-width="1.3" />
+  <rect x="535.5" y="168.5" width="7" height="7" fill="#a54b20" />
+  <circle cx="352.8" cy="117.0" r="4" fill="#006875" />
+  <text x="365.8" y="122" fill="#006875" font-size="14" text-anchor="start">Shortcut</text>
+  <path d="M99.0 305.1 L99.0 302.6" stroke="#006875" stroke-width="1.3" />
+  <path d="M96.0 305.1 L102.0 305.1" stroke="#006875" stroke-width="1.3" />
+  <path d="M96.0 302.6 L102.0 302.6" stroke="#006875" stroke-width="1.3" />
+  <circle cx="99.0" cy="305.1" r="4" fill="#006875" />
+  <path d="M99.0 305.1 L191.4 304.2" stroke="#006875" stroke-width="2" />
+  <path d="M191.4 304.6 L191.4 302.6" stroke="#006875" stroke-width="1.3" />
+  <path d="M188.4 304.6 L194.4 304.6" stroke="#006875" stroke-width="1.3" />
+  <path d="M188.4 302.6 L194.4 302.6" stroke="#006875" stroke-width="1.3" />
+  <circle cx="191.4" cy="304.2" r="4" fill="#006875" />
+  <path d="M191.4 304.2 L314.5 304.6" stroke="#006875" stroke-width="2" />
+  <path d="M314.5 304.7 L314.5 304.1" stroke="#006875" stroke-width="1.3" />
+  <path d="M311.5 304.7 L317.5 304.7" stroke="#006875" stroke-width="1.3" />
+  <path d="M311.5 304.1 L317.5 304.1" stroke="#006875" stroke-width="1.3" />
+  <circle cx="314.5" cy="304.6" r="4" fill="#006875" />
+  <path d="M314.5 304.6 L437.6 303.7" stroke="#006875" stroke-width="2" />
+  <path d="M437.6 304.7 L437.6 301.3" stroke="#006875" stroke-width="1.3" />
+  <path d="M434.6 304.7 L440.6 304.7" stroke="#006875" stroke-width="1.3" />
+  <path d="M434.6 301.3 L440.6 301.3" stroke="#006875" stroke-width="1.3" />
+  <circle cx="437.6" cy="303.7" r="4" fill="#006875" />
+  <path d="M437.6 303.7 L549.0 303.9" stroke="#006875" stroke-width="2" />
+  <path d="M549.0 305.1 L549.0 302.2" stroke="#006875" stroke-width="1.3" />
+  <path d="M546.0 305.1 L552.0 305.1" stroke="#006875" stroke-width="1.3" />
+  <path d="M546.0 302.2 L552.0 302.2" stroke="#006875" stroke-width="1.3" />
+  <circle cx="549.0" cy="303.9" r="4" fill="#006875" />
+  <text x="875" y="92" fill="#18364b" font-size="17" text-anchor="middle">Longer functions with the shortcut</text>
+  <path d="M640.0 314.0 L1110.0 314.0" stroke="#d4dfe8" stroke-width="1" />
+  <text x="634" y="319.0" fill="#18364b" font-size="13" text-anchor="end">0</text>
+  <path d="M640.0 274.0 L1110.0 274.0" stroke="#d4dfe8" stroke-width="1" />
+  <text x="634" y="279.0" fill="#18364b" font-size="13" text-anchor="end">75</text>
+  <path d="M640.0 234.0 L1110.0 234.0" stroke="#d4dfe8" stroke-width="1" />
+  <text x="634" y="239.0" fill="#18364b" font-size="13" text-anchor="end">150</text>
+  <path d="M640.0 194.0 L1110.0 194.0" stroke="#d4dfe8" stroke-width="1" />
+  <text x="634" y="199.0" fill="#18364b" font-size="13" text-anchor="end">225</text>
+  <path d="M640.0 154.0 L1110.0 154.0" stroke="#d4dfe8" stroke-width="1" />
+  <text x="634" y="159.0" fill="#18364b" font-size="13" text-anchor="end">300</text>
+  <text x="650.0" y="337" fill="#18364b" font-size="13" text-anchor="middle">2,048</text>
+  <text x="714.2857142857143" y="337" fill="#18364b" font-size="13" text-anchor="middle">4,096</text>
+  <text x="842.8571428571429" y="337" fill="#18364b" font-size="13" text-anchor="middle">8,192</text>
+  <text x="1100.0" y="337" fill="#18364b" font-size="13" text-anchor="middle">16,384</text>
+  <text x="875" y="366" fill="#18364b" font-size="14" text-anchor="middle">Compound assignments</text>
+  <circle cx="670.9" cy="117.0" r="4" fill="#006875" />
+  <text x="683.9" y="122" fill="#006875" font-size="14" text-anchor="start">Parameter</text>
+  <path d="M640.0 234.5 L640.0 227.1" stroke="#006875" stroke-width="1.3" />
+  <path d="M637.0 234.5 L643.0 234.5" stroke="#006875" stroke-width="1.3" />
+  <path d="M637.0 227.1 L643.0 227.1" stroke="#006875" stroke-width="1.3" />
+  <circle cx="640.0" cy="227.6" r="4" fill="#006875" />
+  <path d="M640.0 227.6 L704.3 228.1" stroke="#006875" stroke-width="2" />
+  <path d="M704.3 236.1 L704.3 223.9" stroke="#006875" stroke-width="1.3" />
+  <path d="M701.3 236.1 L707.3 236.1" stroke="#006875" stroke-width="1.3" />
+  <path d="M701.3 223.9 L707.3 223.9" stroke="#006875" stroke-width="1.3" />
+  <circle cx="704.3" cy="228.1" r="4" fill="#006875" />
+  <path d="M704.3 228.1 L832.9 232.4" stroke="#006875" stroke-width="2" />
+  <path d="M832.9 232.9 L832.9 223.3" stroke="#006875" stroke-width="1.3" />
+  <path d="M829.9 232.9 L835.9 232.9" stroke="#006875" stroke-width="1.3" />
+  <path d="M829.9 223.3 L835.9 223.3" stroke="#006875" stroke-width="1.3" />
+  <circle cx="832.9" cy="232.4" r="4" fill="#006875" />
+  <path d="M832.9 232.4 L1090.0 216.4" stroke="#006875" stroke-width="2" />
+  <path d="M1090.0 238.3 L1090.0 211.6" stroke="#006875" stroke-width="1.3" />
+  <path d="M1087.0 238.3 L1093.0 238.3" stroke="#006875" stroke-width="1.3" />
+  <path d="M1087.0 211.6 L1093.0 211.6" stroke="#006875" stroke-width="1.3" />
+  <circle cx="1090.0" cy="216.4" r="4" fill="#006875" />
+  <rect x="839.0" y="113.5" width="7" height="7" fill="#a54b20" />
+  <text x="855.5" y="122" fill="#a54b20" font-size="14" text-anchor="start">Local</text>
+  <path d="M650.0 234.5 L650.0 226.0" stroke="#a54b20" stroke-width="1.3" />
+  <path d="M647.0 234.5 L653.0 234.5" stroke="#a54b20" stroke-width="1.3" />
+  <path d="M647.0 226.0 L653.0 226.0" stroke="#a54b20" stroke-width="1.3" />
+  <rect x="646.5" y="226.8" width="7" height="7" fill="#a54b20" />
+  <path d="M650.0 230.3 L714.3 235.1" stroke="#a54b20" stroke-width="2" />
+  <path d="M714.3 235.6 L714.3 220.1" stroke="#a54b20" stroke-width="1.3" />
+  <path d="M711.3 235.6 L717.3 235.6" stroke="#a54b20" stroke-width="1.3" />
+  <path d="M711.3 220.1 L717.3 220.1" stroke="#a54b20" stroke-width="1.3" />
+  <rect x="710.8" y="231.6" width="7" height="7" fill="#a54b20" />
+  <path d="M714.3 235.1 L842.9 224.4" stroke="#a54b20" stroke-width="2" />
+  <path d="M842.9 239.3 L842.9 211.1" stroke="#a54b20" stroke-width="1.3" />
+  <path d="M839.9 239.3 L845.9 239.3" stroke="#a54b20" stroke-width="1.3" />
+  <path d="M839.9 211.1 L845.9 211.1" stroke="#a54b20" stroke-width="1.3" />
+  <rect x="839.4" y="220.9" width="7" height="7" fill="#a54b20" />
+  <path d="M842.9 224.4 L1100.0 226.5" stroke="#a54b20" stroke-width="2" />
+  <path d="M1100.0 228.7 L1100.0 198.3" stroke="#a54b20" stroke-width="1.3" />
+  <path d="M1097.0 228.7 L1103.0 228.7" stroke="#a54b20" stroke-width="1.3" />
+  <path d="M1097.0 198.3 L1103.0 198.3" stroke="#a54b20" stroke-width="1.3" />
+  <rect x="1096.5" y="223.0" width="7" height="7" fill="#a54b20" />
+  <path d="M963.4 112.0l5 5 -5 5 -5 -5z" fill="#5d439f" />
+  <text x="976.4" y="122" fill="#5d439f" font-size="14" text-anchor="start">Narrowed union</text>
+  <path d="M660.0 237.7 L660.0 221.7" stroke="#5d439f" stroke-width="1.3" />
+  <path d="M657.0 237.7 L663.0 237.7" stroke="#5d439f" stroke-width="1.3" />
+  <path d="M657.0 221.7 L663.0 221.7" stroke="#5d439f" stroke-width="1.3" />
+  <path d="M660.0 224.2l5 5 -5 5 -5 -5z" fill="#5d439f" />
+  <path d="M660.0 229.2 L724.3 215.3" stroke="#5d439f" stroke-width="2" />
+  <path d="M724.3 231.9 L724.3 207.9" stroke="#5d439f" stroke-width="1.3" />
+  <path d="M721.3 231.9 L727.3 231.9" stroke="#5d439f" stroke-width="1.3" />
+  <path d="M721.3 207.9 L727.3 207.9" stroke="#5d439f" stroke-width="1.3" />
+  <path d="M724.3 210.3l5 5 -5 5 -5 -5z" fill="#5d439f" />
+  <path d="M724.3 215.3 L852.9 221.7" stroke="#5d439f" stroke-width="2" />
+  <path d="M852.9 221.7 L852.9 214.8" stroke="#5d439f" stroke-width="1.3" />
+  <path d="M849.9 221.7 L855.9 221.7" stroke="#5d439f" stroke-width="1.3" />
+  <path d="M849.9 214.8 L855.9 214.8" stroke="#5d439f" stroke-width="1.3" />
+  <path d="M852.9 216.7l5 5 -5 5 -5 -5z" fill="#5d439f" />
+  <path d="M852.9 221.7 L1110.0 231.3" stroke="#5d439f" stroke-width="2" />
+  <path d="M1110.0 236.1 L1110.0 229.7" stroke="#5d439f" stroke-width="1.3" />
+  <path d="M1107.0 236.1 L1113.0 236.1" stroke="#5d439f" stroke-width="1.3" />
+  <path d="M1107.0 229.7 L1113.0 229.7" stroke="#5d439f" stroke-width="1.3" />
+  <path d="M1110.0 226.3l5 5 -5 5 -5 -5z" fill="#5d439f" />
+</svg>

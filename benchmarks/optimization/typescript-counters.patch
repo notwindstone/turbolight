@@ -1,0 +1,59 @@
+diff --git a/tsc/internal/checker/checker.go b/tsc/internal/checker/checker.go
+index 755f94a..1b303c2 100644
+--- a/tsc/internal/checker/checker.go
++++ b/tsc/internal/checker/checker.go
+@@ -595,6 +595,8 @@ type Host interface {
+ var nextCheckerID atomic.Uint32
+ 
+ type Checker struct {
++	visits, matches, assignments                int64
++	maxDepth                                    int
+ 	id                                          uint32
+ 	program                                     Program
+ 	compilerOptions                             *core.CompilerOptions
+@@ -2285,6 +2287,12 @@ func (c *Checker) checkSourceFile(ctx context.Context, sourceFile *ast.SourceFil
+ 			defer tr.Push(tracing.PhaseCheck, "checkSourceFile", map[string]any{"path": sourceFile.FileName()}, true)()
+ 		}
+ 		// Grammar checking
++		if !sourceFile.IsDeclarationFile {
++			c.visits, c.matches, c.assignments, c.maxDepth = 0, 0, 0, 0
++			defer func() {
++				println("COUNTERS", c.visits, c.matches, c.assignments, c.maxDepth)
++			}()
++		}
+ 		c.checkGrammarSourceFile(sourceFile)
+ 		c.renamedBindingElementsInTypes = nil
+ 		c.checkSourceElements(sourceFile.Statements.Nodes)
+diff --git a/tsc/internal/checker/flow.go b/tsc/internal/checker/flow.go
+index 63d118a..cce0400 100644
+--- a/tsc/internal/checker/flow.go
++++ b/tsc/internal/checker/flow.go
+@@ -127,6 +127,7 @@ func (c *Checker) getTypeAtFlowNode(f *FlowState, flow *ast.FlowNode) FlowType {
+ 		return FlowType{t: c.errorType}
+ 	}
+ 	f.depth++
++	c.maxDepth = max(c.maxDepth, f.depth)
+ 	var sharedFlow *ast.FlowNode
+ 	for {
+ 		flags := flow.Flags
+@@ -224,10 +225,12 @@ func getBranchLabelAntecedents(flow *ast.FlowNode, reduceLabels []*ast.FlowReduc
+ }
+ 
+ func (c *Checker) getTypeAtFlowAssignment(f *FlowState, flow *ast.FlowNode) FlowType {
++	c.assignments++
+ 	node := flow.Node
+ 	// Assignments only narrow the computed type if the declared type is a union type. Thus, we
+ 	// only need to evaluate the assigned type if the declared type is a union type.
+ 	if c.isMatchingReference(f.reference, node) {
++		c.matches++
+ 		if !c.isReachableFlowNode(flow) {
+ 			return FlowType{t: c.unreachableNeverType}
+ 		}
+@@ -2547,6 +2550,7 @@ func (c *Checker) isReachableFlowNode(flow *ast.FlowNode) bool {
+ 
+ func (c *Checker) isReachableFlowNodeWorker(f *FlowState, flow *ast.FlowNode, noCacheCheck bool) bool {
+ 	for {
++		c.visits++
+ 		if flow == c.lastFlowNode {
+ 			return c.lastFlowNodeReachable
+ 		}

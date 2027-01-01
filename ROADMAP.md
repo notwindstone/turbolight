@@ -59,15 +59,18 @@ units. A fresh process with a warm filesystem cache still compiles the program.
 - **Large callers.** [Phase measurements](benchmarks/optimization/ENGINEERING.md)
   separate TypeScript diagnostics from the frontend's own location queries.
   The compiler now batches type display requests and reuses primitive
-  declarations for update predictions. Strict checking still costs more
-  per assignment in one long accumulator sequence than for independent
-  expressions. The [standalone checker](benchmarks/optimization/ENGINEERING.md#strict-checking-in-isolation)
-  reproduces it for a parameter, an initialized local and a narrowed
-  union. Profile repeated flow analysis on these inputs and compare the
-  same cases on the next TypeScript release. Test checker improvements
-  against the same corpus of accepted programs, type errors, library
-  diagnostics and predictions before changing dependencies. Keep the
-  [paired build controls](DEVELOPMENT.md#performance-checks).
+  declarations for update predictions. A [native checker experiment](benchmarks/optimization/CHECKER.md)
+  found cubic reachability work for adjacent compound writes to a single
+  binding on the pin. TypeScript 7.1.2 has the same flow implementation
+  and reproduces the same failure boundary. An isolated prototype
+  summarizes a run of writes, preserving literal widening and the lookup
+  at the first shared predecessor. The measured work grew linearly for
+  the three compound cases through 16,384 updates. Measure ordinary
+  and generated projects without instrumentation before considering an
+  upstream change. Test alternating targets, branch joins and reduced flow
+  labels. Check whether the same summary can skip unrelated reads across
+  simple writes while retaining the last assigned type. Keep strict
+  diagnostics and the [paired build controls](DEVELOPMENT.md#performance-checks).
 - **Higher-order calls.** Named callback hints now reuse a per-script
   index while the module is linked. Keep the `callbacks` regression
   check at one scan per linked script. The evaluated case re-reads

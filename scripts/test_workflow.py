@@ -34,6 +34,7 @@ class Workflow(unittest.TestCase):
     def test_custom_output_and_profiles(self):
         args = ["--json=data.json", "--helpers", "1,4"]
         self.assertEqual(command(["profile", *args])[1:], [BENCH / "profile_build.py", *args])
+        self.assertEqual(command(["benchmark", "checker", *args])[1:], [BENCH / "checker.py", *args])
         self.assertEqual(command(["benchmark", "builds", *args])[1:], [BENCH / "build_times.py", *args])
         self.assertEqual(command(["benchmark", "recovery", "--resume"])[1:3],
                          [BENCH / "recovery_suite.py", "--resume"])

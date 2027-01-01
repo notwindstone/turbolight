@@ -1,44 +1,52 @@
 # Ongoing work
 
-**Engineering scalability.** The [development workflow](DEVELOPMENT.md#development-workflow)
-now covers checkpoints, V8 diffs, compiler diagnostics, resumable
-comparisons and release verification. `build-checkpoints/engineering-base`
-preserves the clean `2f7818e` frontend, dependencies,
-host, runtime, snapshots and engine patch. The new patch is already applied
-at V8 `085d36ab1dac`.
+**Engineering scalability.** [Incremental verification](docs/verification.md#incremental-verification)
+now shares compiler suite and differential results between full and
+release runs. [Patch export](DEVELOPMENT.md#exporting-v8-changes) checks
+the candidate before publishing it. The [layout pass](compiler/layouts.ts)
+consumes escape summaries and the [diagnostic contract](docs/diagnostics.md)
+covers the host, frontend and measurement readers. `build-checkpoints/before-workflow`
+preserves the clean `aa5f7bf` build. The V8 checkout and exported patch
+are unchanged at pin `085d36ab1dac`.
 
 ## Verification
 
-The release passed the startup check for all 1,330 symbols, pinned patch
-check, 42 Python tests, type check, 360 compiler tests, native artifact
-verification and 1,622 differential
-cases across 133 programs. The latter covered both profiles against
-Node 26.15.0 and Bun 1.4.5 at seed 73041. The host and
-runner SHA-256 prefixes are `1e48b7662384` and `3e26ae8d0a22`.
-The [phase profile](docs/diagnostics.md) resumed from one saved observation
-and verified all 18 samples. An earlier interrupted run correctly rejected
-changed compiler inputs. See `build-engineering/final/verified.log` for
-the completed release and the adjacent JSON for the raw measurements.
+The full run passed the startup check for all 1,330 symbols, pinned
+patch check, type check, 363 compiler tests, native artifact check and
+1,622 differential cases across 133 programs in eight shards. Both
+profiles matched Node 26.15.0 and Bun 1.4.5 at seed 73041. Adding
+one test reran only the three layout tests, bringing the total to 364.
+The release smoke run passed all 57 Python tests and exercised runtime,
+scaling and standalone builds against the saved checkpoint or the
+comparison tools. The host and runner SHA-256 prefixes remain
+`1e48b7662384` and `3e26ae8d0a22`.
 
-The [engineering results](benchmarks/optimization/ENGINEERING.md) cover
-16 runtime workloads, 18 scaling points, the growing callers through
-1,024 bodies plus their entries, seven rounds of standalone builds and
-follow-up comparisons. The 1,024-update phase probe reduced TypeScript
-requests from 1,041 to 21. Indexing callback slots reduced median binding
-time from 112.80 to 32.39 ms with 1,024 wrappers. All release image sizes
-matched the reference. Build timings varied substantially. Seven-round
-graph and callback repeats had overlapping ranges. The steady call time
-change across the runtime workloads had a median of +1.02%.
+See `build-workflow/{full,selective,resume,release-smoke,release-resume,final}.log`.
+The full run took 498.5 s, the selective run 24.3 s and unchanged
+full verification resumed in 14.1 s. Two release smoke resumes took
+16.7 s and 25.2 s. Machine load varied. Reuse the results with
+`./tl verify full --resume --output build-workflow/verification`.
+For the smoke reports add `--against before-workflow --smoke` and
+select `release` instead of `full`. The `previous` alias now points
+to the verified working build at `before-recurrent`.
+The [previous full measurements](benchmarks/optimization/ENGINEERING.md)
+remain the runtime comparison baseline. This round focused on
+[layout predictions](benchmarks/optimization/ENGINEERING.md#layout-predictions),
+[runner residency](benchmarks/optimization/RESIDENCY.md) and
+[strict checking](benchmarks/optimization/CHECKER.md).
 
 ## Next experiment
 
 [Recurrent misses](ROADMAP.md#recurrent-misses) remain the next runtime
 objective. The [recovery probes](benchmarks/optimization/README.md#recovery-probes)
 now exercise alternating failing formals and unused arguments after a burst.
+Seven rounds on the saved build gave median numeric multiply hits of
+110 ns frozen and 170 ns compatible. Sustained misses cost 2,124 and
+1,453 ns respectively. See `build-workflow/recovery.json` for raw
+samples and the adjacent Markdown for ranges.
 
-1. Save this release with `./tl checkpoint before-recurrent` before editing.
-   Compare a selective guard for the verified failing argument on a fresh
-   multiply invocation against the unmodified release. Sustained misses
+1. Compare a selective guard for the verified failing argument on a fresh
+   multiply invocation against `before-recurrent`. Sustained misses
    exited 1,024 times. Switching the failing input gave 512 exits per formal
    in each profile. Keep the first numeric hit after 64 misses native.
 2. Require explicit evidence of generic dispatch, preserve all effects
@@ -62,17 +70,18 @@ changes when requesting follow-up review.
 
 ## Unresolved findings
 
-- **Large callers.** The [independent checker experiment](benchmarks/optimization/ENGINEERING.md#strict-checking-in-isolation)
-  reproduced rising marginal costs and TS2563 at 2,048 updates with
-  TypeScript 7.1.1-rc. Compare flow analysis in the next checker build
-  against `build-engineering/final/strict-check.json`. Keep strict
-  diagnostics and check accepted and rejected programs before upgrading.
-- **Runner peak RSS.** The [crossed comparison](benchmarks/optimization/ENGINEERING.md#runner-memory)
-  moved peak RSS by about 500 KiB between identical runner copies.
-  Switching only the image moved the medians by at most 32 KiB. Use the
-  same runner path to isolate changes in compatible images. Compare
-  file-backed page residency and minor faults before attributing an RSS
-  difference to a change in allocations.
+- **Large callers.** The [native checker study](benchmarks/optimization/CHECKER.md)
+  identified a cubic reachability walk. Both the pin and 7.1.2 report
+  TS2563 at 2,000 compound assignments to one parameter followed by a
+  return. Keep strict checking and the current pin. In an isolated
+  checker the shortcut reduced the median from 2,485 to 177 ms at 1,999
+  updates and accepted 16,384. Upstream checker and compiler suites
+  passed with 1,721 unsupported configurations skipped. Turbolight's
+  1,622 differential cases also passed with this checker. Compare
+  ordinary projects and mixed targets without counters before adoption.
+  Expanded writes still give quadratic assignment visits. See
+  `build-workflow/checker/{times-0,times-1,long}.json`, `span.log`,
+  `upstream-tests.jsonl` and `api-probe/diff-*.log`.
 - **Recovery eligibility.** Test a mutually recursive cycle that excludes
   the owner and a wrapper that compares a bound before an inlined loop.
   Check for extra boxing and lost hoists. The four-operation budget still
@@ -89,7 +98,7 @@ changes when requesting follow-up review.
   disables `bailout_on_uninitialized`. Verify the eager checkpoint with
   `dcheck_always_on` before changing this path.
 - **Frontend predictions.** Audit [escape summaries](compiler/escape.ts)
-  and [layout predictions](compiler/frontend.ts) for decisions that need
+  and [layout predictions](compiler/layouts.ts) for decisions that need
   bytecode evidence. Compare aliases, writes and cross-module publication
   under erased syntax with equivalent type information. Exercise both
   profiles, inlining on and off, and a mispredicted argument.

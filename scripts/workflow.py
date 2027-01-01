@@ -13,7 +13,7 @@ HELP = """Usage: ./tl COMMAND [options]
   build [TARGET ...]     Update the compiler and runner with the pinned Ninja
   compile ...            Compile with the pinned Node executable
   verify [LEVEL]         Run quick (default), full or release verification
-  benchmark [SUITE]      Measure runtime (default), scaling, builds or recovery
+  benchmark [SUITE]      Measure runtime (default), scaling, builds, checker or recovery
   profile                Attribute compilation time to checker, queries and V8
 
 Run ./tl COMMAND --help for details. See DEVELOPMENT.md for setup.
@@ -23,6 +23,7 @@ MEASURE = """Usage: ./tl benchmark [SUITE] [--against NAME] [--resume] [--json F
   runtime [FIXTURE ...]  Compare execution, first call, memory and image size
   scaling                Measure cold and warm builds and image loading
   builds                 Compare application builds with Go and scriptc
+  checker                Measure strict TypeScript flow analysis in isolation
   recovery               Probe recovery paths with repeated calls
 
 Runtime and scaling accept --against NAME. Use previous for the latest checkpoint.
@@ -31,7 +32,7 @@ by default. Use --json FILE to choose a different path. See ./tl benchmark SUITE
 """
 BENCH = ROOT / "benchmarks/optimization"
 DRIVERS = {"runtime": "run.py", "scaling": "scaling.py", "builds": "build_times.py",
-           "profile": "profile_build.py", "recovery": "recovery_suite.py"}
+           "profile": "profile_build.py", "recovery": "recovery_suite.py", "checker": "checker.py"}
 
 
 def measurement(suite, args):

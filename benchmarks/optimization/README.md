@@ -66,7 +66,7 @@ The previous host's inlinee count is recorded independently.
 
 ## Resume and compare
 
-The runtime, build, scaling, recovery and phase profiling Python drivers accept
+The runtime, build, scaling, recovery, checker and phase profiling drivers accept
 `--resume --json PATH`. A missing file starts a new run. Repeat the
 same command after an interruption.
 
@@ -90,6 +90,7 @@ They save only complete, validated measurements.
   all loads and all requested versions. A partial comparison reruns in
   the original order.
 - `recovery_suite.py` saves a probe after both execution profiles pass.
+- [`checker.py`](CHECKER.md) saves each strict checker outcome, including TS2563.
 - `profile_build.py` saves one complete build after checking the diagnostics,
   native execution and both JavaScript engines.
 
@@ -568,6 +569,7 @@ means private-call alternatives.
 
 | Report | What changed or was measured |
 | --- | --- |
+| [Strict TypeScript checking](CHECKER.md) | Compound assignment costs and the TS2563 boundary |
 | [Runner residency and repeated comparisons](RESIDENCY.md) | File-backed pages, anonymous memory and the effect of sharing a runner path |
 | [Compiler scaling and development workflow](ENGINEERING.md) | TypeScript queries, strict checking, callback lookup and repeated build comparisons |
 | [Binding and image loading](SCALING.md) | Shared bytecode facts, source checks and runner startup layout |

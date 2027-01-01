@@ -286,5 +286,37 @@ and a fresh output.
 
 Turbolight still performs strict checking and native compilation in each
 process. The largest avoidable work identified here was in repeated
-operand queries and callback lookup. The next compiler investigation is
-the cost of strict control-flow analysis on long sequences of updates.
+operand queries and callback lookup. The [checker study](CHECKER.md)
+isolates the remaining control-flow costs on long sequences of updates.
+
+## Layout predictions
+
+This follow-up compares the [separate layout pass](../../compiler/layouts.ts)
+with the frontend at `aa5f7bf`. Both use the same host and runner. Across
+51 fixture entry points, serialized program IR and the encoded sites
+matched for all 58 modules, including 650 sites after inline preparation
+with pruning enabled. Of those, 76 carried a receiver shape.
+
+To isolate the work of resolving multiple readers, generate functions
+that all read `p.x` from a declared point with two possible field orders.
+Check both layouts in each reader's IR and run the emitted program on
+Turbolight, Node and Bun. Use a checkpoint of the earlier build for
+`baseline`. The driver writes the scaling curves beside the JSON.
+
+```sh
+./tl benchmark scaling --cases layouts --helpers 32,128,512 --rounds 3 \
+  --against baseline --json build-measurements/layouts.json
+```
+
+![Build and load times for 32, 128 and 512 field readers](../../docs/layout-scaling.svg)
+
+| Readers | Cold before (ms) | Cold after (ms) | Warm before (ms) | Warm after (ms) | Image bytes, both |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 679 [675–855] | 635 [570–1,009] | 689 [586–915] | 712 [537–899] | 50,446 |
+| 128 | 903 [852–977] | 787 [749–1,135] | 925 [793–965] | 934 [758–1,028] | 193,558 |
+| 512 | 1,284 [1,268–1,350] | 1,189 [1,172–1,273] | 1,269 [1,143–1,325] | 1,340 [1,091–1,387] | 771,112 |
+
+Cold time per reader fell from 19.84 to 6.15 to 2.32 ms. Marginal cost
+fell from 1.59 to 1.05 ms cold and from 2.31 to 1.06 ms warm. Every
+before and after range overlaps. The measurements show no clear change
+in build time. Both versions found the two layouts on every reader.
