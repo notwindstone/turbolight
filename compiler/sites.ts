@@ -14,13 +14,11 @@ type CallHints = CallPolicy & { declarations: Declaration[] };
 
 // Match exact source-map segments. Operators usually have no segment of
 // their own, but the end of their left operand does, even without whitespace.
-export function generatedSites({ ir, javascript, sourceMap, lineStarts }: Unit,
-                               ends = new Map<string, number>(), parser?: ts.API) {
+export function generatedSites(unit: Unit, ends = new Map<string, number>()) {
+  const { ir, javascript, sourceMap, lineStarts } = unit;
   if (ir.version !== 2) throw new Error("Unsupported frontend IR version");
   const map = new SourceMap(sourceMap);
-  // Release each file's remote lease before parsing the next module.
-  using file = parser?.createSourceFile(sourceMap.file, javascript);
-  const js = file?.sourceFile ?? ts.parseJavaScript(javascript);
+  const js = ts.generatedSource(unit);
   function original(pos: number) {
     const { line, character } = js.getLineAndCharacterOfPosition(pos);
     const e = map.findEntry(line, character);
@@ -167,10 +165,10 @@ export function encodeSites(javascript: string, sites: GeneratedSite[], calls?: 
 
 // Private call hints describe declarations, never implementations. V8
 // resolves the linked closure and checks its bytecode before specializing.
-export function prepareSites(unit: Unit, policy?: CallPolicy, parser?: ts.API):
+export function prepareSites(unit: Unit, policy?: CallPolicy):
     { sites: GeneratedSite[]; calls?: CallHints } {
   const ends = new Map<string, number>();
-  const sites = generatedSites(unit, ends, parser);
+  const sites = generatedSites(unit, ends);
   if (!policy) return { sites };
   // A local alias can carry a linked target even when it has no separate
   // native entry. Supply declarations independently of entry selection.

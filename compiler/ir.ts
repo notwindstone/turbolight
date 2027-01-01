@@ -99,7 +99,10 @@ export interface ModuleIR {
   allocations: Allocation[];
 }
 
+// Ephemeral frontend data. JSON serialization must never traverse an AST.
+export const parsedJavaScript = Symbol("parsedJavaScript");
 export interface Unit {
+  [parsedJavaScript]?: import("typescript/ast").SourceFile;
   ir: ModuleIR;
   javascript: string;
   lineStarts: readonly number[];

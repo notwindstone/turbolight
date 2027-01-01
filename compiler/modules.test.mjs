@@ -796,3 +796,22 @@ test("published layouts follow direct parameter types and stay local to those de
   const loads = modules[1].ir.functions.flatMap(f => f.sites.filter(s => s.kind === "load"));
   assert.deepEqual(loads.map(s => s.receiverShape), ["x,y;x,y|TT", "y,x"]);
 });
+
+test("checker batches keep module-local bindings distinct across the file limit", async t => {
+  const { Diagnostics } = await import("./diagnostics.ts");
+  const files = {};
+  for (let i = 0; i < 130; i++) {
+    const type = i % 2 ? "number" : "string";
+    const dependency = i === 129 ? "" : `import "./f${i + 1}";`;
+    files[`f${i}.ts`] = `${dependency} export function f(x: ${type}) { return x + x; }`;
+  }
+  const dir = project(t, files);
+  const report = new Diagnostics(dir);
+  const { modules } = compileProgram(path.join(dir, "f0.ts"), report);
+  assert.equal(modules.length, 130);
+  assert.equal(report.phases.symbols.calls, 2);
+  for (const [i, unit] of modules.entries()) {
+    assert.equal(unit.ir.functions[0].sites[0].prediction, i % 2 ? "Number" : "String");
+    assert.equal(unit.ir.exports[0].id, unit.ir.functions[0].id);
+  }
+});

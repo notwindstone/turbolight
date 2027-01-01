@@ -128,6 +128,9 @@ def copy_project(stage):
     # Bun's .bin can have dangling command aliases. The driver imports packages directly.
     modules = "compiler/node_modules"
     shutil.copytree(ROOT / modules, stage / modules, ignore=shutil.ignore_patterns(".bin"))
+    bundle = ROOT / "compiler/driver.mjs"
+    if bundle.is_file():
+        shutil.copy2(bundle, stage / "compiler")
     return revision
 
 

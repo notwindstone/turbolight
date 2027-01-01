@@ -10,7 +10,6 @@ import { encodeGraph, encodeImage } from "./image.ts";
 import { prepareSites, encodeSites } from "./sites.ts";
 import { cacheFlags, nativeFlags } from "./flags.ts";
 import { Diagnostics, measure } from "./diagnostics.ts";
-import { API } from "./typescript.ts";
 
 export interface CliOptions {
   input: string;
@@ -188,21 +187,18 @@ const graphDriver = `
   }
 `;
 
-function moduleSites(unit: Unit, config: CliOptions, parser?: API) {
+function moduleSites(unit: Unit, config: CliOptions) {
   return prepareSites(unit, config.direct && config.scalarCalls ? {
     mode: config.unboxed ? "unboxed" : config.inline ? "inline" : "tagged",
     prune: config.fieldPruning,
-  } : undefined, parser);
+  } : undefined);
 }
 
 function writeGraphInputs(config: CliOptions, units: Unit[], dir: string) {
-  // One native TypeScript parser for the rewritten JS. Close it before
-  // starting the V8 host, including when preparing a module fails.
-  using parser = new API();
   return units.map(unit => {
     const name = unit.sourceMap.file;
     const script = path.join(dir, name);
-    const { sites, calls } = moduleSites(unit, config, parser);
+    const { sites, calls } = moduleSites(unit, config);
     fs.writeFileSync(script, unit.javascript);
     fs.writeFileSync(script + ".map", JSON.stringify(unit.sourceMap));
     fs.writeFileSync(script + ".sites", encodeSites(unit.javascript, sites, calls));
@@ -290,7 +286,7 @@ function buildSingle(config: CliOptions, unit: Unit, dir: string, report?: Diagn
         }
       }
     `, "--", script, direct ? "" : factory, JSON.stringify(names), json, native,
-       direct && ir.classes?.length && canPrepareClasses(javascript) ? "1" : "0",
+       direct && ir.classes?.length && canPrepareClasses(unit) ? "1" : "0",
   ], bindings);
   measure(report, "package", () => {
     fs.writeFileSync(path.join(dir, "app.tli"), encodeImage({

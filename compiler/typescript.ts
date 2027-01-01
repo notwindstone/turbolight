@@ -1,23 +1,40 @@
 // The native compiler owns projects and type information. ASTs are local
 // once decoded, so parsing generated JS needs no long-lived server.
+import { createRequire } from "node:module";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { measure, type Diagnostics } from "./diagnostics.ts";
 import { API, SymbolFlags, TypeFlags, type Checker, type NodeHandle, type Program, type Symbol, type Type } from "typescript/sync";
 import { isBinaryExpression, isFunctionDeclaration, isFunctionLike, isIdentifier, isPostfixUnaryExpression,
   isPrefixUnaryExpression, isVariableDeclaration, type BinaryExpression, type Node, type SourceFile,
   type PrefixUnaryExpression, type PostfixUnaryExpression } from "typescript/ast";
-import { at } from "./ir.ts";
+import { at, parsedJavaScript, type Unit } from "./ir.ts";
 export * from "typescript/ast";
 export { API, ModuleKind, ModuleDetectionKind, ModuleResolutionKind, NewLineKind, TypeFlags, SymbolFlags, IndexKind,
   formatDiagnostics, sortAndDeduplicateDiagnostics } from "typescript/sync";
-export type { Checker, Type, TypeReference, Symbol, Program } from "typescript/sync";
+export type { Checker, Type, TypeReference, Symbol, Program, RawCompilerOptions } from "typescript/sync";
+
+// The API's normal executable lookup is relative to its own JS file,
+// which no longer exists separately in the bundled driver.
+const typescript = createRequire(import.meta.resolve("typescript/package.json"));
+export const libraryDirectory = new URL("./lib/", pathToFileURL(
+  typescript.resolve("@typescript/typescript-linux-x64/package.json")));
+
+export function openAPI(report?: Diagnostics) {
+  return new API({ tsserverPath: fileURLToPath(new URL("tsc", libraryDirectory)), collectTiming: !!report });
+}
 
 export function parseJavaScript(text: string) {
-  const api = new API();
+  const api = openAPI();
   try {
     return api.createSourceFile("module.mjs", text).sourceFile;
   } finally {
     api.close();
   }
+}
+
+export function generatedSource(unit: Unit) {
+  const js = unit[parsedJavaScript];
+  return js?.text === unit.javascript ? js : parseJavaScript(unit.javascript);
 }
 
 // A handle includes the owning path. Checking its metadata avoids transferring
@@ -46,10 +63,10 @@ type Operation = BinaryExpression | PrefixUnaryExpression | PostfixUnaryExpressi
 // Each checker query crosses a process boundary. Fetch identifier bindings,
 // parameters and operator operand types in batches for this program.
 // Keep the ordinary single-node query for all other analysis requests.
-export function moduleQueries(api: API, source: SourceFile, checker: Checker,
+export function moduleQueries(api: API, sources: SourceFile[], checker: Checker,
                               operator: (node: Operation) => "read" | "update" | undefined,
                               report?: Diagnostics) {
-  const identifiers: Node[] = [];
+  const identifiers: Node[] = [...sources];
   const parameters: Node[] = [];
   const locals: Node[] = [];
   const operands: Node[] = [];
@@ -78,9 +95,12 @@ export function moduleQueries(api: API, source: SourceFile, checker: Checker,
     if (isVariableDeclaration(node) && isIdentifier(node.name)) locals.push(node.name);
     node.forEachChild(child => collect(child, active));
   }
-  collect(source, true);
+  for (const source of sources) collect(source, true);
   const symbols = measure(report, "symbols", () => checker.getSymbolAtLocation(identifiers), identifiers.length);
   const bindings = new Map(identifiers.map((node, i) => [node, symbols[i]]));
+  const modules = sources.flatMap(source => bindings.get(source) ?? []);
+  const exports = api.batch(...modules.map(symbol => checker.getExportsOfModule.gen(symbol)));
+  const moduleExports = new Map(modules.map((symbol, i) => [symbol, at(exports, i)]));
   const nodeTypes = new Map<Node, Type>();
   function fetchTypes(nodes: Node[]) {
     if (!nodes.length) return;
@@ -125,6 +145,10 @@ export function moduleQueries(api: API, source: SourceFile, checker: Checker,
   const names = formatTypes(api, checker, unique, report);
   const aliases = new Map<Symbol, Symbol>();
   return {
+    exportsOf(source: SourceFile) {
+      const symbol = bindings.get(source);
+      return symbol ? moduleExports.get(symbol) ?? [] : [];
+    },
     updatePrediction(node: Node) {
       return predictions.get(node);
     },

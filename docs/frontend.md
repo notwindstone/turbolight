@@ -16,8 +16,17 @@ for the required platform binary.
 
 The [compiler configuration](../compiler/tsconfig.json) applies to the
 frontend. Direct mode uses `compileProgram` and factory mode uses `compileUnit`.
-Both create a fresh TypeScript program with strict checks and library
-diagnostics enabled. Direct mode follows only static requests that survive
+Both create a fresh TypeScript program and check all project files
+strictly. The [standard library check](../compiler/standard-library.ts)
+recognizes the exact ES2023 full declaration set tested with this pin.
+The compiler still reads those declarations for types and checks their
+content digest. It can omit their internal semantic checks when all
+project files are external TypeScript modules without namespaces or
+global augmentations. Scripts, JavaScript, project declaration files,
+other library sets and potential global changes use full checks. This
+keeps diagnostics whose source location is inside the standard library.
+
+Direct mode follows only static requests that survive
 JavaScript emission. It uses TypeScript bundler resolution with JavaScript
 enabled, including extensionless paths, directory indices and TypeScript
 sources referenced by JavaScript extensions. Only relative requests resolving
@@ -35,8 +44,13 @@ the same TypeScript program. The frontend resolves
 declaration handles while the session is live and closes it even on errors.
 
 [Native queries](../compiler/typescript.ts) cross a process boundary.
-The frontend batches identifier and operand queries and caches results
-only for the current module. TypeScript formats distinct operand types in
+Once emit has identified the runtime graph, the frontend batches symbol,
+export and operand requests across up to 128 modules, closing a batch
+when it reaches 256 Ki UTF-16 code units. A single large module can exceed
+that size. Keys are checker symbols and AST nodes from this program.
+Site binding uses the local decoded JavaScript tree after closing the
+remote parser. Rewritten text needs a new tree.
+TypeScript formats distinct operand types in
 batches of up to 256. For arithmetic updates to a simple identifier, an
 exact `number` or `string` declaration supplies a speculative operand
 prediction. The lookup uses symbol identity, including for captured locals.

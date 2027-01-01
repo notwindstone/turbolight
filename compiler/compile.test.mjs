@@ -37,3 +37,31 @@ test("parseCli rejects conflicting flags, unknown flags and invalid arguments", 
   assert.throws(() => parseCli(["a.ts", "--module", "run", "[1]", "out"]), /Module mode requires \[\]/);
   assert.throws(() => parseCli(["a.ts", "--module", "run,run", "[]", "out"]), /unique function names/);
 });
+
+test("an edited compiler input or damaged bundle selects the source driver", async t => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { createHash } = await import("node:crypto");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-bundle-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.copyFileSync(new URL("./bundle.mjs", import.meta.url), path.join(dir, "bundle.mjs"));
+  const { currentDriver } = await import(path.join(dir, "bundle.mjs"));
+  assert.equal(currentDriver(), "./compile.ts");
+  const file = path.join(dir, "driver.mjs");
+  const inputs = ["input.ts"];
+  const code = "export const n = 1;";
+  const digest = createHash("sha256").update(code).update(JSON.stringify(["input.ts", 1])).update("1").digest("hex");
+  fs.writeFileSync(file, "//" + JSON.stringify({ inputs, digest }) + "\n" + code);
+  const source = path.join(dir, inputs[0]);
+  fs.writeFileSync(source, "1");
+  assert.equal(currentDriver(), "./driver.mjs");
+  fs.writeFileSync(source, "2");
+  assert.equal(currentDriver(), "./compile.ts");
+  fs.writeFileSync(source, "1");
+  const valid = fs.readFileSync(file, "utf8");
+  fs.writeFileSync(file, "!!" + valid.slice(2));
+  assert.equal(currentDriver(), "./compile.ts");
+  fs.writeFileSync(file, valid + "!");
+  assert.equal(currentDriver(), "./compile.ts");
+});

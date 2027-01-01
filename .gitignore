@@ -11,3 +11,5 @@ node_modules/
 *.tli
 
 __pycache__/
+/compiler/driver.mjs
+/compiler/driver.mjs.*

@@ -5,13 +5,14 @@ import { decode, encode } from "@jridgewell/sourcemap-codec";
 import metadata from "typescript/package.json" with { type: "json" };
 import { measure, type Diagnostics } from "./diagnostics.ts";
 import * as ts from "./typescript.ts";
+import { isolatedLibrary } from "./standard-library.ts";
 import { literalFields, maxFields, maxLayouts, predictLayouts,
   type LayoutModule, type LayoutParameter, type ShapeKey } from "./layouts.ts";
 import { createVirtualObjects } from "./virtual-objects.ts";
 import { analyzeEscapes, type EscapeModule } from "./escape.ts";
 import { builtinSummary } from "./builtins.ts";
 import { unwrap, hasBody, type FunctionBody } from "./ast.ts";
-import { at, type ElementReceiverKind, type FunctionIR, type ModuleIR, type Site, type Span, type TypedArrayName, type Unit } from "./ir.ts";
+import { at, parsedJavaScript, type ElementReceiverKind, type FunctionIR, type ModuleIR, type Site, type Span, type TypedArrayName, type Unit } from "./ir.ts";
 
 const operations = new Map<ts.SyntaxKind, ["binary" | "compare", string]>([
   [ts.SyntaxKind.PlusToken, ["binary", "Add"]],
@@ -102,16 +103,27 @@ const options = {
   newLine: ts.NewLineKind.LF,
 };
 
+function createProgram(api: ts.API, file: string, settings: ts.RawCompilerOptions, report?: Diagnostics) {
+  return measure(report, "program", () => {
+    if (!/\.m?ts$/.test(file)) return api.createProgram([file], settings);
+    const program = api.createProgram([file], { ...settings, skipDefaultLibCheck: true });
+    if (isolatedLibrary(api, program)) return program;
+    program.dispose();
+    return api.createProgram([file], settings);
+  });
+}
+
 export function compileUnit(input: string, report?: Diagnostics): Unit {
-  const api = new ts.API(report ? { collectTiming: true } : undefined);
+  const api = ts.openAPI(report);
   try {
     const file = path.resolve(input);
-    const program = measure(report, "program", () => api.createProgram([file], options));
+    const program = createProgram(api, file, options, report);
     measure(report, "check", () => checkProgram(program));
-    const analysis = new ProgramAnalysis();
-    const unit = analyzeModule(api, program, file, analysis, report);
-    analysis.resolve();
-    checkRuntimeImports(api.createSourceFile("module.mjs", unit.javascript).sourceFile, file);
+    const unit = emitModule(program, file, report);
+    using parsed = api.createSourceFile("module.mjs", unit.javascript);
+    checkRuntimeImports(parsed.sourceFile, file);
+    unit[parsedJavaScript] = parsed.sourceFile;
+    analyzeModules(api, program, [file], [unit], report);
     if (report) report.typescript = api.getTimingInfo().totals;
     return unit;
   } finally {
@@ -138,9 +150,8 @@ class ProgramAnalysis {
   }
 }
 
-function analyzeModule(api: ts.API, program: ts.Program, file: string, analysis: ProgramAnalysis,
-                       report?: Diagnostics, identity?: string): Unit {
-  const checker = program.getProject().checker;
+function emitModule(program: ts.Program, file: string, report?: Diagnostics,
+                    identity?: string, output = "module.mjs"): Unit {
   const source = program.getSourceFile(file);
   if (!source) throw new Error("Missing TypeScript source: " + file);
   let javascript: string | undefined;
@@ -160,18 +171,60 @@ function analyzeModule(api: ts.API, program: ts.Program, file: string, analysis:
     virtualObjects: { version: 2, shapes: [], objects: [], values: [] },
     exports: [], moduleSites: [], moduleCalls: [], allocations: [],
   };
-  const span = (node: ts.Node): Span => [node.getStart(source), node.end];
-  const queries = ts.moduleQueries(api, source, checker, node => {
-    if (!ts.isBinaryExpression(node)) {
-      if (!unaryOperations.has(node.operator)) return undefined;
-      return node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken
-        ? "update" : "read";
+  // Preserve generated positions when publishing under the driver's fixed name.
+  javascript = javascript.replace(/\/\/# sourceMappingURL=.*$/, "//# sourceMappingURL=" + output + ".map");
+  const map: unknown = JSON.parse(mapText);
+  if (!map || typeof map !== "object" || !("version" in map) || map.version !== 3 ||
+      !("mappings" in map) || typeof map.mappings !== "string" ||
+      !("names" in map) || !Array.isArray(map.names) || !map.names.every(n => typeof n === "string")) {
+    throw new Error("Invalid TypeScript source map");
+  }
+  const sourceMap: Unit["sourceMap"] = {
+    version: map.version, file: output, sourceRoot: "", sources: [path.basename(file)],
+    names: map.names, mappings: map.mappings, sourcesContent: [source.text],
+  };
+  return { ir, javascript, sourceMap, lineStarts: source.getLineStarts() };
+}
+
+// Only emitted runtime modules need operation predictions. Share requests
+// across small files after discovering the graph, bounding batch size so
+// large programs do not require a single unbounded protocol message.
+function analyzeModules(api: ts.API, program: ts.Program, files: string[], units: Unit[], report?: Diagnostics) {
+  const checker = program.getProject().checker;
+  const analysis = new ProgramAnalysis();
+  for (let start = 0; start < files.length;) {
+    const sources: ts.SourceFile[] = [];
+    let size = 0;
+    while (start + sources.length < files.length && sources.length < 128 && size < 256 * 1024) {
+      const file = at(files, start + sources.length);
+      const source = program.getSourceFile(file);
+      if (!source) throw new Error("Missing TypeScript source: " + file);
+      sources.push(source);
+      size += source.text.length;
     }
-    const op = node.operatorToken.kind;
-    if (operations.has(op)) return "read";
-    if (compoundOperations.has(op) && !ts.isElementAccessExpression(node.left)) return "update";
-    return undefined;
-  }, report);
+    const queries = ts.moduleQueries(api, sources, checker, node => {
+      if (!ts.isBinaryExpression(node)) {
+        if (!unaryOperations.has(node.operator)) return undefined;
+        return node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken
+          ? "update" : "read";
+      }
+      const op = node.operatorToken.kind;
+      if (operations.has(op)) return "read";
+      if (compoundOperations.has(op) && !ts.isElementAccessExpression(node.left)) return "update";
+      return undefined;
+    }, report);
+    for (const source of sources) {
+      analyzeModule(program, source, at(units, start++).ir, analysis, queries);
+    }
+  }
+  analysis.resolve();
+}
+
+function analyzeModule(program: ts.Program, source: ts.SourceFile, ir: ModuleIR,
+                       analysis: ProgramAnalysis, queries: ts.ModuleQueries) {
+  const checker = program.getProject().checker;
+  const { moduleId } = ir;
+  const span = (node: ts.Node): Span => [node.getStart(source), node.end];
   const type = (node: ts.Node) => queries.getTypeAtLocation(node);
   const numeric = (node: ts.Node) => isNumber(type(node));
   const stringy = (node: ts.Node) => isString(type(node));
@@ -337,23 +390,20 @@ function analyzeModule(api: ts.API, program: ts.Program, file: string, analysis:
 
   const id = (fn: ts.FunctionDeclaration) => moduleId + "@" + fn.getStart(source);
   const objects = createVirtualObjects(source, queries, ir, id, numeric);
-  const moduleSymbol = queries.getSymbolAtLocation(source);
-  if (moduleSymbol) {
-    for (const symbol of checker.getExportsOfModule(moduleSymbol)) {
-      const target = symbol.flags & ts.SymbolFlags.Alias
-        ? checker.getAliasedSymbol(symbol) : symbol;
-      const decl = target.valueDeclaration?.resolve();
-      const typeOnly = symbol.declarations.some(handle => {
-        if (handle.kind !== ts.SyntaxKind.ExportSpecifier) return false;
-        const d = handle.resolve();
-        return d && ts.isExportSpecifier(d) &&
-          (d.isTypeOnly || (ts.isExportDeclaration(d.parent.parent) && d.parent.parent.isTypeOnly));
-      });
-      if (!typeOnly && decl?.parent === source && ts.isFunctionDeclaration(decl) && decl.body && decl.name) {
-        const fnId = id(decl);
-        ir.exports.push({ name: symbol.name, id: fnId });
-        exportedFnNames.set(fnId, symbol.name);
-      }
+  for (const symbol of queries.exportsOf(source)) {
+    const target = symbol.flags & ts.SymbolFlags.Alias
+      ? checker.getAliasedSymbol(symbol) : symbol;
+    const decl = target.valueDeclaration?.resolve();
+    const typeOnly = symbol.declarations.some(handle => {
+      if (handle.kind !== ts.SyntaxKind.ExportSpecifier) return false;
+      const d = handle.resolve();
+      return d && ts.isExportSpecifier(d) &&
+        (d.isTypeOnly || (ts.isExportDeclaration(d.parent.parent) && d.parent.parent.isTypeOnly));
+    });
+    if (!typeOnly && decl?.parent === source && ts.isFunctionDeclaration(decl) && decl.body && decl.name) {
+      const fnId = id(decl);
+      ir.exports.push({ name: symbol.name, id: fnId });
+      exportedFnNames.set(fnId, symbol.name);
     }
   }
 
@@ -648,19 +698,6 @@ function analyzeModule(api: ts.API, program: ts.Program, file: string, analysis:
     }
   }
   analysis.modules.push({ source, checker: queries, ir, id, objects, contextualKeys, receivers });
-  // Preserve generated positions when publishing under the driver's fixed name.
-  javascript = javascript.replace(/\/\/# sourceMappingURL=.*$/, "//# sourceMappingURL=module.mjs.map");
-  const map: unknown = JSON.parse(mapText);
-  if (!map || typeof map !== "object" || !("version" in map) || map.version !== 3 ||
-      !("mappings" in map) || typeof map.mappings !== "string" ||
-      !("names" in map) || !Array.isArray(map.names) || !map.names.every(n => typeof n === "string")) {
-    throw new Error("Invalid TypeScript source map");
-  }
-  const sourceMap: Unit["sourceMap"] = {
-    version: map.version, file: "module.mjs", sourceRoot: "", sources: [path.basename(file)],
-    names: map.names, mappings: map.mappings, sourcesContent: [source.text],
-  };
-  return { ir, javascript, sourceMap, lineStarts: source.getLineStarts() };
 }
 
 // Follow direct lexical call edges only. Runtime dispatch still observes
@@ -699,8 +736,8 @@ function checkRuntimeImports(js: ts.SourceFile, file: string) {
 // Class specialization needs the prototype created by evaluating the module.
 // Allow only inert declarations in the final JavaScript. Constructor bodies,
 // method bodies and instance field initializers run later, on the application path.
-export function canPrepareClasses(javascript: string) {
-  return ts.parseJavaScript(javascript).statements.every(stmt => {
+export function canPrepareClasses(unit: Unit) {
+  return ts.generatedSource(unit).statements.every(stmt => {
     if (ts.isFunctionDeclaration(stmt)) return true;
     if (!ts.isClassDeclaration(stmt) || stmt.heritageClauses?.length ||
         stmt.modifiers?.some(ts.isDecorator)) return false;
@@ -716,32 +753,31 @@ export function canPrepareClasses(javascript: string) {
 // that survived emit. The graph index identifies an instance, independently
 // of source hashes. Reserve the index before following edges to close cycles.
 export function compileProgram(input: string, report?: Diagnostics) {
-  const api = new ts.API(report ? { collectTiming: true } : undefined);
+  const api = ts.openAPI(report);
   try {
     const entry = fs.realpathSync(input);
-    const program = measure(report, "program", () => api.createProgram([entry], {
+    const program = createProgram(api, entry, {
       ...options, moduleResolution: ts.ModuleResolutionKind.Bundler,
       // Even side-effect-only files get their own lexical environment.
       moduleDetection: ts.ModuleDetectionKind.Force,
       allowJs: true, rewriteRelativeImportExtensions: true,
       // In-memory emit must not collide with JavaScript inputs.
       rootDir: path.parse(entry).root, outDir: path.resolve(path.dirname(entry), ".turbolight-emit"),
-    }));
+    }, report);
     measure(report, "check", () => checkProgram(program));
     const files = [entry];
     const ids = new Map([[entry, 0]]);
     const modules: Unit[] = [];
-    const analysis = new ProgramAnalysis();
     let linked = false;
     const name = (id: number) => id ? `module-${id}.mjs` : "module.mjs";
     for (const file of files) {
       const id = modules.length;
-      const unit = analyzeModule(api, program, file, analysis, report, path.relative(path.dirname(entry), file));
+      const unit = emitModule(program, file, report, path.relative(path.dirname(entry), file), name(id));
       modules.push(unit);
       using parsed = api.createSourceFile(name(id), unit.javascript);
       const js = parsed.sourceFile;
       checkRuntimeImports(js, file);
-      const mappings = decode(unit.sourceMap.mappings);
+      let mappings: ReturnType<typeof decode> | undefined;
       // Work backwards so each edit still uses the original JS coordinates.
       for (const stmt of [...js.statements].reverse()) {
         if (!ts.isImportDeclaration(stmt) && !ts.isExportDeclaration(stmt)) continue;
@@ -773,16 +809,19 @@ export function compileProgram(input: string, report?: Diagnostics) {
         if (js.getLineAndCharacterOfPosition(start).line !== line)
           throw new Error("Multiline module specifier is unsupported");
         const delta = replacement.length - (spec.end - start);
+        mappings ??= decode(unit.sourceMap.mappings);
         for (const segment of mappings[line] ?? []) {
           if (segment[0] >= character) segment[0] += delta;
         }
         unit.javascript = unit.javascript.slice(0, start) + replacement + unit.javascript.slice(spec.end);
       }
-      unit.sourceMap.mappings = encode(mappings);
-      unit.sourceMap.file = name(id);
-      unit.javascript = unit.javascript.replace(/\/\/# sourceMappingURL=.*$/, "//# sourceMappingURL=" + name(id) + ".map");
+      if (mappings) unit.sourceMap.mappings = encode(mappings);
+      // Only a rewritten module needs a new tree. Keep the decoded AST
+      // local after releasing the parser's remote source-file lease.
+      using rewritten = js.text === unit.javascript ? undefined : api.createSourceFile(name(id), unit.javascript);
+      unit[parsedJavaScript] = rewritten?.sourceFile ?? js;
     }
-    analysis.resolve();
+    analyzeModules(api, program, files, modules, report);
     if (report) report.typescript = api.getTimingInfo().totals;
     return { modules, linked };
   } finally {

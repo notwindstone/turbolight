@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from tool_paths import NINJA, OUT
+from tool_paths import BUN, NINJA, OUT, ROOT
 
 # Keep these together when updating the CIPD package pinned in v8/DEPS.
 VERSION = "1.12.1"
@@ -68,10 +68,22 @@ def run(*, targets=(), jobs=2, verbose=False, explain=False, dry_run=False, quie
         return False
     if not runtime:
         return True
+    # Frontend packaging is independent of application builds. Source-only
+    # checkouts keep working with Node when Bun isn't installed.
+    frontend = ROOT / "compiler"
+    bundled = True
+    if "tlcompile" in targets and BUN.is_file() and (frontend / "node_modules/typescript").is_dir():
+        command = [BUN, frontend / "bundle.mjs"]
+        if dry_run:
+            bundled = subprocess.run([*command, "--check"], cwd=frontend).returncode == 0
+            if not quiet and not bundled:
+                print("BUILD compiler/driver.mjs")
+        else:
+            subprocess.run(command, cwd=frontend, check=True)
     from build_runtime import generate
     manifest = generate(NINJA, dry_run)
     if dry_run:
-        return graph("-f", "/dev/stdin", *runtime, manifest=manifest)
+        return graph("-f", "/dev/stdin", *runtime, manifest=manifest) and bundled
     return graph("-f", "runtime/build.ninja", *runtime)
 
 

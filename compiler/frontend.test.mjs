@@ -458,3 +458,26 @@ test("type display batches keep literal labels in operand order across a batch b
     assert.equal(site.prediction, "Number");
   }
 });
+
+test("the pinned standard library passes full checking in isolation", async t => {
+  const ts = await import("./typescript.ts");
+  const { isolatedLibrary } = await import("./standard-library.ts");
+  const file = source(t, "export function run(x: number) { return x + 1; }");
+  const api = ts.openAPI();
+  t.after(() => api.close());
+  const program = api.createProgram([file], {
+    target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.ESNext,
+    strict: true, skipLibCheck: false, skipDefaultLibCheck: false, types: [],
+  });
+  assert.ok(isolatedLibrary(api, program));
+  assert.deepEqual(program.getGlobalDiagnostics(), []);
+  assert.deepEqual(program.getSemanticDiagnostics(), []);
+});
+
+test("global augmentation keeps diagnostics originating in library files", t => {
+  const file = source(t, `
+    declare global { interface Node { name: number } }
+    export function run() { return 1; }`);
+  // The conflicting name lives on a DOM subtype. This input alone has no error.
+  assert.throws(() => compileUnit(file), /lib\.dom\.d\.ts.*TS2430/);
+});

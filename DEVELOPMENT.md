@@ -57,7 +57,7 @@ The test and benchmark drivers resolve these paths relative to the repository.
 
 The [frontend](docs/frontend.md) pins TypeScript 7.1.1-rc. Keep optional
 dependencies enabled so Bun installs the native compiler for your platform.
-Node strips types when running the compiler. Type checking is separate.
+Type checking of the compiler itself is separate from building it.
 
 ```sh
 (
@@ -66,6 +66,14 @@ Node strips types when running the compiler. Type checking is separate.
   ../tools/bun-linux-x64/bun run typecheck
 )
 ```
+
+When the packages and pinned Bun are installed, `./tl build tlcompile`
+also packages the Node driver in `compiler/driver.mjs`. Run
+`tools/bun-linux-x64/bun compiler/bundle.mjs` to rebuild just that file.
+The CLI checks the bundle and its inputs by content. If it is missing
+or stale, Node runs the TypeScript sources directly. Both paths read
+and check application sources and emit fresh native code on every build.
+[Checkpoints](docs/checkpoints.md) include the bundle when present.
 
 ## Engine checkout and patches
 
