@@ -76,14 +76,16 @@ import statistics
 import subprocess
 import sys
 
+sys.path.insert(0, sys.argv[3])
+from run import native_timings
+
 run = subprocess.run([sys.argv[1], "--trace", "app.tli", "[1000000,0.01]",
                       *(["[10000000,0.01]"] * 7), "[1,0.25]"],
                      capture_output=True, text=True)
 if run.returncode:
     sys.exit(run.stderr)
 load = re.search(r"load_us=(\d+) native=1", run.stderr)
-times = [int(n) / 1e6 for n in re.findall(
-    r"call_ns=(\d+) native=1 feedback=0 unchanged=1", run.stderr)]
+times = native_timings(run.stderr, 9)
 values = run.stdout.splitlines()
 if sys.argv[2] in ("--wide", "--wide-control", "--escape", "--escape-tagged", "--escape-control", "--module-unboxed", "--returns", "--returns-control") and "inlinees=0\n" not in run.stderr:
     sys.exit("Unexpected inlining: " + run.stderr)
@@ -91,7 +93,7 @@ if sys.argv[2] and "initializer_native=1" not in run.stderr:
     sys.exit("Initializer lost native tier: " + run.stderr)
 if sys.argv[2] in ("--module", "--escape-inline", "--returns-inline") and "inlinees=1\n" not in run.stderr:
     sys.exit("Expected one inlinee: " + run.stderr)
-if not load or len(times) != 9 or len(values) != 9:
+if not load or len(values) != 9:
     sys.exit("Unexpected runtime state: " + run.stderr)
 print(f"{int(load[1])/1000:.3f} {times[0]:.3f} {statistics.median(times[1:8]):.3f}",
       values[0], values[7], values[8])
@@ -111,7 +113,7 @@ measure() {
   [[ "$values" == "$reference" ]] || { echo "Result mismatch" >&2; exit 1; }
 }
 for round in 1 2 3; do
-  measure AOT python3 measure_runner.py "$runner" "${1:-}"
+  measure AOT python3 measure_runner.py "$runner" "${1:-}" "$root/benchmarks/optimization"
   measure d8 "$d8" --module measure.mjs
   measure Node "$node" measure.mjs
   measure Bun "$bun" measure.mjs

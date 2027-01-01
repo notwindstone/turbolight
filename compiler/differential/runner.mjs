@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { checkRecovery, parseTrace } from "../recovery.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const bun = path.join(root, "tools/bun-linux-x64/bun");
@@ -25,15 +26,6 @@ export function lines(stdout, count) {
   return result;
 }
 
-export function tiers(stderr, count, profile) {
-  const frozen = profile === "default" ? "frozen" : "compatible";
-  if (!stderr.includes(`intrinsics=${frozen} `) || !/^load_us=\d+ native=1$/m.test(stderr))
-    throw new Error(`Expected native entry in ${profile}\n${stderr}`);
-  const traces = [...stderr.matchAll(/^call_ns=\d+ native=([01]) feedback=0 unchanged=1$/gm)];
-  if (traces.length !== count) throw new Error(`Invalid trace for ${count} calls\n${stderr}`);
-  return traces.map(m => m[1] === "1");
-}
-
 function execute(cwd, command, args) {
   const result = spawnSync(command, args, { cwd, encoding: "utf8", timeout: 60000, killSignal: "SIGKILL" });
   if (result.error || result.status !== 0)
@@ -51,18 +43,12 @@ export function compare(results, batch) {
   }
 }
 
-export function requireNative(attached, prefix, profile) {
-  if (!Number.isInteger(prefix) || prefix < 0 || prefix > attached.length)
-    throw new Error(`Invalid native prefix ${prefix} for ${attached.length} calls`);
-  const failed = attached.slice(0, prefix).indexOf(false);
-  if (failed >= 0) throw new Error(`${profile} lost native entry on batch call ${failed + 1}`);
-}
-
 function check(program, seed, versions) {
   const { name, source, batches } = program;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-diff-"));
   const file = path.join(dir, "input.ts");
-  const stats = { calls: 0, default: 0, compat: 0 };
+  const stats = { calls: 0 };
+  for (const profile of profiles) stats[profile] = { attached: 0, entryExits: 0, helperExits: 0 };
   let batchIndex;
   let outputs;
   let traces;
@@ -90,13 +76,14 @@ function check(program, seed, versions) {
         .map(f => [f, fs.readFileSync(path.join(output, f), "utf8")]));
     });
     if (scripts[0] !== scripts[1]) throw new Error("Profiles emitted different JavaScript");
-    for (const [index, { calls: batch, nativePrefix }] of batches.entries()) {
+    for (const [index, expected] of batches.entries()) {
+      const batch = expected.calls;
       batchIndex = index;
       // Preserve the module lifetime in every engine. A singleton starts
       // native even if a previous input caused a permanent fallback.
       outputs = {};
       traces = {};
-      const attached = {};
+      const observed = {};
       for (const [engine, bin] of [["Node", process.execPath], ["Bun", bun]]) {
         phase = engine;
         outputs[engine] = lines(execute(dir, bin, ["reference.mjs", ...batch]).stdout, batch.length);
@@ -106,16 +93,25 @@ function check(program, seed, versions) {
         const { stdout, stderr } = execute(dir, runner, ["--trace", profile + "/app.tli", ...batch]);
         traces[profile] = stderr;
         outputs[profile] = lines(stdout, batch.length);
-        attached[profile] = tiers(stderr, batch.length, profile);
-        stats[profile] += attached[profile].filter(Boolean).length;
+        observed[profile] = parseTrace(stderr, batch.length, profile);
+        for (const call of observed[profile].calls) {
+          if (call.attached) stats[profile].attached++;
+          for (const { owner } of call.events) {
+            if (owner === "entry") stats[profile].entryExits++;
+            else stats[profile].helperExits++;
+          }
+        }
       }
       phase = "compare";
       compare(outputs, batch);
-      for (const profile of profiles) requireNative(attached[profile], nativePrefix, profile);
+      for (const profile of profiles) {
+        phase = `recovery ${profile}`;
+        checkRecovery(observed[profile], expected);
+      }
       stats.calls += batch.length;
     }
   } catch (error) {
-    const replay = `node compiler/check-differential.mjs --case ${name} --seed ${seed}`;
+    const replay = `${process.execPath} ${process.argv[1]} --case ${name} --seed ${seed}`;
     fs.writeFileSync(path.join(dir, "failure.json"), JSON.stringify({
       name, seed, versions, phase, replay, batchIndex, batch: batches[batchIndex],
       outputs, traces, error: error.message,
@@ -126,16 +122,29 @@ function check(program, seed, versions) {
   return stats;
 }
 
+// Partition after generation so sharding cannot change the random stream.
+// Keep every batch (including all calls on a single instance) together.
+export function shardPrograms(programs, shard) {
+  if (shard === undefined) return programs;
+  const match = /^([1-9]\d*)\/([1-9]\d*)$/.exec(shard);
+  if (!match || Number(match[1]) > Number(match[2]) || Number(match[2]) > programs.length)
+    throw new Error(`Expected --shard I/N with 1 <= I <= N <= ${programs.length}`);
+  return programs.filter((_, index) => index % Number(match[2]) === Number(match[1]) - 1);
+}
+
 export function main(generate) {
   const { values } = parseArgs({ options: {
     seed: { type: "string", default: "73041" },
     case: { type: "string" },
+    shard: { type: "string" },
     list: { type: "boolean" },
   } });
   const seed = Number(values.seed);
   if (!/^\d+$/.test(values.seed) || !Number.isSafeInteger(seed) || seed > 0xffffffff)
     throw new Error("Expected an unsigned 32-bit --seed");
-  const programs = generate(seed).filter(p => values.case === undefined || p.name === values.case);
+  if (values.case !== undefined && values.shard !== undefined)
+    throw new Error("Choose either --case or --shard");
+  const programs = shardPrograms(generate(seed), values.shard).filter(p => values.case === undefined || p.name === values.case);
   if (!programs.length) throw new Error("Unknown --case. Use --list to see available programs.");
   if (values.list) return console.log(programs.map(p => p.name).join("\n"));
   const versions = {
@@ -145,11 +154,15 @@ export function main(generate) {
   };
   console.log(`Node ${versions.node}, Bun ${versions.bun}, revision ${versions.revision ?? "unknown"}`);
   let total = 0, failures = 0;
-  console.log(`Seed ${seed}. Native counts show entry code still attached after each call.`);
+  console.log(`Seed ${seed}.${values.shard ? " Shard " + values.shard + "." : ""} Counts show post-call attachments, entry exits and helper exits.`);
   for (const program of programs) {
     try {
       const stats = check(program, seed, versions);
-      console.log(`${program.name}  ${stats.calls} passed  native default=${stats.default} compat=${stats.compat}`);
+      const counts = profiles.map(p => {
+        const { attached, entryExits, helperExits } = stats[p];
+        return `${p}=${attached}/${entryExits}/${helperExits}`;
+      });
+      console.log(`${program.name}  ${stats.calls} passed  ${counts.join(" ")}`);
       total += stats.calls;
     } catch (error) {
       console.error(error.message);

@@ -177,17 +177,30 @@ printf '%s\n' 'export function run(x: number, y: number) { return x * y; }' > "$
 scripts/run_image.sh --trace "$work/image/app.tli" '[2,3]' '[2,"4"]' '[3,4]'
 ```
 
-Expect `6`, `8` and `12`. The middle call reports `input=1`,
-`resume=ignition` and `recovery=invocation` on stderr. All three calls
-can report `native=1`. That flag describes the code attached to the target
-**after** the call. It cannot establish uninterrupted native execution.
-See [how the runtime identifies a guard](docs/recovery.md#invocation-only-deoptimization).
+Expect `6`, `8` and `12` on stdout. All three calls start in TurboFan.
+On stderr the middle call reports `input=1`, `resume=ignition`,
+`recovery=invocation` and `call=2 owner=entry`. Its summary reads
+`call=2 dispatch=turbofan deopts=1`. All three calls report `native=1`
+because the entry remains attached **after** each call.
+See [how the image tests check the running tier](docs/recovery.md#observing-an-invocation).
+
+The runtime numbers calls from 1 and includes Promise settlement. It
+compares each exiting function with a GC-tracked handle to the actual
+target. Recursive calls to that function report `owner=entry`. Other
+functions report `owner=helper` even if they share its name. Exits during
+initialization and result conversion report `call=0 owner=outside`.
+
+Deoptimization logging runs inside the timer. Verify the execution path
+with `--trace`, then repeat the same image and arguments with `--timing`
+to measure latency without logging exits. This keeps the timing, attachment
+and memory counters and omits the dispatch summary.
 
 | Observation | Meaning |
 | --- | --- |
 | `--explain` during compilation | Candidate spans and decisions such as `inline-root`, `field-demand` and `typed-loop`. Runtime guards can still fail. |
 | `initializer_native` and `inlinees` | Initializer attachment after evaluation and distinct functions inlined into the entry at load. |
-| `call_ns`, `feedback` and `unchanged` | Call time including Promise settlement, feedback-vector presence and byte comparison with the initial entry bytecode. Deoptimization logging is inside the timer. |
+| `call`, `dispatch` and `deopts` | Call number, tier sampled just before dispatch (`other` for an unrecognized tier) and total entry and helper exits during the call. |
+| `call_ns`, `feedback` and `unchanged` | Call time including Promise settlement, feedback-vector presence and byte comparison with the initial entry bytecode. |
 | `deopt` | A separate exit record. `input=-1` means no verified direct argument miss. `coordinated` includes affected callers, `invocation` keeps the entry at resume, and `v8` uses V8's usual decision. Later effects can still invalidate code. |
 | `young_bytes` and ArrayBuffer samples | Change in one young allocation area and separate net backing-store accounting. A refill or collection can give `unknown`. |
 | `isolate_context_us`, `freeze_us` and `load_us` | Isolate and context creation, startup freezing (zero with snapshots), and image reading, validation, installation and initialization. Process wall time also includes startup and shutdown. |
@@ -207,6 +220,7 @@ with the repository toolchain.
 ```sh
 python3 scripts/build.py
 python3 scripts/test_build.py
+python3 benchmarks/optimization/test_run.py
 node_bin=tools/node-v26.15.0-linux-x64/bin/node
 "$node_bin" compiler/node_modules/typescript/bin/tsc -p compiler --noEmit
 "$node_bin" --test compiler/*.test.mjs
@@ -227,6 +241,7 @@ node_bin=tools/node-v26.15.0-linux-x64/bin/node
 "$node_bin" compiler/check-differential.mjs
 "$node_bin" compiler/check-differential.mjs --list
 "$node_bin" compiler/check-differential.mjs --case arithmetic-3 --seed 42
+"$node_bin" compiler/check-differential.mjs --shard 2/4
 ```
 
 The [runner](compiler/differential/runner.mjs) builds each program with
@@ -236,15 +251,43 @@ engines fails the check separately from a Turbolight mismatch. Seeds select
 arithmetic expressions and array inputs. The default seed is 73041.
 `compiler/check-collections.mjs` runs just the collection pipelines.
 
+Use `--shard I/N` for a repeatable subset, numbered from 1 through N.
+The runner partitions whole programs after generation, preserving the seed,
+batches and both profiles. Combine with `--list` to inspect membership.
+Replay a single failure with `--case` and the same seed, omitting `--shard`.
+
 Each batch starts a fresh module instance in every engine. Use singleton
 batches for independent inputs that might deoptimize. Use a sequence to
 test state retained across calls. For example, `transitions` changes the
 array element representation and reads it again after fallback. The runner
 checks that the entry starts native and records whether its native code
-remains installed after each call. A call can resume in Ignition and
-leave that entry installed. Each batch specifies how many initial calls
-must preserve the entry with `nativePrefix`. A program can require a
-frozen-profile compiler diagnostic with `marker`.
+remains installed after each call. The three counts for each profile
+give post-call attachments, entry exits and helper exits in that order.
+A program can require a frozen-profile compiler diagnostic with `marker`.
+
+The [recovery checks](compiler/recovery.mjs) accept `nativePrefix` for
+the number of initial calls that must retain the entry or `attached`
+for exact per-call booleans. Add `execution` to check the entry path
+and `helpers` for ordered helper exits on each call. The multiplication
+batch checks all three observations.
+
+```js
+{
+  calls: ["[2,3]", '[2,"4"]', "[3,4]"],
+  nativePrefix: 3,
+  execution: ["native", invocation(1), "native"],
+  helpers: [[], [], []],
+}
+```
+
+`"native"` requires TurboFan dispatch with no entry exit. As a single
+value it applies to the whole batch. `"ignition"` requires Ignition
+dispatch with no entry exit. An event object requires TurboFan dispatch
+and one entry exit matching every specified field. `invocation(1)` checks
+the second formal even if a later effect retires the entry. Helper events
+use the same field matching. The reserved `"generic"` assertion requires
+explicit `dispatch=generic` evidence and no entry exit. Repeated Ignition
+resumes with a retained entry cannot satisfy it.
 
 Add synchronous fixtures to [programs.mjs](compiler/differential/programs.mjs).
 Each `run` returns `observe(...values)`. Select primitive results and
@@ -265,10 +308,13 @@ Use the [benchmark guide](benchmarks/optimization/README.md) for workload
 selection, previous-host and previous-runner controls, measurement units
 and comparison rules. Run performance tests separately from verification.
 Save the previous host, deployment directory and snapshots before rebuilding.
-Both commands require Go and [scriptc](benchmarks/optimization/README.md#run-the-suite).
+The [recovery probes](benchmarks/optimization/README.md#recovery-probes)
+use the pinned Node and Bun. The throughput and build comparisons also
+require Go and [scriptc](benchmarks/optimization/README.md#run-the-suite).
 The runtime suite uses `cc` to build its measurement helper.
 
 ```sh
+tools/node-v26.15.0-linux-x64/bin/node benchmarks/optimization/recovery.mjs --rounds 7 --json /tmp/recovery.json
 python3 benchmarks/optimization/run.py trees numeric arrays --rounds 1
 python3 benchmarks/optimization/build_times.py --rounds 7 --json /tmp/turbolight-builds.json
 ```
@@ -345,23 +391,14 @@ or real index.
 ```sh
 bash scripts/export_v8_patch.sh
 git diff -- patches/v8.patch
-(
-  set -eu
-  pin=$(python3 -c 'import json; print(json.load(open("v8-pin.json"))["commit"])')
-  scratch=$(mktemp -d)
-  trap 'rm -rf -- "$scratch"' EXIT
-  export GIT_INDEX_FILE="$scratch/index"
-  git -C v8 read-tree "$pin"
-  git -C v8 apply --cached ../patches/v8.patch
-  git -C v8 diff --exit-code -- BUILD.gn src
-  git -C v8 ls-files --others --exclude-standard -- BUILD.gn src
-)
+bash scripts/export_v8_patch.sh --check
 ```
 
 The exporter includes tracked changes to `BUILD.gn` and `src` and new
-`src/compiler/turbolight-*.cc` and `.h` files. Investigate any extra
-files printed by the last command and check for relevant changes elsewhere
-in the engine. A patch that applies can still omit required files.
+`src/compiler/turbolight-*.cc` and `.h` files. With `--check` it applies the
+patch to a temporary index at the pin and compares those paths with the
+build checkout. Both commands flag uncovered, non-ignored files under
+`BUILD.gn` and `src`. Check for relevant changes elsewhere in the engine.
 
 V8 pins Abseil separately in DEPS. The runtime build patches private copies of
 `spinlock.cc` and `mutex.cc` under `v8/out/x64.release/runtime/`. On a pin

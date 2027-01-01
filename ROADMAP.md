@@ -28,8 +28,9 @@ in generated code. Use profiling and experiments throughout.
 [Invocation-only deoptimization](docs/recovery.md#invocation-only-deoptimization)
 helps after an isolated numeric argument miss. [Repeated misses](benchmarks/optimization/INVOCATION.md#miss-cost-and-recovery)
 can make a small operation substantially slower than continued interpretation.
-First establish which path each invocation actually took, as described in
-[the current work](ONGOING.md#resume-recovery-verification).
+The [recovery probes](benchmarks/optimization/README.md#recovery-probes)
+now distinguish dispatch, entry and helper exits, and post-call attachment.
+They also measure the first numeric hit after a burst of 64 misses.
 
 Try bounded, instance-local state updated on cold paths. Distinguish broken
 dependencies, isolated input misses and recurrent misses. Evaluate selective
@@ -38,9 +39,14 @@ a duplicate body for every function and retirement based on a lifetime
 miss total. A return to numeric inputs should recover the fast path.
 Invalidated code must never become eligible again.
 
-Compare hits, isolated misses, alternating inputs, sustained misses and
-recovery after a burst. Include helpers, recursion, GC, throwing coercions
-and separate loads. Confirm generic dispatch directly. Check that the
+Start with the cost of testing the verified argument at entry on subsequent
+calls. A guard can route a new invocation to ordinary bytecode before any
+user effect. An exit mid-call still needs its original continuation.
+Measure false positives when a branch skips the operation and when only
+one input of several misses. Compare hits, isolated misses, alternating
+inputs, sustained misses and recovery after a burst. Include helpers,
+recursion, GC, throwing coercions and separate loads. Confirm generic
+dispatch directly. Check that the
 decision preserves completed effects, exception order and shared identities.
 Measure isolated miss latency separately from steady cost and tracing I/O.
 

@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { checkRecovery, invocation, parseTrace } from "./recovery.mjs";
 import { buildImage, parseCli } from "./compile.ts";
 import { compileProgram } from "./frontend.ts";
 import { encodeSites } from "./sites.ts";
@@ -55,8 +56,8 @@ test("a relocated graph restores live cells and deopts after an imported effect 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "0\n5\n-1\n");
   assert.match(result.stderr, /initializer_native=1/);
-  assert.match(result.stderr, /input=0 .*resume=ignition .*recovery=invocation/);
-  assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(m => m[1]), ["1", "1", "1"]);
+  checkRecovery(parseTrace(result.stderr, 3, "default"), { nativePrefix: 3,
+    execution: ["native", { name: "subtract", ...invocation(0) }, "native"] });
 });
 
 test("canonical aliases share state and distinct identical sources get independent instances", t => {
@@ -286,8 +287,10 @@ for (const layout of ["direct", "barrel"]) {
       assert.equal(result.stdout, "17\n19\n18\n");
       assert.match(result.stderr, /inlinees=2\b/);
       assert.match(result.stderr, /initializer_native=1/);
-      const firstCall = result.stderr.split("\n").find(line => line.startsWith("call_ns="));
-      assert.match(firstCall, /native=1 feedback=0 unchanged=1/);
+      checkRecovery(parseTrace(result.stderr, 3), {
+        attached: [true, false, false], execution: ["native", { recovery: "v8" }, "ignition"],
+        helpers: [[], [{ name: "lengthSquared", recovery: "v8" }], []],
+      });
     });
   }
 }
@@ -440,7 +443,8 @@ for (const profile of ["--frozen-intrinsics", "--compat"]) {
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, "1:3\ncaught\n3:5\n");
     assert.match(result.stderr, /inlinees=[2-9]\b/);
-    assert.deepEqual([...result.stderr.matchAll(/call_ns=\d+ native=(\d)/g)].map(m => m[1]), ["1","0","0"]);
+    checkRecovery(parseTrace(result.stderr, 3), { attached: [true, false, false],
+      execution: ["native", { recovery: "v8" }, "ignition"] });
   });
 
   for (const policy of ["--unboxed-calls", "--no-inline"]) {
@@ -467,8 +471,7 @@ for (const profile of ["--frozen-intrinsics", "--compat"]) {
       const result = run(image, "[1,false]", '["4",true]', "[3,true]", "[4,false]");
       assert.equal(result.status, 0, result.stderr);
       assert.equal(result.stdout, "2/1\n41/2\n30/3\n5/4\n");
-      assert.equal(result.stderr.match(/call_ns=\d+ native=1 feedback=0 unchanged=1/g)?.length, 4,
-        result.stderr);
+      checkRecovery(parseTrace(result.stderr, 4), { nativePrefix: 4, execution: "native" });
     });
   }
 
@@ -487,7 +490,8 @@ for (const profile of ["--frozen-intrinsics", "--compat"]) {
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, "3\n30\n40\n");
     assert.match(result.stderr, /inlinees=2\b/);
-    assert.match(result.stderr, /native=1 feedback=0 unchanged=1[\s\S]*native=0 feedback=0 unchanged=1/);
+    checkRecovery(parseTrace(result.stderr, 3), { attached: [true, false, false],
+      execution: ["native", { recovery: "v8" }, "ignition"] });
   });
 }
 
@@ -560,7 +564,9 @@ for (const flags of [[], ["--no-inline"]]) {
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, "332842500\n104\n202\nreplace,score\n");
     assert.match(result.stderr, flags.length ? /inlinees=0\b/ : /inlinees=[1-9]/);
-    assert.match(result.stderr, /young_bytes=0\ncall_ns=\d+ native=1 feedback=0 unchanged=1/);
+    assert.equal(result.stderr.match(/^young_bytes=(\w+)$/m)?.[1], "0", result.stderr);
+    checkRecovery(parseTrace(result.stderr, 4), { attached: [true, false, false, false],
+      execution: ["native", { recovery: "v8" }, "ignition", "ignition"] });
   });
 }
 
@@ -644,7 +650,7 @@ for (const flag of ["--no-inline", "--unboxed-calls"]) {
     const bytes = [...result.stderr.matchAll(/young_bytes=(\w+)/g)].map(m => Number(m[1]));
     assert.equal(bytes.length, 2);
     assert.ok(bytes[0] > 0 && bytes[0] < 100 && bytes[1] === bytes[0], result.stderr);
-    assert.equal(result.stderr.match(/call_ns=\d+ native=1/g)?.length, 2, result.stderr);
+    checkRecovery(parseTrace(result.stderr, 2), { nativePrefix: 2, execution: "native" });
   });
 }
 
@@ -666,8 +672,7 @@ for (const annotation of ["", ": Point"]) {
       const result = run(relocate(dir, path.join(dir, "main.ts"), ...flags),
         "[1,true]", "[3,false]", "[4,true]");
       assert.equal(result.stdout, "4\n5\n10\n", result.stderr);
-      assert.equal(result.stderr.match(/call_ns=\d+ native=1 feedback=0 unchanged=1/g)?.length, 3,
-        result.stderr);
+      checkRecovery(parseTrace(result.stderr, 3), { nativePrefix: 3, execution: "native" });
     }
   });
 }

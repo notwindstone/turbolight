@@ -43,6 +43,9 @@ SAVED_INLINE_COUNTS = {
     # e379cec
     "1e7a06976564ae19f04f59b2ea4785fc8d8d83c104cbba6b166a9060e0229f0c":
         {**RECOVERY_INLINE_COUNTS, "trees": 0},
+    # a69b64a, invocation-only deoptimization
+    "9b2066e93b36a466afc89aa836eac8082beb31561033cf312fe4c466a121c76a":
+        {**RECOVERY_INLINE_COUNTS, "trees": 0},
 }
 PREVIOUS_INLINE_COUNTS = {}
 FIXTURES = {
@@ -189,10 +192,9 @@ def build(name, directory, include_d8):
         if label == "no-unboxed" and name != "trees-depth":
             continue
         dest = directory / label
-        start = perf_counter()
-        proc = execute(NODE, DRIVER, "--explain", *flags, source / "fixture.ts",
+        proc = execute(directory.parent / "measure", NODE, DRIVER, "--explain", *flags, source / "fixture.ts",
                        "--module", "run", "[]", dest)
-        elapsed = (perf_counter() - start) * 1000
+        build_stats = re.search(r"^wall_ns=(\d+) peak_kib=(\d+) ", proc.stderr, re.MULTILINE)
         markers = FIXTURES.get(name, ())
         if label == "private" and any(marker not in proc.stderr for marker in markers):
             raise RuntimeError(f"Missing specialization for {name}\n{proc.stderr}")
@@ -203,7 +205,8 @@ def build(name, directory, include_d8):
         if modules != original:
             raise RuntimeError("The configurations changed the source functions")
         size = (dest / "app.tli").stat().st_size
-        artifacts[label] = dict(build_ms=elapsed, image_bytes=size, deploy_bytes=runtime + size)
+        artifacts[label] = dict(build_ms=int(build_stats[1]) / 1e6, compiler_peak_kib=int(build_stats[2]),
+                                image_bytes=size, deploy_bytes=runtime + size)
     (directory / "ordinary/measure.mjs").write_text(MEASURE)
     shutil.copy(HERE / "driver.go", directory)
     go_source = source.parent / "chain-single" if name in ("chain-direct", "chain-barrel") else source
@@ -249,6 +252,24 @@ def command_for(directory, label, calls, probe=False):
     return command
 
 
+def native_timings(trace, count, allow_legacy=False):
+    """Return throughput timings only for intact calls without reported deopts."""
+    evidence = [line for line in trace.splitlines() if line.startswith(("call=", "call_ns=", "deopt="))]
+    legacy = allow_legacy and not any(line.startswith("call=") for line in evidence)
+    stride = 1 if legacy else 2
+    if len(evidence) != count * stride:
+        raise RuntimeError(f"Incomplete or unexpected call records\n{trace}")
+    times = []
+    for i in range(count):
+        if not legacy and evidence[2 * i] != f"call={i + 1} dispatch=turbofan deopts=0":
+            raise RuntimeError(f"Unexpected dispatch or exit at call {i + 1}\n{trace}")
+        timing = re.fullmatch(r"call_ns=(\d+) native=1 feedback=0 unchanged=1", evidence[(i + 1) * stride - 1])
+        if not timing:
+            raise RuntimeError(f"Unexpected execution mode at call {i + 1}\n{trace}")
+        times.append(int(timing[1]) / 1e6)
+    return times
+
+
 def invoke(name, directory, label, calls, probe=False):
     command = command_for(directory, label, calls, probe)
     proc = execute(directory.parent / "measure", *command)
@@ -268,13 +289,12 @@ def invoke(name, directory, label, calls, probe=False):
         record["expected_inlinees"] = expected
         inlinees = re.search(r"^inlinees=(\d+)$", proc.stderr, re.MULTILINE)
         record["inlinees"] = int(inlinees[1]) if inlinees else None
-        times = [int(x) / 1e6 for x in re.findall(
-            r"call_ns=(\d+) native=1 feedback=0 unchanged=1", proc.stderr)]
-        # A retained entry or one of its helpers can still resume in Ignition.
-        if (len(times) != len(calls) or "initializer_native=1\n" not in proc.stderr
-                or re.search(r"^deopt=", proc.stderr, re.MULTILINE)
+        times = native_timings(proc.stderr, len(calls), allow_legacy=label == "old-runner")
+        load = re.search(r"^load_us=(\d+) native=1$", proc.stderr, re.MULTILINE)
+        if (not load or "initializer_native=1\n" not in proc.stderr
                 or not inlinees or (expected is not None and record["inlinees"] != expected)):
             raise RuntimeError(f"Unexpected execution mode for {name}/{label}\n{proc.stderr}")
+        record["load_us"] = int(load[1])
         values = list(map(float, proc.stdout.splitlines()))
         record["young_samples"] = [int(value) if value.isdecimal() else None
                                    for value in re.findall(r"young_bytes=(\w+)", proc.stderr)]

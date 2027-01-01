@@ -193,10 +193,12 @@ The [trace example](../DEVELOPMENT.md#reading-a-trace) calls a function
 that returns `x * y` with `[2,3]`, `[2,"4"]` and `[3,4]` on a single instance.
 
 The results are `6`, `8` and `12`. The middle call reports
-`exit=1 input=1 reason="not a Number or Oddball" resume=ignition offset=2 recovery=invocation`.
+`input=1 reason="not a Number or Oddball" resume=ignition offset=2 recovery=invocation call=2 owner=entry`.
 All three calls report `native=1`, which describes the entry after return.
-A separate fixture in the [image tests](../compiler/image.test.mjs) calls the host-only
-`Turbolight.callerTier` before and after a multiplication. The running
+All three start in TurboFan. Only the middle call has an entry exit.
+The [image tests](../compiler/image.test.mjs) check this distinction with
+an independent observer. They load the same image in the host and pass
+`Turbolight.callerTier` to sample both sides of the multiplication. The running
 frames are `turbofan/turbofan`, `turbofan/ignition`, then
 `turbofan/turbofan` on the same instance.
 

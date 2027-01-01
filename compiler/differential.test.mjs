@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { observe } from "./differential/observe.ts";
 import { programs } from "./differential/programs.mjs";
-import { compare, lines, requireNative, tiers } from "./differential/runner.mjs";
+import { compare, lines, shardPrograms } from "./differential/runner.mjs";
+import { checkRecovery, invocation, parseTrace } from "./recovery.mjs";
 
 test("the differential oracle distinguishes primitive types and special numbers", () => {
   const values = [0, -0, NaN, Infinity, -Infinity, undefined, null, 1, 1n, "1",
@@ -29,18 +34,42 @@ test("differential comparisons identify the call and distinguish reference disag
   assert.throws(() => compare({ ...results, Bun: wrong }, batch), /Reference disagreement/);
 });
 
-test("entry traces require the requested profile, native installation and intact bytecode", () => {
-  const trace = "intrinsics=frozen freeze_us=0\nload_us=2 native=1\n" +
-    "call_ns=7 native=1 feedback=0 unchanged=1\ncall_ns=13 native=0 feedback=0 unchanged=1\n";
-  assert.deepEqual(tiers(trace, 2, "default"), [true, false]);
-  requireNative([true, false], 1, "default");
-  assert.throws(() => requireNative([true], 2, "default"), /Invalid native prefix/);
-  assert.throws(() => requireNative([true, false], 2, "default"), /default lost native entry on batch call 2/);
-  assert.throws(() => tiers(trace, 2, "compat"));
-  assert.throws(() => tiers(trace, 3, "default"));
-  assert.throws(() => tiers(trace.replace("native=1", "native=0"), 2, "default"));
-  assert.throws(() => tiers(trace.replace("unchanged=1", "unchanged=0"), 2, "default"));
-  assert.throws(() => tiers(trace.replace("feedback=0", "feedback=1"), 2, "default"));
+test("the differential CLI rejects a false native claim and saves both profiles for replay", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-negative-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const script = path.join(dir, "negative.mjs");
+  const runner = new URL("./differential/runner.mjs", import.meta.url);
+  fs.writeFileSync(script, `
+    import { main } from "${runner}";
+    main(() => [{
+      name: "negative",
+      source: "export function run(x: number, y: number) { return observe(x * y); }",
+      batches: [{ calls: ["[2,3]", '[2,"4"]', "[3,4]"], nativePrefix: 3, execution: "native" }],
+    }]);
+  `);
+  const result = spawnSync(process.execPath, [script], { env: { ...process.env, TMPDIR: dir }, encoding: "utf8" });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /default batch call 2 expected entry execution "native"/);
+  const failure = fs.readdirSync(dir).find(name => name.startsWith("tl-diff-"));
+  const report = JSON.parse(fs.readFileSync(path.join(dir, failure, "failure.json")));
+  assert.equal(report.phase, "recovery default");
+  assert.equal(report.batchIndex, 0);
+  assert.equal(report.replay, `${process.execPath} ${script} --case negative --seed 73041`);
+  for (const profile of ["default", "compat"]) {
+    const trace = parseTrace(report.traces[profile], 3, profile);
+    checkRecovery(trace, { nativePrefix: 3, execution: ["native", invocation(1), "native"] });
+    assert.throws(() => checkRecovery(trace, report.batch), /batch call 2/);
+  }
+});
+
+test("differential shards partition a seed without changing programs or splitting batches", () => {
+  const all = programs(123);
+  const shards = Array.from({ length: 5 }, (_, i) => shardPrograms(all, `${i + 1}/5`));
+  assert.deepEqual(shardPrograms(all, "1/1"), all);
+  assert.deepEqual(shards.flat().sort((a, b) => a.name.localeCompare(b.name)),
+                   all.toSorted((a, b) => a.name.localeCompare(b.name)));
+  for (const bad of ["0/2", "3/2", "2/0", "1.5/2", "1", "1/10000"])
+    assert.throws(() => shardPrograms(all, bad), /--shard/);
 });
 
 test("seeds reproduce programs and inputs independently of case selection", () => {

@@ -12,6 +12,7 @@
 #include "include/v8.h"
 #include "src/compiler/turbolight-module.h"
 #include "src/compiler/turbolight-region.h"
+#include "src/compiler/turbolight-trace.h"
 #include "src/heap/array-buffer-sweeper.h"
 #include "src/heap/heap.h"
 #include "src/objects/deoptimization-data-inl.h"
@@ -23,6 +24,7 @@ namespace {
 using namespace v8;
 using Clock = std::chrono::steady_clock;
 using Region = i::compiler::TurbolightRegion;
+using Trace = i::compiler::TurbolightTrace;
 
 class PrivateStorage {
  public:
@@ -164,6 +166,16 @@ bool Run(Local<Context> context, int argc, char** argv, bool trace,
     auto target = entry;
     if (n > 1 && !live_member.IsEmpty() &&
         !ReadTurbolightEntry(context, instance, live_member, &target)) return false;
+    auto* recovery = Trace::current;
+    const char* dispatch = "other";
+    if (recovery) {
+      auto fn = trace_function(target);
+      *recovery = {fn, n};
+      if (!fn.is_null()) {
+        if (fn->ActiveTierIsTurbofan(engine)) dispatch = "turbofan";
+        else if (fn->ActiveTierIsIgnition(engine)) dispatch = "ignition";
+      }
+    }
     Local<Value> result;
     // A bump-pointer delta is meaningful only within one allocation area.
     // Sample outside the timer. Never infer zero from a GC or a refill.
@@ -195,6 +207,11 @@ bool Run(Local<Context> context, int argc, char** argv, bool trace,
     if (trace) {
       auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
           Clock::now() - before).count();
+      if (recovery) {
+        std::fprintf(stderr, "call=%d dispatch=%s deopts=%zu\n",
+                     n, dispatch, recovery->deopts);
+        *recovery = {};
+      }
       std::fprintf(stderr, "array_buffer_before=%" PRIu64 " array_buffer_after=%" PRIu64 "\n",
                    buffer_bytes, buffers->GetBytes());
       storage.Report();
@@ -228,11 +245,11 @@ bool Run(Local<Context> context, int argc, char** argv, bool trace,
 }  // namespace
 
 int main(int argc, char** argv) {
-  const bool trace = argc > 1 && std::string_view(argv[1]) == "--trace";
-  i::compiler::TurbolightAot::trace_deopt = trace;
+  const bool detailed = argc > 1 && std::string_view(argv[1]) == "--trace";
+  const bool trace = detailed || (argc > 1 && std::string_view(argv[1]) == "--timing");
   const int first = trace ? 2 : 1;
   if (argc <= first) {
-    std::fprintf(stderr, "usage: tlrun [--trace] app.tli [JSON-array ...]\n");
+    std::fprintf(stderr, "usage: tlrun [--trace|--timing] app.tli [JSON-array ...]\n");
     return 2;
   }
   // Validate the envelope and native headers before choosing a snapshot.
@@ -279,7 +296,10 @@ int main(int argc, char** argv) {
           Clock::now() - startup).count();
       std::fprintf(stderr, "isolate_context_us=%lld\n", static_cast<long long>(us));
     }
+    Trace recovery;
+    if (detailed) Trace::current = &recovery;
     ok = Run(context, argc - first, argv + first, trace, image, read_time);
+    Trace::current = nullptr;
     if (!ok && caught.HasCaught()) {
       v8::String::Utf8Value exception(isolate, caught.Exception());
       std::fprintf(stderr, "%s\n", *exception ? *exception : "Application failed");

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { checkRecovery, invocation, parseTrace } from "./recovery.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 const runtime = path.join(root, "v8/out/x64.release/runtime");
@@ -68,10 +69,15 @@ test("relocated runtime handles dynamic JS, an input miss and sustained native r
   assert.equal(result.stdout, expected);
   assert.match(result.stderr, /load_us=\d+ native=1/);
   assert.equal(result.stderr.match(/array_buffer_before=\d+ array_buffer_after=\d+/g)?.length, calls.length);
-  const states = Array.from(result.stderr.matchAll(
-    /call_ns=\d+ native=(\d) feedback=0 unchanged=1/g), m => m[1]);
-  assert.match(result.stderr, /input=0 .*resume=ignition .*recovery=invocation/);
-  assert.deepEqual(states, ["1", "1", "1", "1"]);
+  const trace = parseTrace(result.stderr, calls.length, "default");
+  checkRecovery(trace, { nativePrefix: calls.length,
+    execution: ["native", invocation(0), "native", "native"] });
+  const timed = run("--timing", "app.tli", ...calls);
+  assert.equal(timed.status, 0, timed.stderr);
+  assert.equal(timed.stdout, result.stdout);
+  assert.doesNotMatch(timed.stderr, /^(deopt|call)=/m);
+  assert.equal(timed.stderr.match(/^call_ns=/gm).length, calls.length);
+  assert.throws(() => parseTrace(timed.stderr, calls.length), /Invalid trace/);
   const badArgs = run("app.tli", "{}");
   assert.equal(badArgs.status, 1);
   assert.match(badArgs.stderr, /JSON array/);

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { randomStream } from "./random.mjs";
 import { collections } from "./collections.mjs";
+import { invocation } from "../recovery.mjs";
 
 // Singletons exercise every input on a fresh native entry. Longer batches
 // explicitly state how many initial calls must leave that entry installed.
@@ -66,7 +67,49 @@ const tree = fs.readFileSync(new URL("../../benchmarks/trees/fixture.ts", import
 const numericEdges = ["-0", "0", "Infinity", "-Infinity", "NaN", "2n", "Symbol()", '"4"', "undefined"];
 const edgePairs = numericEdges.flatMap((_, i) => numericEdges.map((_, j) => JSON.stringify([i, j])));
 
+const recurMiss = { name: "recur", ...invocation(1) };
+const importedMiss = { name: "run", ...invocation(0) };
+
 const fixtures = [
+  {
+    // The compiler knows the iterator prototype by an internal name. The
+    // ambient declaration vanishes on emit and must not create a binding.
+    name: "iterator-prototype-lookup",
+    source: `declare const ArrayIteratorPrototype: object;
+      export function run(x: number) {
+        let lookup: string;
+        try {
+          lookup = ArrayIteratorPrototype === undefined ? "undefined" : "value";
+        } catch (err) {
+          lookup = err instanceof ReferenceError ? "ReferenceError" : "other";
+        }
+        const iter = [x].values();
+        const first = iter.next();
+        {
+          const ArrayIteratorPrototype = x + 1;
+          return observe(lookup, Object.hasOwn(globalThis, "ArrayIteratorPrototype"),
+            ArrayIteratorPrototype, first.value, first.done, iter.next().done);
+        }
+      }`,
+    batches: [{ calls: ["[3]", "[-1]"], nativePrefix: 2, execution: "native" }],
+  },
+  {
+    // Identical function names in different scripts. Either or both can
+    // deoptimize in a call, including after the entry resumes in Ignition.
+    name: "invocation-linked-names", flags: ["--no-inline"],
+    files: { "helper.ts": "export function run(x: number) { return x * 2; }" },
+    source: `import { run as times } from "./helper";
+      export function run(x: number, y: number) {
+        return observe(x * 2, times(y));
+      }`,
+    batches: [
+      { calls: ["[1,2]", '[1,"3"]', '["4",2]', '["5","6"]', "[3,4]"], nativePrefix: 5,
+        execution: ["native", "native", invocation(0), invocation(0), "native"],
+        helpers: [[], [importedMiss], [], [importedMiss], []] },
+      { calls: ['[2,"3"]', "[3,4]"], nativePrefix: 2, execution: "native",
+        helpers: [[importedMiss], []] },
+    ],
+  },
   {
     name: "invocation-numeric-inputs",
     source: `let calls = 0;
@@ -77,7 +120,9 @@ const fixtures = [
       }`,
     batches: [{ calls: ["[2,3]", '[1,"-0"]', '["4",3]', '[[],"2"]', "[{},2]",
                         "[null,false]", "[]", "[-0,1]", '["x",0]', "[4,2]"],
-                nativePrefix: 10 }],
+                nativePrefix: 10,
+                execution: ["native", invocation(1), invocation(0), invocation(0), invocation(0),
+                            "native", "native", "native", invocation(0), "native"] }],
   },
   {
     name: "invocation-loop",
@@ -91,7 +136,9 @@ const fixtures = [
         return observe(sum, effects);
       }`,
     batches: [{ calls: ["[3,1]", '[0,"unused"]', '[2,"3"]', '["4",2]', "[3,2]",
-                        "[1,{}]", "[0,2]", "[3,-1]"], nativePrefix: 8 }],
+                        "[1,{}]", "[0,2]", "[3,-1]"], nativePrefix: 8,
+                execution: ["native", "native", invocation(1), invocation(0), "native",
+                            invocation(1), "native", "native"] }],
   },
   {
     name: "invocation-expansion-limit",
@@ -100,7 +147,8 @@ const fixtures = [
       }`,
     marker: "local-fallback=NumberAdd",
     batches: [{ calls: ["[1,2]", '["x","y"]', '[2,"3"]', "[3,4]", "[2,{}]", "[0,1]"],
-                nativePrefix: 6 }],
+                nativePrefix: 6,
+                execution: ["native", invocation(1), invocation(1), "native", invocation(1), "native"] }],
   },
   {
     name: "invocation-recursive-call", flags: ["--no-inline"],
@@ -113,7 +161,8 @@ const fixtures = [
       export function run(n: number, x: number) {
         return observe(recur(n, x), effects);
       }`,
-    batches: [{ calls: ["[4,1]", '[3,"-4"]', "[1,5]", '[2,"abc"]', "[3,4]"], nativePrefix: 5 }],
+    batches: [{ calls: ["[4,1]", '[3,"-4"]', "[1,5]", '[2,"abc"]', "[3,4]"], nativePrefix: 5,
+                execution: "native", helpers: [[], [recurMiss], [], [recurMiss], []] }],
   },
   {
     name: "local-addition", marker: "local-fallback=NumberAdd",
@@ -122,7 +171,7 @@ const fixtures = [
                        (x as string) === (y as string), (x as string) === "4");
       }`,
     batches: [{ calls: ["[1,2]", '["4",1]', "[2,2]", "[false,false]", "[null,null]",
-                        '["4","4"]', "[{},[]]", "[-0,-0]", "[1e308,1e308]"], nativePrefix: 9 }],
+                        '["4","4"]', "[{},[]]", "[-0,-0]", "[1e308,1e308]"], nativePrefix: 9, execution: "native" }],
   },
   {
     name: "local-strict-equality", marker: "local-fallback=NumberEqual",
@@ -139,7 +188,7 @@ const fixtures = [
       }`,
     batches: [{ calls: ['["nan"]', '["zero"]', '["bigint"]', '["symbol"]', '["object"]',
                         '["boxedNumber"]', '["boxedString"]', '["missing"]', '["zero"]'],
-                nativePrefix: 9 }],
+                nativePrefix: 9, execution: "native" }],
   },
   {
     name: "local-addition-joins", marker: "local-fallback=NumberAdd",
@@ -151,7 +200,7 @@ const fixtures = [
         return observe(result, log, prefix.concat("b") === "ab");
       }`,
     batches: [{ calls: ['[false,1,"a"]', '[false,"4","c"]', '[true,"4","a"]', '[false,2,"a"]'],
-                nativePrefix: 4 }],
+                nativePrefix: 4, execution: "native" }],
   },
   {
     name: "local-addition-exceptions", marker: "local-fallback=NumberAdd",
@@ -162,7 +211,7 @@ const fixtures = [
         catch (e) { return observe((e as Error).name); }
       }`,
     batches: [{ calls: ['["number"]', '["symbol"]', '["bigint"]', '["object"]', '["number"]'],
-                nativePrefix: 5 }],
+                nativePrefix: 5, execution: "native" }],
   },
   // Feed the same operands to guarded private code and a callback lowered
   // into the caller. Include a NaN comparison and an unordered recursion exit.
@@ -208,7 +257,7 @@ const fixtures = [
     name: `erased-private-call-${i}`, flags: ["--no-inline"], marker: "unboxed-call=inc ",
     source: `export function inc(x: number) { return ${expr}; }
       export function run(x: number) { return observe(inc(x)); }`,
-    batches: [{ calls: ["[1]", '["4"]', "[2]"], nativePrefix: 3 }],
+    batches: [{ calls: ["[1]", '["4"]', "[2]"], nativePrefix: 3, execution: "native" }],
   })),
   {
     name: "private-target-alias", flags: ["--no-inline"], marker: "unboxed-call=inc ",
@@ -217,7 +266,7 @@ const fixtures = [
         const f = inc;
         return observe(f(x));
       }`,
-    batches: [{ calls: ["[1]", '["4"]', "[2]"], nativePrefix: 3 }],
+    batches: [{ calls: ["[1]", '["4"]', "[2]"], nativePrefix: 3, execution: "native" }],
   },
   ...["--no-inline", "--unboxed-calls"].map((flag, i) => ({
     name: `private-call-misses-${i}`, flags: [flag], marker: "region-fallback=call function=run ",
@@ -240,7 +289,7 @@ const fixtures = [
         } catch (e) { return observe((e as Error).name, calls, log); }
       }`,
     batches: [{ calls: ['["number"]', '["string"]', '["alias"]', '["throw"]', '["symbol"]',
-                        '["bigint"]', '["number"]'], nativePrefix: 7 }],
+                        '["bigint"]', '["number"]'], nativePrefix: 7, execution: "native" }],
   })),
   {
     name: "private-arithmetic", flags: ["--no-inline"], marker: "region-fallback=call function=run ",
@@ -258,7 +307,7 @@ const fixtures = [
         } catch (e) { return observe((e as Error).name, log); }
       }`,
     batches: [{ calls: ['["number"]', '["string"]', '["object"]', '["bigint"]', '["symbol"]',
-                        '["negative"]', '["number"]'], nativePrefix: 7 }],
+                        '["negative"]', '["number"]'], nativePrefix: 7, execution: "native" }],
   },
   {
     name: "private-call-chain", flags: ["--unboxed-calls"], marker: "region-fallback=call function=run ",
@@ -287,7 +336,7 @@ const fixtures = [
       }`,
     batches: [{ calls: ["[false,false,false]", "[true,false,false]", "[false,true,false]",
                         "[true,false,true]", "[false,true,true]", "[false,false,false]"],
-                nativePrefix: 6 }],
+                nativePrefix: 6, execution: "native" }],
   },
   ...["--no-inline", "--unboxed-calls"].map((flag, i) => ({
     name: `private-numeric-edges-${i}`, flags: [flag], marker: "region-fallback=call function=run ",
@@ -298,7 +347,7 @@ const fixtures = [
         try { return observe(pass(x) + pass(y)); }
         catch (e) { return observe((e as Error).name); }
       }`,
-    batches: [{ calls: edgePairs, nativePrefix: edgePairs.length }],
+    batches: [{ calls: edgePairs, nativePrefix: edgePairs.length, execution: "native" }],
   })),
   {
     name: "private-context-read", flags: ["--no-inline"], marker: "region-fallback=call function=run ",
@@ -312,7 +361,7 @@ const fixtures = [
         const second = add(first, captured);
         return observe(second, captured);
       }`,
-    batches: [{ calls: ["[false]", "[true]", "[true]", "[false]"], nativePrefix: 4 }],
+    batches: [{ calls: ["[false]", "[true]", "[true]", "[false]"], nativePrefix: 4, execution: "native" }],
   },
   {
     name: "private-captured-after-coercion", flags: ["--no-inline"], marker: "unboxed-call=leaf ",
@@ -339,7 +388,7 @@ const fixtures = [
           return observe(second, calls);
         } catch (e) { return observe((e as Error).name, calls); }
       }`,
-    batches: [{ calls: ['["hit"]', '["replace"]', '["null"]', '["hit"]'], nativePrefix: 4 }],
+    batches: [{ calls: ['["hit"]', '["replace"]', '["null"]', '["hit"]'], nativePrefix: 4, execution: "native" }],
   },
   {
     name: "private-changed-target", flags: ["--no-inline"], marker: "region-fallback=call function=run ",
@@ -353,7 +402,7 @@ const fixtures = [
         try { return observe(alias((++calls, x), x), calls); }
         catch (e) { return observe((e as Error).name, calls); }
       }`,
-    batches: [{ calls: ["[1,false]", '["4",true]', "[3,false]", "[4,false]"], nativePrefix: 4 }],
+    batches: [{ calls: ["[1,false]", '["4",true]', "[3,false]", "[4,false]"], nativePrefix: 4, execution: "native" }],
   },
   {
     name: "closed-entry-misses", marker: "region-fallback=entry function=run ",
@@ -362,7 +411,7 @@ const fixtures = [
         return run(n - 1, x + 1);
       }`,
     batches: [{ calls: ["[1,2]", '[2,"4"]', '["1",3]', "[2,true]", "[1,null]", "[1,[]]",
-                        "[2,4]"], nativePrefix: 7 }],
+                        "[2,4]"], nativePrefix: 7, execution: "native" }],
   },
   {
     name: "private-recover-omitted-field", flags: ["--no-inline"],
@@ -382,8 +431,10 @@ const fixtures = [
         ++calls;
         return observe(read(p), calls);
       }`,
-    batches: [{ calls: ["[1,false]", "[-3,true]", "[4,false]"], nativePrefix: 1 },
-              { calls: ["[2,true]", "[-0,false]"], nativePrefix: 0 }],
+    batches: [{ calls: ["[1,false]", "[-3,true]", "[4,false]"], nativePrefix: 1,
+                execution: ["native", { recovery: "v8" }, "ignition"] },
+              { calls: ["[2,true]", "[-0,false]"], nativePrefix: 0,
+                execution: [{ recovery: "v8" }, "ignition"] }],
   },
   {
     name: "linked-private-field-versions", flags: ["--no-inline"],

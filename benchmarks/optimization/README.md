@@ -146,12 +146,42 @@ entry bytecode and the absence of an entry feedback vector. It rejects
 any reported deoptimization during a throughput sample. An entry or
 helper can resume in Ignition while the entry still reports `native=1`.
 
+### Recovery probes
+
+Use the pinned Node executable to run the [recovery probes](recovery.mjs).
+The driver needs a C compiler for the process measurement helper.
+
+```sh
+tools/node-v26.15.0-linux-x64/bin/node benchmarks/optimization/recovery.mjs \
+  --rounds 7 --json /tmp/recovery.json
+```
+
+Each profile builds a multiplication, a 1,000-iteration loop and a call to
+a separate multiplication helper. Node and Bun check the emitted JavaScript.
+For each input sequence the driver checks the entry tier, attachment and
+ordered helper exits on a fresh instance with `--trace`. It then runs the same
+image and inputs with `--timing` on a fresh instance per round. Deoptimization
+logging would otherwise inflate the measured cost of each miss. The driver
+reads stderr from a temporary file after exit because [draining a pipe
+affected short calls](OBSERVABILITY.md#returning-to-numeric-inputs).
+
+The sequences cover numeric hits, a hit and an isolated string miss followed
+by 1,024 hits, alternating inputs, sustained misses and 64 consecutive misses
+followed by 1,024 hits. Steady times exclude the first 64 calls. The driver
+also reports the first hit after the burst separately. Times are in
+nanoseconds except for image loading (µs) and a separate one-call process
+(ms). The JSON includes each round, entry and helper exit counts from
+the trace, image bytes, peak RSS and hashes of the host and runner.
+
 ### Comparing runtime revisions
 
 Before changing the runtime, copy the entire `runtime/dist` directory
 to a fresh location. Build the new runtime and pass the saved executable
-to the runner. Both versions must accept the same application image and
-trace format. The JSON records binary hashes and each timed process's
+to the runner. Both versions must accept the same application image.
+Only `--previous-runner` can use legacy traces without dispatch summaries.
+Those samples still require native attachment and no reported exits. They
+cannot independently establish the starting tier. The JSON records binary
+hashes and each timed process's
 `isolate_context_us`. This interval covers creation of the isolate and
 context. The separate `startup_ms` includes the whole one-call process.
 
@@ -327,6 +357,7 @@ means private-call alternatives.
 
 | Report | What changed or was measured |
 | --- | --- |
+| [Recovery tracing and timing](OBSERVABILITY.md) | Entry and helper exits, numeric recovery after a burst, timing interference and runtime controls |
 | [Invocation-only deoptimization](INVOCATION.md) | Guard provenance, isolated and sustained misses, re-entry and image overhead |
 | [Private call alternatives](REGIONS.md) | Captured targets, closed groups, guard sharing and the expansion budget |
 | [Local recovery](RECOVERY.md) | Addition and comparison misses, build scaling to 1,024 helpers |

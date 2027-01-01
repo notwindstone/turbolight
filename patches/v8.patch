@@ -409,7 +409,7 @@ index 93f22899..3e5f7913 100644
        int const num_gp_parameters = ParamField::decode(param_counts);
        int const num_fp_parameters = FPParamField::decode(param_counts);
 diff --git a/src/compiler/bytecode-graph-builder.cc b/src/compiler/bytecode-graph-builder.cc
-index 2e589c6d..a20c0276 100644
+index 2e589c6d..a2898744 100644
 --- a/src/compiler/bytecode-graph-builder.cc
 +++ b/src/compiler/bytecode-graph-builder.cc
 @@ -5,7 +5,10 @@
@@ -895,7 +895,7 @@ index 2e589c6d..a20c0276 100644
 +  if (auto* sites = TurbolightSites::current;
 +      sites && sites->frozen && name.IsString()) {
 +    for (const auto& intrinsic : sites->intrinsics) {
-+      if (intrinsic.parent < 0 &&
++      if (intrinsic.is_global() &&
 +          name.AsString().object()->ToStdString() == intrinsic.name) {
 +        environment()->BindAccumulator(
 +            jsgraph()->HeapConstantNoHole(intrinsic.value));
@@ -928,8 +928,8 @@ index 2e589c6d..a20c0276 100644
 +      for (const auto& intrinsic : sites->intrinsics) {
 +        if (intrinsic.parent >= 0 &&
 +            std::string_view(intrinsic.name) == "next" &&
-+            std::string_view(sites->intrinsics[intrinsic.parent].name) ==
-+                "ArrayIteratorPrototype") {
++            sites->intrinsics[intrinsic.parent].parent ==
++                turbolight::IntrinsicSpec::kArrayIteratorPrototype) {
 +          environment()->BindAccumulator(
 +              jsgraph()->HeapConstantNoHole(intrinsic.value));
 +          return;
@@ -4023,7 +4023,7 @@ index ce2d91e3..b7cfc53f 100644
        case IrOpcode::kArgumentsLengthState:
 diff --git a/src/compiler/turbolight-aot.cc b/src/compiler/turbolight-aot.cc
 new file mode 100644
-index 00000000..dd14ae40
+index 00000000..7e51fad3
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.cc
 @@ -0,0 +1,313 @@
@@ -4155,10 +4155,10 @@ index 00000000..dd14ae40
 +  if (spec.parent == 1 && std::string_view(spec.name) == "prototype") {
 +    return handle(isolate->native_context()->initial_array_prototype(), isolate);
 +  }
-+  if (spec.parent == -1 && std::string_view(spec.name) == "ArrayIteratorPrototype") {
++  if (spec.parent == IntrinsicSpec::kArrayIteratorPrototype) {
 +    return handle(isolate->native_context()->initial_array_iterator_prototype(), isolate);
 +  }
-+  Handle<JSReceiver> parent = spec.parent < 0
++  Handle<JSReceiver> parent = spec.is_global()
 +      ? Cast<JSReceiver>(isolate->global_object())
 +      : ResolveIntrinsic(isolate, spec.parent);
 +  if (parent.is_null()) return {};
@@ -4342,10 +4342,10 @@ index 00000000..dd14ae40
 +}  // namespace v8::internal::compiler
 diff --git a/src/compiler/turbolight-aot.h b/src/compiler/turbolight-aot.h
 new file mode 100644
-index 00000000..e8bc8bc6
+index 00000000..4d904e07
 --- /dev/null
 +++ b/src/compiler/turbolight-aot.h
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,128 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -4434,8 +4434,6 @@ index 00000000..e8bc8bc6
 +//   JSFunction::UpdateOptimizedCode before first call.
 +class TurbolightAot {
 + public:
-+  static inline thread_local bool trace_deopt = false;
-+
 +  // Returns true while Process A is compiling a function for AOT emission.
 +  // Used by AssemblerOptions::Default to enable
 +  // record_reloc_info_for_serialization so external references are relocatable
@@ -6802,10 +6800,10 @@ index 00000000..fd8d7b93
 +#endif
 diff --git a/src/compiler/turbolight-emit.cc b/src/compiler/turbolight-emit.cc
 new file mode 100644
-index 00000000..f0427c64
+index 00000000..2f65c6b0
 --- /dev/null
 +++ b/src/compiler/turbolight-emit.cc
-@@ -0,0 +1,1154 @@
+@@ -0,0 +1,1153 @@
 +#include "src/compiler/turbolight-aot.h"
 +
 +#include <cstdint>
@@ -7911,8 +7909,7 @@ index 00000000..f0427c64
 +        *error_out = "Missing frozen intrinsic";
 +        return false;
 +      }
-+      sites.intrinsics.push_back({kIntrinsics[i].name, kIntrinsics[i].parent,
-+                                  value});
++      sites.intrinsics.push_back({kIntrinsics[i], value});
 +    }
 +  }
 +  if (!BindTurbolightSites(isolate, function, site_path, sites, program, error_out)) {
@@ -7962,10 +7959,10 @@ index 00000000..f0427c64
 +}  // namespace v8::internal::compiler
 diff --git a/src/compiler/turbolight-format.h b/src/compiler/turbolight-format.h
 new file mode 100644
-index 00000000..5b7a91f0
+index 00000000..6fd62c60
 --- /dev/null
 +++ b/src/compiler/turbolight-format.h
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,196 @@
 +#ifndef V8_COMPILER_TURBOLIGHT_FORMAT_H_
 +#define V8_COMPILER_TURBOLIGHT_FORMAT_H_
 +
@@ -8070,33 +8067,42 @@ index 00000000..5b7a91f0
 +};
 +
 +// Append only. Indices are symbolic references in frozen native images.
-+// Restrict constant folding to data properties of the locked global roots.
++// A nonnegative parent indexes this table. Only kGlobal roots are bindings
++// on the global object. Other roots come directly from the native context.
 +struct IntrinsicSpec {
++  static constexpr int kGlobal = -1;
++  static constexpr int kArrayIteratorPrototype = -2;
++
 +  const char* name;
 +  int parent;
++  constexpr bool is_global() const { return parent == kGlobal; }
 +};
 +inline constexpr IntrinsicSpec kIntrinsics[] = {
-+    {"Math", -1}, {"Array", -1}, {"sqrt", 0}, {"abs", 0},
++    {"Math", IntrinsicSpec::kGlobal}, {"Array", IntrinsicSpec::kGlobal},
++    {"sqrt", 0}, {"abs", 0},
 +    {"ceil", 0}, {"floor", 0}, {"round", 0}, {"trunc", 0},
 +    {"isArray", 1}, {"prototype", 1},
-+    {"Map", -1}, {"prototype", 10}, {"get", 11}, {"set", 11},
++    {"Map", IntrinsicSpec::kGlobal}, {"prototype", 10}, {"get", 11}, {"set", 11},
 +    {"has", 11}, {"delete", 11},
-+    {"Set", -1}, {"prototype", 16}, {"has", 17}, {"add", 17},
++    {"Set", IntrinsicSpec::kGlobal}, {"prototype", 16}, {"has", 17}, {"add", 17},
 +    {"delete", 17},
 +    {"push", 9}, {"pop", 9},
-+    {"String", -1}, {"prototype", 23}, {"charCodeAt", 24},
++    {"String", IntrinsicSpec::kGlobal}, {"prototype", 23}, {"charCodeAt", 24},
 +    {"min", 0}, {"max", 0}, {"pow", 0}, {"imul", 0}, {"clz32", 0},
 +    {"fround", 0}, {"sin", 0}, {"cos", 0}, {"log", 0}, {"exp", 0},
 +    {"fromCharCode", 23},
 +    {"slice", 24}, {"substring", 24}, {"indexOf", 24}, {"includes", 24},
 +    {"startsWith", 24}, {"endsWith", 24}, {"codePointAt", 24},
 +    {"at", 9}, {"indexOf", 9}, {"includes", 9}, {"slice", 9},
-+    {"Number", -1}, {"isFinite", 48}, {"isNaN", 48}, {"isInteger", 48},
-+    {"values", 9}, {"ArrayIteratorPrototype", -1}, {"next", 53},
++    {"Number", IntrinsicSpec::kGlobal}, {"isFinite", 48}, {"isNaN", 48},
++    {"isInteger", 48},
++    {"values", 9},
++    {"ArrayIteratorPrototype", IntrinsicSpec::kArrayIteratorPrototype},
++    {"next", 53},
 +    {"filter", 9}, {"map", 9}, {"reduce", 9}, {"forEach", 9},
 +    {"some", 9}, {"every", 9}, {"find", 9}, {"findIndex", 9},
 +    {"sort", 9}, {"reverse", 9}, {"toSorted", 9}, {"toReversed", 9},
-+    {"Object", -1}, {"values", 67}, {"prototype", 67}};
++    {"Object", IntrinsicSpec::kGlobal}, {"values", 67}, {"prototype", 67}};
 +
 +enum class ProtectedRefKind : uint8_t {
 +  kSharedFunctionInfo = 0,
@@ -8825,10 +8831,10 @@ index 00000000..0f998c70
 +}  // namespace v8
 diff --git a/src/compiler/turbolight-hints.h b/src/compiler/turbolight-hints.h
 new file mode 100644
-index 00000000..11373daa
+index 00000000..032595d0
 --- /dev/null
 +++ b/src/compiler/turbolight-hints.h
-@@ -0,0 +1,221 @@
+@@ -0,0 +1,220 @@
 +// Copyright 2026 Turbolight. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -8842,6 +8848,7 @@ index 00000000..11373daa
 +#include <unordered_set>
 +#include <vector>
 +
++#include "src/compiler/turbolight-format.h"
 +#include "src/compiler/turbolight-scalar.h"
 +#include "src/handles/handles.h"
 +#include "src/objects/type-hints.h"
@@ -8987,9 +8994,7 @@ index 00000000..11373daa
 +  // Share an out-of-line body across calls, including a peeled loop iteration.
 +  mutable std::unordered_map<const ScalarCall*, Label*> leaf_labels;
 +  bool frozen = false;
-+  struct Intrinsic {
-+    const char* name;
-+    int parent;  // -1 for global bindings
++  struct Intrinsic : turbolight::IntrinsicSpec {
 +    Handle<JSReceiver> value;
 +  };
 +  std::vector<Intrinsic> intrinsics;
@@ -13672,6 +13677,33 @@ index 00000000..c49e79db
 +}  // namespace v8::internal::compiler
 +
 +#endif  // V8_COMPILER_TURBOLIGHT_SCALAR_H_
+diff --git a/src/compiler/turbolight-trace.h b/src/compiler/turbolight-trace.h
+new file mode 100644
+index 00000000..91747475
+--- /dev/null
++++ b/src/compiler/turbolight-trace.h
+@@ -0,0 +1,21 @@
++#ifndef V8_COMPILER_TURBOLIGHT_TRACE_H_
++#define V8_COMPILER_TURBOLIGHT_TRACE_H_
++
++#include "src/handles/handles.h"
++
++namespace v8::internal::compiler {
++
++// Only the standalone runner enables this hook. The handle belongs to the
++// current call scope and follows the target through GC. Call zero covers
++// initialization and other JS outside the timed calls (e.g. ToString).
++struct TurbolightTrace {
++  static inline thread_local TurbolightTrace* current = nullptr;
++
++  Handle<JSFunction> target;
++  int call = 0;
++  size_t deopts = 0;
++};
++
++}  // namespace v8::internal::compiler
++
++#endif  // V8_COMPILER_TURBOLIGHT_TRACE_H_
 diff --git a/src/compiler/turboshaft/branch-elimination-reducer.h b/src/compiler/turboshaft/branch-elimination-reducer.h
 index 5e3dfcfe..08e5a2b1 100644
 --- a/src/compiler/turboshaft/branch-elimination-reducer.h
@@ -14736,7 +14768,7 @@ index 468ece55..bccc4208 100644
  
  void SetBacktrackAndExperimentalFallback(
 diff --git a/src/runtime/runtime-compiler.cc b/src/runtime/runtime-compiler.cc
-index 708d966f..07afd0c9 100644
+index 708d966f..25082383 100644
 --- a/src/runtime/runtime-compiler.cc
 +++ b/src/runtime/runtime-compiler.cc
 @@ -10,6 +10,9 @@
@@ -14744,7 +14776,7 @@ index 708d966f..07afd0c9 100644
  #include "src/common/message-template.h"
  #include "src/deoptimizer/deoptimizer.h"
 +#ifdef TURBOLIGHT_RUNTIME
-+#include "src/compiler/turbolight-aot.h"
++#include "src/compiler/turbolight-trace.h"
 +#endif
  #include "src/execution/arguments-inl.h"
  #include "src/execution/frames-inl.h"
@@ -14816,7 +14848,7 @@ index 708d966f..07afd0c9 100644
  
    // TODO(turbofan): We currently need the native context to materialize
    // the arguments object, but only to get to its map.
-@@ -630,13 +671,47 @@ RUNTIME_FUNCTION(Runtime_NotifyDeoptimized) {
+@@ -630,13 +671,55 @@ RUNTIME_FUNCTION(Runtime_NotifyDeoptimized) {
    deoptimizer->ProcessDeoptReason(deopt_reason);
    const BytecodeOffset deopt_exit_offset =
        deoptimizer->bytecode_offset_in_outermost_frame();
@@ -14846,26 +14878,34 @@ index 708d966f..07afd0c9 100644
 +  delete deoptimizer;
 +
 +#ifdef TURBOLIGHT_RUNTIME
-+  if (compiler::TurbolightAot::trace_deopt) {
++  if (auto* trace = compiler::TurbolightTrace::current) {
 +    const bool retained =
 +        input >= 0 && !coordinated &&
 +        !optimized_code->marked_for_deoptimization() &&
 +        function->code(isolate).SafeEquals(*optimized_code);
++    const bool entry = !trace->target.is_null() && *trace->target == *function;
++    if (trace->call) ++trace->deopts;
++    auto name = function->shared()->DebugNameCStr();
++    // Keep diagnostic names on one line. They are not function identities.
++    for (char* p = name.get(); *p; ++p) {
++      if (*p == '\n' || *p == '\r') *p = ' ';
++    }
 +    PrintF(stderr, "deopt=%s function=%s exit=%d input=%d reason=\"%s\" "
-+           "resume=%s offset=%d recovery=%s\n",
-+           Deoptimizer::MessageFor(deopt_kind),
-+           function->shared()->DebugNameCStr().get(), deopt_info.deopt_id, input,
++           "resume=%s offset=%d recovery=%s call=%d owner=%s\n",
++           Deoptimizer::MessageFor(deopt_kind), name.get(), deopt_info.deopt_id,
++           input,
 +           DeoptimizeReasonToString(deopt_reason),
 +           top_frame->is_interpreted() ? "ignition" : "continuation",
 +           deopt_exit_offset.ToInt(),
-+           coordinated ? "coordinated" : retained ? "invocation" : "v8");
++           coordinated ? "coordinated" : retained ? "invocation" : "v8",
++           trace->call, !trace->call ? "outside" : entry ? "entry" : "helper");
 +  }
 +#endif
 +
    if (deopt_kind == DeoptimizeKind::kLazy) {
      DCHECK_EQ(code_validity, Deoptimizer::CodeValidity::kUnaffected);
      return ReadOnlyRoots(isolate).undefined_value();
-@@ -710,7 +785,7 @@ RUNTIME_FUNCTION(Runtime_NotifyDeoptimized) {
+@@ -710,7 +793,7 @@ RUNTIME_FUNCTION(Runtime_NotifyDeoptimized) {
    // still worth jumping to the OSR'd code on the next run. The reduced cost of
    // the loop should pay for the deoptimization costs.
  

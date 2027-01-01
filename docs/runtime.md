@@ -39,9 +39,10 @@ In the frozen profile, `kIntrinsics` in `turbolight-format.h` identifies
 data properties. The graph builder can fold a global load followed by a
 known property read. A local parameter named `Math` gives no such proof.
 The loader resolves remaining references by stable table index in the
-destination realm. The table also names the internal array iterator
-prototype. Treating that internal name as a global binding is a
-[known correctness issue](../ONGOING.md#frozen-global-lookup).
+destination realm. Only entries marked `kGlobal` can replace a global
+load. Table entry 53 resolves the array iterator prototype from the
+native context. Its label `ArrayIteratorPrototype` has no special meaning
+in JavaScript. An unbound read throws `ReferenceError` in both profiles.
 
 For `Math.sqrt`, `abs`, `ceil`, `floor`, `round` and `trunc` with at least
 one argument, the builder emits a Number guard and a TurboFan numeric

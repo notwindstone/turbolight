@@ -1,5 +1,6 @@
-"""Integration tests with the real pinned Ninja and a small, isolated GN-style graph."""
+"""Integration tests for the incremental build and exported V8 patch."""
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -10,6 +11,54 @@ import unittest
 
 from build import NINJA
 from build_runtime import templates
+
+
+class V8Patch(unittest.TestCase):
+    def test_round_trip(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            script = root / "scripts/export_v8_patch.sh"
+            script.parent.mkdir()
+            shutil.copy(Path(__file__).with_name(script.name), script)
+            (root / "patches").mkdir()
+            checkout = root / "v8"
+            src = checkout / "src/compiler"
+            src.mkdir(parents=True)
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=checkout, text=True).strip()
+
+            def export(*args, fails=False):
+                result = subprocess.run(["bash", script, *args], cwd=root, text=True,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                self.assertEqual(result.returncode == 0, not fails, result.stdout)
+                return result.stdout
+
+            git("init", "-q")
+            (checkout / "BUILD.gn").touch()
+            source = src / "existing.cc"
+            source.write_text("original\n")
+            git("add", ".")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "pin")
+            pin = git("rev-parse", "HEAD")
+            (root / "v8-pin.json").write_text(json.dumps({"commit": pin}))
+            source.write_text("staged\n")
+            git("add", ".")
+            source.write_text("built\n")
+            (src / "turbolight-test.cc").write_text("new\n")
+            (src / "turbolight-test.h").write_text("header\n")
+            export()
+            self.assertIn(pin, export("--check"))
+            patch = root / "patches/v8.patch"
+            saved = patch.read_bytes()
+            source.write_text("changed again\n")
+            export("--check", fails=True)
+            source.write_text("built\n")
+            (src / "uncovered.cc").touch()
+            for args in [(), ("--check",)]:
+                self.assertIn("uncovered.cc", export(*args, fails=True))
+            self.assertEqual(patch.read_bytes(), saved)
+            self.assertEqual(git("show", ":src/compiler/existing.cc"), "staged")
 
 
 class IncrementalBuild(unittest.TestCase):
