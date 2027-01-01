@@ -18,7 +18,9 @@ of calls to one helper or to distinct helpers. It checks emitted output
 against Node and Bun, verifies the requested native entries and checks
 the runner's inline count. Use an ordinary [paired scaling run](../benchmarks/optimization/README.md#binding-and-image-loading)
 for end-to-end performance. Profiling enables extra TypeScript requests,
-clock reads and file writes.
+clock reads and file writes. Diagnostics, explanations and hint tracing
+also disable [parallel native emission](frontend.md#parallel-native-emission).
+Use `--jobs 1` on an ordinary build to isolate tracing overhead.
 
 ## Reading version 1
 

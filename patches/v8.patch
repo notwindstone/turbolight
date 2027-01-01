@@ -14233,7 +14233,7 @@ index 46c65677..07500d9f 100644
  #endif
  
 diff --git a/src/d8/d8.cc b/src/d8/d8.cc
-index 330a6381..dec6a25d 100644
+index 330a6381..e64847c5 100644
 --- a/src/d8/d8.cc
 +++ b/src/d8/d8.cc
 @@ -59,6 +59,14 @@
@@ -14275,11 +14275,36 @@ index 330a6381..dec6a25d 100644
    }
  
    Local<Module> GetModule(
-@@ -5168,6 +5182,400 @@ Local<FunctionTemplate> Shell::CreateNodeTemplates(
+@@ -5168,6 +5182,438 @@ Local<FunctionTemplate> Shell::CreateNodeTemplates(
    return div_element;
  }
  
 +namespace {
++
++// Each worker links the same unevaluated program. Assign whole modules
++// (graph) or individual bodies (standalone) to disjoint output writers.
++// Copy the selection before reading any caller-supplied array elements.
++class TurbolightSelection {
++ public:
++  bool Read(Isolate* isolate, Local<Value> input, uint32_t count) {
++    if (input->IsString() && input.As<String>()->Length() == static_cast<int>(count)) {
++      String::Utf8Value bytes(isolate, input);
++      if (*bytes && bytes.length() == count) {
++        mask_.assign(*bytes, count);
++        if (mask_.find_first_not_of("01") == std::string::npos) return true;
++      }
++    }
++    isolate->ThrowError("Invalid Turbolight emission mask");
++    return false;
++  }
++
++  bool Includes(uint32_t index) const {
++    return mask_.empty() || (index < mask_.size() && mask_[index] == '1');
++  }
++
++ private:
++  std::string mask_;
++};
 +
 +// The deployment cache and the optimizing host use different V8 flags.
 +// Both compile exactly the same sources. Only the optimizing pass links.
@@ -14287,9 +14312,9 @@ index 330a6381..dec6a25d 100644
 +  auto* isolate = info.GetIsolate();
 +  auto* engine = reinterpret_cast<i::Isolate*>(isolate);
 +  auto context = isolate->GetCurrentContext();
-+  if ((info.Length() != 2 && info.Length() != 3) || !info[0]->IsArray() ||
++  if (info.Length() < 2 || info.Length() > 4 || !info[0]->IsArray() ||
 +      !info[1]->IsBoolean() ||
-+      (info.Length() == 3 && (!info[1]->IsTrue() || !info[2]->IsArray()))) {
++      (info.Length() >= 3 && (!info[1]->IsTrue() || !info[2]->IsArray()))) {
 +    isolate->ThrowError("Expected module sources, link flag and optional output paths");
 +    return;
 +  }
@@ -14303,7 +14328,9 @@ index 330a6381..dec6a25d 100644
 +  std::vector<TurbolightGraph::Record> records(count);
 +  TurbolightGraph graph{records, {}, {}};
 +  std::vector<std::string> paths, site_paths;
-+  if (info.Length() == 3) {
++  TurbolightSelection selection;
++  if (info.Length() == 4 && !selection.Read(isolate, info[3], count)) return;
++  if (info.Length() >= 3) {
 +    auto outputs = info[2].As<Array>();
 +    if (outputs->Length() != count) {
 +      isolate->ThrowError("Expected one output path per module");
@@ -14391,7 +14418,7 @@ index 330a6381..dec6a25d 100644
 +                     ->regular_exports()->length().value();
 +    // Emit while the entire linked program is rooted, before evaluation.
 +    auto emit = [&](i::Handle<i::JSFunction> fn, const std::string& suffix) {
-+      if (paths.empty()) return true;
++      if (paths.empty() || !selection.Includes(n)) return true;
 +      std::string error;
 +      if (bindings.EmitAotArtifact(engine, fn, paths[n] + suffix, &error,
 +                                   &graph.program)) return true;
@@ -14423,13 +14450,21 @@ index 330a6381..dec6a25d 100644
 +
 +void TurbolightCacheModule(const FunctionCallbackInfo<Value>& info) {
 +  Isolate* isolate = info.GetIsolate();
-+  const bool batch = info.Length() == 4;
-+  if (info.Length() < 1 || info.Length() > 4 || !info[0]->IsString() ||
++  const bool batch = info.Length() >= 4;
++  if (info.Length() < 1 || info.Length() > 5 || !info[0]->IsString() ||
 +      (info.Length() >= 2 && !info[1]->IsString()) ||
 +      (batch && (!info[3]->IsArray() || !info[3].As<Array>()->Length() ||
 +                 info[3].As<Array>()->Length() > 4096))) {
 +    isolate->ThrowError("Turbolight.cacheModule requires module text");
 +    return;
++  }
++  TurbolightSelection selection;
++  if (info.Length() == 5) {
++    if (!info[2]->IsFalse()) {
++      isolate->ThrowError("Cannot partition an evaluated module");
++      return;
++    }
++    if (!selection.Read(isolate, info[4], 1 + info[3].As<Array>()->Length())) return;
 +  }
 +  auto name = String::NewFromUtf8Literal(isolate, "turbolight.mjs");
 +  ScriptCompiler::Source source(
@@ -14470,7 +14505,8 @@ index 330a6381..dec6a25d 100644
 +      isolate->ThrowError(String::NewFromUtf8(isolate, error.c_str()).ToLocalChecked());
 +      return false;
 +    };
-+    if (!emit(TurbolightInitializer(engine, module), batch ? ".init" : "")) return;
++    if (selection.Includes(0) &&
++        !emit(TurbolightInitializer(engine, module), batch ? ".init" : "")) return;
 +    if (info.Length() >= 3 && info[2]->BooleanValue(isolate)) {
 +      Local<Value> evaluation;
 +      if (!module->Evaluate(isolate->GetCurrentContext()).ToLocal(&evaluation)) return;
@@ -14503,7 +14539,9 @@ index 330a6381..dec6a25d 100644
 +              key.As<String>()));
 +          return;
 +        }
-+        if (!emit(i::Cast<i::JSFunction>(recv), n ? "." + std::to_string(n) : "")) {
++        // Validate the complete export list, including cross-worker aliases.
++        if (selection.Includes(n + 1) &&
++            !emit(i::Cast<i::JSFunction>(recv), n ? "." + std::to_string(n) : "")) {
 +          return;
 +        }
 +      }
@@ -14676,7 +14714,7 @@ index 330a6381..dec6a25d 100644
  // Note: the result is cached per isolate (see GetOrCreateGlobalTemplate), so
  // it must not depend on the context or on state that changes after startup.
  Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
-@@ -5238,6 +5646,33 @@ Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
+@@ -5238,6 +5684,33 @@ Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
    }
    global_template->Set(isolate, "d8", Shell::CreateD8Template(isolate));
  
@@ -14684,10 +14722,10 @@ index 330a6381..dec6a25d 100644
 +    Local<ObjectTemplate> tl_template = ObjectTemplate::New(isolate);
 +    tl_template->Set(isolate, "compileGraph",
 +                     FunctionTemplate::New(isolate, TurbolightCompileGraph,
-+                                           {}, {}, 3));
++                                           {}, {}, 4));
 +    tl_template->Set(isolate, "cacheModule",
 +                     FunctionTemplate::New(isolate, TurbolightCacheModule,
-+                                           {}, {}, 4));
++                                           {}, {}, 5));
 +    tl_template->Set(isolate, "loadImage",
 +                     FunctionTemplate::New(isolate, TurbolightLoadImage,
 +                                           False(isolate)));
@@ -14710,7 +14748,7 @@ index 330a6381..dec6a25d 100644
    if (i::v8_flags.expose_async_hooks) {
      global_template->Set(isolate, "async_hooks",
                           Shell::CreateAsyncHookTemplate(isolate));
-@@ -7450,7 +7885,9 @@ void ReportFlagWarning(const char* format, ...) {
+@@ -7450,7 +7923,9 @@ void ReportFlagWarning(const char* format, ...) {
  }  // namespace
  
  bool Shell::SetOptions(int argc, char* argv[]) {
@@ -14720,7 +14758,7 @@ index 330a6381..dec6a25d 100644
    options.d8_path = argv[0];
    bool disallow_unsafe_flags = false;
    bool disallow_developer_only_features = false;
-@@ -7755,7 +8192,9 @@ bool Shell::SetOptions(int argc, char* argv[]) {
+@@ -7755,7 +8230,9 @@ bool Shell::SetOptions(int argc, char* argv[]) {
        "  -C        set the current working directory before executing "
        "subsequent files\n";
    using HelpOptions = i::FlagList::HelpOptions;
@@ -14730,7 +14768,7 @@ index 330a6381..dec6a25d 100644
    i::FlagList::SetFlagsFromCommandLine(&argc, argv, true,
                                         HelpOptions(HelpOptions::kExit, usage));
    i::FlagList::ResolveContradictionsWhenFuzzing();
-@@ -8839,6 +9278,11 @@ int Shell::Main(int argc, char* argv[]) {
+@@ -8839,6 +9316,11 @@ int Shell::Main(int argc, char* argv[]) {
    v8::V8::Initialize();
    if (options.snapshot_blob) {
      v8::V8::InitializeExternalStartupDataFromFile(options.snapshot_blob);

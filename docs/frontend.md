@@ -128,6 +128,29 @@ decodes the mode into `TurbolightCallMode`. After discarding ambiguous
 operations the binder splits callback name lists once per verified bytecode
 body. Only an emission can resolve these names to live functions.
 
+## Parallel native emission
+
+`--jobs 1` through `--jobs 4` set an upper bound on native isolates.
+The default is the available CPU count capped at four. For a standalone
+module with at least 255 selected entries the compiler can split the
+initializer and functions between isolates. Graphs with at least 128
+modules split at module boundaries. The [partitioner](../compiler/parallel.ts)
+uses the number of sites and calls to estimate work. A dominant caller
+can reduce the number of workers. The thresholds amortize parsing and
+linking, which each isolate performs independently.
+
+All isolates use the same input files and link before evaluation. A binary
+mask selects the output files owned by each isolate. The host validates
+the entire standalone export list even for a partial write, so duplicate
+closure aliases still fail. Only the main isolate writes the graph manifest,
+after receiving a completion message from every worker. An error terminates
+the remaining workers before output cleanup. Packaging keeps the original
+entry, function, module and slot order.
+
+Factory discovery and class preparation that needs evaluation use one
+isolate. So do older hosts and builds with `--explain`, `--diagnostics`
+or hint tracing. These traces describe a single ordered compilation.
+
 ## Linked bindings
 
 The build host and installer index the linked modules in image order.

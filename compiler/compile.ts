@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { availableParallelism } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -9,6 +10,7 @@ import { at, type Unit } from "./ir.ts";
 import { encodeGraph, encodeImage } from "./image.ts";
 import { prepareSites, encodeSites } from "./sites.ts";
 import { cacheFlags, nativeFlags } from "./flags.ts";
+import { entryAssignment, graphAssignment, parallelDriver } from "./parallel.ts";
 import { Diagnostics, measure } from "./diagnostics.ts";
 
 export interface CliOptions {
@@ -28,11 +30,12 @@ export interface CliOptions {
   privateBuffers: boolean;
   keepZeroing: boolean;
   fieldPruning: boolean;
+  jobs: number;
   host: string;
 }
 
 const USAGE =
-  "Usage: compile.mjs [--host <path>] [--no-field-pruning] [--compat|--frozen-intrinsics] [--explain] [--diagnostics] [--private-buffers|--no-private-buffers] [--keep-buffer-zeroing] [--no-inline] [--no-scalar-calls] [--unboxed-calls|--no-unboxed-calls] <input.ts> <exported factory|--module> <entry[,helper...]> <JSON argument array> <new directory>";
+  "Usage: compile.mjs [--jobs 1-4] [--host <path>] [--no-field-pruning] [--compat|--frozen-intrinsics] [--explain] [--diagnostics] [--private-buffers|--no-private-buffers] [--keep-buffer-zeroing] [--no-inline] [--no-scalar-calls] [--unboxed-calls|--no-unboxed-calls] <input.ts> <exported factory|--module> <entry[,helper...]> <JSON argument array> <new directory>";
 
 const DEFAULT_HOST = fileURLToPath(new URL("../v8/out/x64.release/runtime/tlcompile", import.meta.url));
 
@@ -42,6 +45,7 @@ export function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv = proce
     strict: true,
     allowPositionals: true,
     options: {
+      jobs: { type: "string" },
       host: { type: "string" },
       module: { type: "boolean", default: false },
       compat: { type: "boolean", default: false },
@@ -58,6 +62,7 @@ export function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv = proce
       "no-unboxed-calls": { type: "boolean", default: false },
     },
   });
+  if (values.jobs !== undefined && !/^[1-4]$/.test(values.jobs)) throw new Error("Expected --jobs 1 through 4");
   const frozen = !values.compat;
   if (values["private-buffers"] && values["no-private-buffers"]) {
     throw new Error("Conflicting private buffer options");
@@ -92,6 +97,7 @@ export function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv = proce
   if (direct && args.length) throw new Error("Module mode requires []");
   const unboxed = values["unboxed-calls"] || (values["no-inline"] && !values["no-unboxed-calls"]);
   const host = values.host ?? env.TURBOLIGHT_COMPILE_HOST ?? DEFAULT_HOST;
+  const traceHints = env.TURBOLIGHT_TRACE_HINTS && !env.TURBOLIGHT_TRACE_HINTS.startsWith("0");
   return {
     input,
     factory,
@@ -109,6 +115,8 @@ export function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv = proce
     unboxed,
     closedCalls: direct && !values["no-scalar-calls"] && !values["no-unboxed-calls"],
     fieldPruning: !values["no-field-pruning"],
+    // The diagnostics protocol describes a single ordered binding session.
+    jobs: values.diagnostics || values.explain || traceHints ? 1 : Number(values.jobs ?? Math.min(4, availableParallelism())),
     host,
   };
 }
@@ -150,15 +158,17 @@ function runHost(config: CliOptions, report: Diagnostics | undefined,
 // Run in the compiler host. Never evaluate an application module here.
 // Export slots include only local declarations, so aliases and re-exports
 // cannot cause duplicate installations or early reads of lexical bindings.
-const graphDriver = `
-  const [manifest, link, requested] = globalThis.arguments;
+const graphDriver = parallelDriver + `
+  const [manifest, link, requested, assignment] = globalThis.arguments;
   const paths = JSON.parse(read(manifest));
-  const sources = paths.map(([name, path]) => [name, read(path)]);
+  const sources = () => paths.map(([name, path]) => [name, read(path)]);
   // M1 hosts only link. Keep them usable for --previous-host comparisons.
   const emitGraph = Turbolight.compileGraph.length >= 3;
-  const result = emitGraph && link === "1"
-    ? Turbolight.compileGraph(sources, true, paths.map(([, path]) => path))
-    : Turbolight.compileGraph(sources, link === "1");
+  const result = assignment && Turbolight.compileGraph.length >= 4
+    ? emitParallel(assignment, {manifest})
+    : emitGraph && link === "1"
+      ? Turbolight.compileGraph(sources(), true, paths.map(([, path]) => path))
+      : Turbolight.compileGraph(sources(), link === "1");
   if (link === "0") {
     result.forEach((cache, i) => writeFile(paths[i][1] + ".cache", cache));
   } else {
@@ -215,6 +225,7 @@ function buildGraph(config: CliOptions, units: Unit[], dir: string, report?: Dia
   for (const link of [false, true]) {
     runHost(config, report, link ? "nativeProcess" : "cacheProcess", [
       "-e", graphDriver, "--", manifest, link ? "1" : "0", JSON.stringify(config.names),
+      link ? graphAssignment(units, config.jobs) : "",
     ]);
   }
   return measure(report, "package", () => {
@@ -264,12 +275,16 @@ function buildSingle(config: CliOptions, unit: Unit, dir: string, report?: Diagn
     "-e", "writeFile(arguments[1], Turbolight.cacheModule(read(arguments[0])));",
     "--", script, cache,
   ]);
+  const evaluate = direct && ir.classes?.length && canPrepareClasses(unit);
+  const assignment = direct && !evaluate ? entryAssignment(ir, names, config.jobs) : "";
   runHost(config, report, "nativeProcess", [
-    ...(direct ? [] : ["--module", path.join(dir, "load.mjs")]), "-e", `
-      const [source, factory, names, args, output, evalModule] = globalThis.arguments;
+    ...(direct ? [] : ["--module", path.join(dir, "load.mjs")]), "-e", (assignment ? parallelDriver : "") + `
+      const [source, factory, names, args, output, evalModule, assignment] = globalThis.arguments;
       if (factory && !Object.hasOwn(app, factory)) throw new Error("Missing factory export");
       const entries = JSON.parse(names);
-      if (factory === "" && Turbolight.cacheModule.length >= 4) {
+      if (assignment && Turbolight.cacheModule.length >= 5) {
+        emitParallel(assignment, {source, output, names: entries});
+      } else if (factory === "" && Turbolight.cacheModule.length >= 4) {
         Turbolight.cacheModule(read(source), output, evalModule === "1", entries);
       } else {
         // Factory closures and saved hosts without batch emission.
@@ -286,7 +301,7 @@ function buildSingle(config: CliOptions, unit: Unit, dir: string, report?: Diagn
         }
       }
     `, "--", script, direct ? "" : factory, JSON.stringify(names), json, native,
-       direct && ir.classes?.length && canPrepareClasses(unit) ? "1" : "0",
+       evaluate ? "1" : "0", assignment,
   ], bindings);
   measure(report, "package", () => {
     fs.writeFileSync(path.join(dir, "app.tli"), encodeImage({
