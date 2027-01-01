@@ -103,22 +103,33 @@ const options = {
   newLine: ts.NewLineKind.LF,
 };
 
-function createProgram(api: ts.API, file: string, settings: ts.RawCompilerOptions, report?: Diagnostics) {
-  return measure(report, "program", () => {
-    if (!/\.m?ts$/.test(file)) return api.createProgram([file], settings);
-    const program = api.createProgram([file], { ...settings, skipDefaultLibCheck: true });
-    if (isolatedLibrary(api, program)) return program;
-    program.dispose();
-    return api.createProgram([file], settings);
-  });
+function checkedProgram(api: ts.API, file: string, settings: ts.RawCompilerOptions, report?: Diagnostics) {
+  function createIsolated(lib?: string[]) {
+    return measure(report, "program", () => {
+      const program = api.createProgram([file], { ...settings, skipDefaultLibCheck: true, lib });
+      if (isolatedLibrary(api, program, !!lib)) return program;
+      program.dispose();
+      return undefined;
+    });
+  }
+  if (/\.m?ts$/.test(file)) {
+    const core = createIsolated(["lib.es2023.d.ts", "lib.scripthost.d.ts"]);
+    if (core) {
+      if (!measure(report, "check", () => diagnostics(core)).length) return core;
+      // Include suggestions from the full global scope on errors.
+      core.dispose();
+    }
+    const full = createIsolated();
+    if (full) return checkProgram(full, report);
+  }
+  return checkProgram(measure(report, "program", () => api.createProgram([file], settings)), report);
 }
 
 export function compileUnit(input: string, report?: Diagnostics): Unit {
   const api = ts.openAPI(report);
   try {
     const file = path.resolve(input);
-    const program = createProgram(api, file, options, report);
-    measure(report, "check", () => checkProgram(program));
+    const program = checkedProgram(api, file, options, report);
     const unit = emitModule(program, file, report);
     using parsed = api.createSourceFile("module.mjs", unit.javascript);
     checkRuntimeImports(parsed.sourceFile, file);
@@ -131,13 +142,18 @@ export function compileUnit(input: string, report?: Diagnostics): Unit {
   }
 }
 
-function checkProgram(program: ts.Program) {
-  const diagnostics = ts.sortAndDeduplicateDiagnostics([
+function diagnostics(program: ts.Program) {
+  return ts.sortAndDeduplicateDiagnostics([
     ...program.getConfigFileParsingDiagnostics(), ...program.getProgramDiagnostics(),
     ...program.getGlobalDiagnostics(), ...program.getSyntacticDiagnostics(),
     ...program.getBindDiagnostics(), ...program.getSemanticDiagnostics(),
   ]);
-  if (diagnostics.length) throw new Error(ts.formatDiagnostics(diagnostics, program));
+}
+
+function checkProgram(program: ts.Program, report?: Diagnostics) {
+  const errors = measure(report, "check", () => diagnostics(program));
+  if (errors.length) throw new Error(ts.formatDiagnostics(errors, program));
+  return program;
 }
 
 class ProgramAnalysis {
@@ -756,7 +772,7 @@ export function compileProgram(input: string, report?: Diagnostics) {
   const api = ts.openAPI(report);
   try {
     const entry = fs.realpathSync(input);
-    const program = createProgram(api, entry, {
+    const program = checkedProgram(api, entry, {
       ...options, moduleResolution: ts.ModuleResolutionKind.Bundler,
       // Even side-effect-only files get their own lexical environment.
       moduleDetection: ts.ModuleDetectionKind.Force,
@@ -764,7 +780,6 @@ export function compileProgram(input: string, report?: Diagnostics) {
       // In-memory emit must not collide with JavaScript inputs.
       rootDir: path.parse(entry).root, outDir: path.resolve(path.dirname(entry), ".turbolight-emit"),
     }, report);
-    measure(report, "check", () => checkProgram(program));
     const files = [entry];
     const ids = new Map([[entry, 0]]);
     const modules: Unit[] = [];

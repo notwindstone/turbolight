@@ -26,6 +26,22 @@ global augmentations. Scripts, JavaScript, project declaration files,
 other library sets and potential global changes use full checks. This
 keeps diagnostics whose source location is inside the standard library.
 
+For isolated modules the first program starts with ES2023 and ScriptHost.
+ScriptHost augments `Date`. The browser files in the full library
+declare 2,071 global names, of which only `ImportMeta` also occurs in the
+base declarations. A [test](../compiler/frontend.test.mjs) checks the
+index against every top-level declaration in the pinned library AST.
+The digest covers all the files, including the omitted declarations.
+
+The compiler walks the decoded project trees, including type-only imports,
+before accepting that smaller scope. An identifier matching a browser
+global, a reference to `globalThis` or a meta property such as `import.meta`
+requests the full library. Property access names such as the `length` in
+`xs.length` do not resolve in global scope. A shadowing local declaration
+can trigger an unnecessary retry. Any failed isolation check or diagnostic
+also retries with the full scope, preserving spelling suggestions and
+errors involving browser types. No program survives the invocation.
+
 Direct mode follows only static requests that survive
 JavaScript emission. It uses TypeScript bundler resolution with JavaScript
 enabled, including extensionless paths, directory indices and TypeScript
@@ -62,10 +78,10 @@ still runs on every input. See [phase measurements](diagnostics.md).
 
 The frontend checks library provenance from the
 declaration's file metadata, avoiding a transfer of the entire library
-syntax tree. After rewriting imports, one additional parser handles all
-generated JavaScript for [site binding](../compiler/sites.ts). Each temporary
-source file is released before parsing the next one. The parser closes
-before either V8 process starts. Source positions remain UTF-16 offsets.
+syntax tree. Parsing emitted JavaScript for [site binding](../compiler/sites.ts)
+uses the same API session. Each temporary source file releases its server
+lease after decoding. The session closes before either V8 process starts.
+Source positions remain UTF-16 offsets.
 
 `--module` accepts `.js` and `.mjs` through `allowJs`.
 The checker can infer predictions without annotations. Both frontend modes

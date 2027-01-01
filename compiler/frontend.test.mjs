@@ -481,3 +481,64 @@ test("global augmentation keeps diagnostics originating in library files", t => 
   // The conflicting name lives on a DOM subtype. This input alone has no error.
   assert.throws(() => compileUnit(file), /lib\.dom\.d\.ts.*TS2430/);
 });
+
+test("browser declarations share only ImportMeta with the base library", async t => {
+  const ts = await import("./typescript.ts");
+  const { browserFiles, browserNames, isolatedLibrary } = await import("./standard-library.ts");
+  const file = source(t, "export function run(x: string) { return x.length + 1; }");
+  const api = ts.openAPI();
+  t.after(() => api.close());
+  const settings = { target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.ESNext, strict: true, types: [] };
+  const full = api.createProgram([file], settings);
+  const base = api.createProgram([file], { ...settings, lib: ["lib.es2023.d.ts", "lib.scripthost.d.ts"] });
+  assert.ok(isolatedLibrary(api, base, true));
+  assert.deepEqual(base.getSemanticDiagnostics(), []);
+  const core = new Set();
+  const browser = new Set();
+  const indexed = new Set();
+  for (const pathName of full.getSourceFileNames()) {
+    if (pathName === file) continue;
+    const sourceFile = full.getSourceFile(pathName);
+    const names = browserFiles.includes(path.basename(pathName)) ? browser : core;
+    if (names === browser) {
+      for (const name of browserNames(sourceFile.text)) indexed.add(name);
+    }
+    for (const stmt of sourceFile.statements) {
+      const declarations = ts.isVariableStatement(stmt) ? stmt.declarationList.declarations : [stmt];
+      for (const decl of declarations) {
+        assert.ok(ts.isIdentifier(decl.name));
+        names.add(decl.name.text);
+      }
+    }
+  }
+  assert.deepEqual(indexed, browser);
+  assert.deepEqual([...core].filter(name => browser.has(name)), ["ImportMeta"]);
+});
+
+test("ambient lookups select the full library even when omission would succeed", async t => {
+  const ts = await import("./typescript.ts");
+  const { isolatedLibrary } = await import("./standard-library.ts");
+  const api = ts.openAPI();
+  t.after(() => api.close());
+  for (const expression of ["globalThis", "import.meta", "typeof docu\\u006dent", "typeof importScripts"]) {
+    const file = source(t, `export function run() { return ${expression}; }`);
+    const program = api.createProgram([file], {
+      target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.ESNext, strict: true, types: [],
+      lib: ["lib.es2023.d.ts", "lib.scripthost.d.ts"], skipDefaultLibCheck: true,
+    });
+    assert.equal(isolatedLibrary(api, program, true), false, expression);
+  }
+  const input = source(t, `
+    type HasBrowser = "document" extends keyof typeof globalThis ? true : false;
+    export const missing: HasBrowser = false;`);
+  assert.throws(() => compileUnit(input), /TS2322/);
+  const suppressed = source(t, "// @ts-expect-error\nexport const page = document;");
+  assert.throws(() => compileUnit(suppressed), /TS2578/);
+  const meta = source(t, "export const url: string = import.meta.url;");
+  assert.match(compileUnit(meta).javascript, /import\.meta\.url/);
+});
+
+test("an invalid deep expression still reports the type error before analysis", t => {
+  const input = source(t, 'export const n: number = ""' + "+1".repeat(5000) + ";");
+  assert.throws(() => compileUnit(input), /TS2322/);
+});

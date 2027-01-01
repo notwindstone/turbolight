@@ -39,7 +39,8 @@ one call can include hundreds of items. A phase with no work can be absent.
 | `package` | Reading native sections and encoding the application image |
 
 The nested phases `program`, `check`, `emit`, `symbols`, `types` and
-`typeNames` are already included in `frontend`. The last three cover the
+`typeNames` are already included in `frontend`. The first two include any
+retries with the [full library](frontend.md#program-identity). The last three cover the
 [module query adapter](../compiler/typescript.ts). Other checker requests
 such as structural layout analysis also contribute to the TypeScript API
 totals. `typescript` reports the main API session's request count,

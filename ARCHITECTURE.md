@@ -27,8 +27,9 @@ Runtime          tlrun → validate → restore realm → link → install
                                     V8 builtins, heap and GC
 ```
 
-1. **Check and emit.** The [frontend](compiler/frontend.ts) uses one
-   TypeScript program to emit strict JavaScript, source maps and predictions.
+1. **Check and emit.** The [frontend](compiler/frontend.ts) selects the
+   [standard library](docs/frontend.md#program-identity), checks the project
+   and uses the same checked program for JavaScript, source maps and predictions.
    The [driver](compiler/compile.ts) passes each module's temporary site table
    to `tlcompile`. The driver also obtains an eager bytecode cache in a
    separate process with [deployment flags](compiler/flags.ts). The host
@@ -36,7 +37,9 @@ Runtime          tlrun → validate → restore realm → link → install
 2. **Bind.** V8 links module cells. The host checks each prediction against
    the actual function and Ignition instruction. A [binding session](docs/frontend.md#linked-bindings)
    shares verified offsets, feedback slots, literal layouts and module loads
-   across the native bodies of one module build. Once candidates are
+   across the native bodies emitted by one isolate. Large unevaluated
+   programs can use [several isolates](docs/frontend.md#parallel-native-emission)
+   with disjoint outputs. Once candidates are
    finalized, graph passes can look up declarations by function identity or
    by referring script and signed load. Ambiguous sites keep
    ordinary JavaScript behavior.
