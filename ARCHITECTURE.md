@@ -32,12 +32,15 @@ Runtime          tlrun → validate → restore realm → link → install
    The [driver](compiler/compile.ts) passes each module's temporary site table
    to `tlcompile`. The driver also obtains an eager bytecode cache in a
    separate process with deployment flags.
-2. **Bind.** V8 links module cells. The host checks a prediction against the
-   actual function and Ignition instruction. Bytecode supplies evaluation
-   order, handlers, registers and resume positions. Ambiguous sites keep
+2. **Bind.** V8 links module cells. The host checks each prediction against
+   the actual function and Ignition instruction. A [binding session](docs/frontend.md#linked-bindings)
+   shares verified offsets, feedback slots, literal layouts and module loads
+   across the native bodies of one module build. Ambiguous sites keep
    ordinary JavaScript behavior.
 3. **Optimize.** TurboFan builds a graph with control, effects and frame
-   states. The host can specialize linked calls, fields and arithmetic.
+   states. Each emission owns its handles, guards, field demand and private
+   calling conventions. Two callers can use different subsets of a helper's
+   result. The host can specialize linked calls, fields and arithmetic.
    Turboshaft can prove loop bounds, generate alternative loops and pack
    independent operations into SIMD instructions. V8 emits x64 code.
 4. **Package.** The [image writer](compiler/image.ts) combines source,

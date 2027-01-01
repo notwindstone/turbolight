@@ -87,6 +87,41 @@ groups individual timings in milliseconds by compiler under `trees_ms`
 and `scaling_ms`. For example, `scaling_ms["Go"]["128"]` contains all
 Go build times for 128 helpers.
 
+### Binding and image loading
+
+[scaling.py](scaling.py) measures cold and warm builds, then reads
+`load_us` from fresh runner processes. Run it on an idle machine.
+To compare two complete versions, retain the baseline frontend directory
+with its dependencies and the matching host and deployment files.
+
+```sh
+python3 benchmarks/optimization/scaling.py \
+  --previous-driver /path/to/saved/compiler/compile.mjs \
+  --previous-host /path/to/saved/tlcompile \
+  --previous-runner /path/to/saved/dist/tlrun \
+  --rounds 3 --loads 3 --helpers 0,32,128,512,1024 \
+  --modules 16,64,128 --padding 0,16,64 --fixed-helpers 256 \
+  --json /tmp/scaling.json
+```
+
+Omit all three previous paths to measure the current build alone. Omit
+only `--previous-driver` to compare hosts with the same frontend.
+The script checks the emitted JavaScript across builds, runs it in Node
+and Bun, and checks each image result. A separate `--explain` pass counts
+binding work. All runs disable inlining so the set of direct edges is known.
+
+| Case | Variable | Held constant |
+| --- | --- | --- |
+| `single` | Helpers and calls in one growing entry | Work per helper |
+| `exports` | Number of native helpers selected | Source with the largest requested helper count and a constant entry |
+| `chain`, `star` | Number of modules | One export per module and one edge per additional module |
+| `padding` | Trailing comment length in KiB | Native selection and function bodies |
+
+Use `--cases chain star` to select a subset. The JSON includes individual
+observations, peaks, medians, ranges, cost per unit and marginal costs.
+The adjacent SVG plots the times. See the [review measurements](SCALING.md)
+for timing boundaries and interpretation.
+
 ## Workloads
 
 | TypeScript | Go | What the test measures |
@@ -107,6 +142,18 @@ Go build times for 128 helpers.
 | [trees](../trees/fixture.ts) | [Go](../trees/fixture.go) | The program builds a binary tree and sums its values. |
 | [maps](../maps/fixture.ts) | [Go](../maps/fixture.go) | The program inserts integer keys and reads them in reverse order. Go reserves space for the keys. |
 | [matrix](../matrix/fixture.ts) | [Go](../matrix/fixture.go) | The program multiplies two square matrices and sums the result. |
+
+### Inventory
+
+Run `python3 benchmarks/optimization/run.py inventory --rounds 5` for an
+additional mixed workload. The [entry](../inventory/fixture.ts) dispatches
+orders for 1,024 items through [order handling](../inventory/orders.ts)
+and [pricing](../inventory/pricing.ts). A deterministic sequence mixes
+sales, refunds, restocking, insufficient stock and rare damage reports.
+Net revenue in cents plus a weighted sum of final stock checks both billing
+and inventory updates. [Go](../inventory/fixture.go) uses the same stream.
+The first call processes 32,768 requests, steady calls process 262,144,
+and the allocation probe uses 1,024. The default suite remains at 16 workloads.
 
 ## Configurations
 
@@ -167,7 +214,11 @@ affected short calls](OBSERVABILITY.md#returning-to-numeric-inputs).
 
 The sequences cover numeric hits, a hit and an isolated string miss followed
 by 1,024 hits, alternating inputs, sustained misses and 64 consecutive misses
-followed by 1,024 hits. Steady times exclude the first 64 calls. The driver
+followed by 1,024 hits. Multiplication also alternates the failing formal
+on every call. The loop repeats the string argument after a burst but
+uses zero iterations, so it never consumes that argument. The trace checks
+which input failed and requires native execution when the operand is unused.
+Steady times exclude the first 64 calls. The driver
 also reports the first hit after the burst separately. Times are in
 nanoseconds except for image loading (µs) and a separate one-call process
 (ms). The JSON includes each round, entry and helper exit counts from

@@ -11,6 +11,14 @@ The runner drains V8 microtasks for Promise results before printing the
 fulfilled value or reporting rejection. A still-pending Promise is an error.
 There is no host event loop, timer service or module resolver.
 
+After each successful call the runner converts the result to a string and
+writes its UTF-8 bytes to stdout followed by one newline. Embedded NULs
+and line breaks are preserved. Applications that need one physical line
+per call can return `JSON.stringify(value)`. An uncaught exception,
+including a throw during conversion, stops later calls and goes to stderr.
+The runner checks stdout for write errors and flushes it once at the end
+of the batch. A failed write or flush gives an unsuccessful exit status.
+
 ## Intrinsics profiles
 
 **Frozen** is the default for new builds. A dedicated V8 snapshot generator
@@ -163,6 +171,11 @@ The aim is to touch fewer executable pages before the first result.
 The order file is a Ninja input to the `tlrun` link only. The compiler host,
 snapshot generators and application images keep their existing layouts.
 Normal builds need neither profiling access nor additional deployment files.
+
+The [January layout comparison](../benchmarks/optimization/SCALING.md#startup-layout)
+tested an updated order against the saved runner, the unordered build
+and a fresh profile. Check symbol names even after a local signature
+change. A successful link can silently omit stale entries.
 
 See [checking the startup profile](../DEVELOPMENT.md#startup-code-layout)
 for the unordered control and the profile refresh procedure.

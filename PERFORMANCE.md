@@ -207,6 +207,12 @@ iterations. For both timed sizes the second argument is `0.01`.
 
 ## Compilation and loading
 
+The [January 2027 comparison](benchmarks/optimization/SCALING.md) covers
+shared bytecode binding, parser reuse and function-range source checks.
+It separates growing a caller from selecting more native bodies and
+includes the mixed inventory workload. The December results below remain
+the historical baseline for their respective builds.
+
 The separate [recovery build experiment](benchmarks/optimization/INVOCATION.md#build-scaling)
 disabled inlining and varied the number of generated helpers. Going from
 128 to 512 helpers in one module raised median cold build time from

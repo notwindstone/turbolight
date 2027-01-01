@@ -8,6 +8,7 @@ import { canPrepareClasses, compileProgram, compileUnit, reachableExports } from
 import { at, type Unit } from "./ir.ts";
 import { encodeGraph, encodeImage } from "./image.ts";
 import { prepareSites, encodeSites } from "./sites.ts";
+import { API } from "./typescript.ts";
 
 export interface CliOptions {
   input: string;
@@ -153,19 +154,21 @@ const graphDriver = `
   }
 `;
 
-function moduleSites(unit: Unit, config: CliOptions) {
+function moduleSites(unit: Unit, config: CliOptions, parser?: API) {
   return prepareSites(unit, config.direct && config.scalarCalls ? {
     mode: config.unboxed ? "unboxed" : config.inline ? "inline" : "tagged",
     prune: config.fieldPruning,
-  } : undefined);
+  } : undefined, parser);
 }
 
-function buildGraph(config: CliOptions, units: Unit[], dir: string, env: NodeJS.ProcessEnv) {
-  const manifest = path.join(dir, "graph.json");
-  const paths = units.map(unit => {
+function writeGraphInputs(config: CliOptions, units: Unit[], dir: string) {
+  // One native TypeScript parser for the rewritten JS. Close it before
+  // starting the V8 host, including when preparing a module fails.
+  using parser = new API();
+  return units.map(unit => {
     const name = unit.sourceMap.file;
     const script = path.join(dir, name);
-    const { sites, calls } = moduleSites(unit, config);
+    const { sites, calls } = moduleSites(unit, config, parser);
     fs.writeFileSync(script, unit.javascript);
     fs.writeFileSync(script + ".map", JSON.stringify(unit.sourceMap));
     fs.writeFileSync(script + ".sites", encodeSites(unit.javascript, sites, calls));
@@ -173,6 +176,11 @@ function buildGraph(config: CliOptions, units: Unit[], dir: string, env: NodeJS.
       JSON.stringify({ ...unit.ir, frozenIntrinsics: config.frozen, generatedSites: sites, callHints: calls }, null, 2));
     return [name, script] as const;
   });
+}
+
+function buildGraph(config: CliOptions, units: Unit[], dir: string, env: NodeJS.ProcessEnv) {
+  const manifest = path.join(dir, "graph.json");
+  const paths = writeGraphInputs(config, units, dir);
   fs.writeFileSync(manifest, JSON.stringify(paths));
   for (const link of [false, true]) {
     const flags = link ? [...nativeFlags, ...(config.inline ? [] : ["--no-turbo-inlining"])] : cacheFlags;
@@ -256,16 +264,22 @@ export function buildImage(config: CliOptions) {
       ...(direct ? [] : ["--module", path.join(dir, "load.mjs")]), "-e", `
         const [source, factory, names, args, output, evalModule] = globalThis.arguments;
         if (factory && !Object.hasOwn(app, factory)) throw new Error("Missing factory export");
-        const instance = factory === ""
-          ? Turbolight.cacheModule(read(source), output + ".init", evalModule === "1")
-          : app[factory](...JSON.parse(args));
-        const seen = new Set();
-        for (const [index, name] of JSON.parse(names).entries()) {
-          const closure = Object.getOwnPropertyDescriptor(instance, name)?.value;
-          if (typeof closure !== "function" || seen.has(closure))
-            throw new Error("Missing or duplicate closure " + name);
-          seen.add(closure);
-          Turbolight.emitAot(closure, index ? output + "." + index : output);
+        const entries = JSON.parse(names);
+        if (factory === "" && Turbolight.cacheModule.length >= 4) {
+          Turbolight.cacheModule(read(source), output, evalModule === "1", entries);
+        } else {
+          // Factory closures and saved hosts without batch emission.
+          const instance = factory === ""
+            ? Turbolight.cacheModule(read(source), output + ".init", evalModule === "1")
+            : app[factory](...JSON.parse(args));
+          const seen = new Set();
+          for (const [index, name] of entries.entries()) {
+            const closure = Object.getOwnPropertyDescriptor(instance, name)?.value;
+            if (typeof closure !== "function" || seen.has(closure))
+              throw new Error("Missing or duplicate closure " + name);
+            seen.add(closure);
+            Turbolight.emitAot(closure, index ? output + "." + index : output);
+          }
         }
       `, "--", script, direct ? "" : factory, JSON.stringify(names), json, native,
          direct && ir.classes?.length && canPrepareClasses(javascript) ? "1" : "0",

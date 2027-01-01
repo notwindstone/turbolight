@@ -69,6 +69,7 @@ const edgePairs = numericEdges.flatMap((_, i) => numericEdges.map((_, j) => JSON
 
 const recurMiss = { name: "recur", ...invocation(1) };
 const importedMiss = { name: "run", ...invocation(0) };
+const quantityMiss = { name: "units", ...invocation(0) };
 
 const fixtures = [
   {
@@ -110,6 +111,51 @@ const fixtures = [
         helpers: [[importedMiss], []] },
     ],
   },
+  // A failed order counts as an attempt, but only a successful reservation
+  // can change the stock observed through a second import of the same item.
+  ...[true, false].map(inline => ({
+    name: inline ? "inventory-ledger" : "inventory-ledger-no-inline",
+    ...(inline ? { marker: "inline-root=0 caller=run " } : { flags: ["--no-inline"] }),
+    files: {
+      "catalog.ts": `export const item = { stock: 48, packSize: 4 };
+        export let attempts = 0;
+        export function units(packs: number) {
+          ++attempts;
+          return packs * item.packSize;
+        }`,
+      "orders.ts": `import { item, units } from "./catalog";
+        export function reserve(packs: number) {
+          const quantity = units(packs);
+          if (quantity > item.stock) throw "insufficient";
+          item.stock -= quantity;
+          return item;
+        }`,
+    },
+    source: `import { item, attempts } from "./catalog";
+      import { reserve } from "./orders";
+      let conversions = 0;
+      export function run(packs: number, invalid: boolean) {
+        const request = invalid ? { valueOf() {
+          ++conversions;
+          throw "invalid";
+        }} as unknown as number : packs;
+        try {
+          const reserved = reserve(request);
+          return observe("ok", reserved === item, item.stock, attempts, conversions);
+        } catch (reason) {
+          return observe("reject", reason, item.stock, attempts, conversions);
+        }
+      }`,
+    batches: [{
+      calls: ["[1,false]", "[2,false]", '["3",false]', "[1,true]", "[7,false]", "[6,false]"],
+      // An inlined miss may retire the entry. With separate bodies, both
+      // misses must hit the numeric guard in units and leave run untouched.
+      ...(inline ? { nativePrefix: 2 } : {
+        nativePrefix: 6, execution: "native",
+        helpers: [[], [], [quantityMiss], [quantityMiss], [], []],
+      }),
+    }],
+  })),
   {
     name: "invocation-numeric-inputs",
     source: `let calls = 0;

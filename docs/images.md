@@ -127,6 +127,22 @@ inlining metadata. Versions 2 and 3 store the distinct inlinee count and
 the list of call positions with literal IDs after the literal array.
 Repeated calls can refer to the same declaration.
 
+The emitter and installer check each native body's bytecode and source.
+V8 supplies a half-open range in UTF-16 code units. Both sides select
+that range first, then compute the 64-bit FNV-1a checksum of its UTF-8
+bytes, including embedded zeros. The encoder uses a fixed-size buffer
+and keeps surrogate pairs together across chunks. A module initializer
+covers its full source. Adding a comment outside a helper does not add
+work to the helper's source check.
+
+This keeps the existing native layout and ASCII checksums. Recompile
+older images that report `Source checksum mismatch` after an upgrade.
+Earlier builds applied UTF-16 positions to UTF-8 bytes, which could
+select the wrong range after non-ASCII characters. The
+[source identity tests](../compiler/source-identity.test.mjs) vary
+comments before and inside the selected function while keeping its
+bytecode unchanged.
+
 Linked bodies with inlinees or foreign candidates use version 3.
 A guard alone can require a foreign reference with zero inlinees. Each export reference stores
 the defining image module index before the zero-based export slot and

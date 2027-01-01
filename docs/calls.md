@@ -43,7 +43,7 @@ Factory mode keeps independent native calls with inlining disabled.
 
 A hoisted function is already initialized at link time. To use its identity
 as a constant, the host scans the defining script's eager bytecode once per
-graph, including the initializer and nested functions. Each module store
+linked program, including the initializer and nested functions. Each module store
 rules out the named slot. Missing bytecode or direct eval rules out the
 entire script. This proof says nothing about the purity of the body or
 coercions in its arguments. The trace distinguishes `stable-call`,
@@ -263,7 +263,8 @@ It limits register operands and copied branch state to 32,768 slots and
 budgets another 32,768 key comparisons for result demand. Exhausting the
 first budget discards the analysis. Exhausting the second keeps full
 signatures for affected producers. Demand is local to one graph. Other
-emissions can repeat binding and analysis of the same transitive callees.
+emissions reuse [verified bytecode](frontend.md#linked-bindings) and
+compute their own demand, including when a helper appears in both graphs.
 
 ## Returning fresh numeric pairs in registers
 

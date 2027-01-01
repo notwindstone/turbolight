@@ -1,43 +1,43 @@
 # Ongoing work
 
-**Recovery milestone 3.5 is verified.** The next objective is
-[recurrent misses](ROADMAP.md#recurrent-misses). The working tree includes
-the restored work from `bc636d8` on top of `c1ce8ea`, the global lookup fix
-and the [verification results](benchmarks/optimization/OBSERVABILITY.md).
-The exported V8 patch matches the built checkout at `085d36ab1dac`.
-Avoid applying it again.
+**The code review fixes are implemented.** The revised compiler shares
+[bytecode facts](docs/frontend.md#linked-bindings) across direct and
+linked module emissions. The runner checks only the selected source
+ranges and preserves all bytes in output and exceptions. The tracked
+patch matches V8 `085d36ab1dac`. Avoid applying it again.
 
 ## Verification
 
-- The [frozen profile](docs/runtime.md#intrinsics-profiles) now folds
-  only public global roots. The `iterator-prototype-lookup` differential
-  regression failed on the saved compiler. Both profiles now match Node
-  and Bun on the unbound name, local shadow and iterator results.
-- A release rebuild and unchanged rebuild, type check, eight build tests,
-  benchmark parser test, native artifact check and all 340 compiler tests
-  passed. The [multiplication probe](DEVELOPMENT.md#reading-a-trace) and
-  independent frame observer agree in both profiles. Call two resumes in
-  Ignition and the entry stays attached across all three calls.
-- All 1,610 differential cases in 131 programs agreed with Node 26.15.0 and
-  Bun 1.4.5 under both profiles at seed 73041. The four shard lists partition
-  the programs. Replaying shard 1/4 reproduced all 342 cases and exit counts.
-- The [benchmark controls](benchmarks/optimization/OBSERVABILITY.md#runtime-controls)
-  passed against the saved milestone 3 host and runner. Local logs, JSON,
-  comparisons and the pre-rebuild binaries are under `build-recovery/verify35/`.
-  Use `build-recovery/m3/` for the milestone 3 baseline.
+- Release build, unchanged rebuild, type check, eight build tests, four
+  benchmark tests, native artifact check and 349 compiler tests passed.
+  The revised startup order matches all 1,330 symbols. The host and runner
+  SHA-256 prefixes are `177413bf72d0` and `3e26ae8d0a22`.
+- At seed 73041, 1,622 differential cases in 133 programs agreed across
+  Node 26.15.0, Bun 1.4.5 and both profiles. The inventory ledger checks
+  effects on conversion failure and rejection with inlining on and off.
+  Raw byte tests cover NULs and write failures outside the JSON observer.
+- See [review measurements](benchmarks/optimization/SCALING.md).
+  Saved `624931b` binaries, original frontend, snapshots, exported patch and
+  probes are under `build-polish/baseline/`. Use `build-polish/` for the
+  new JSON and logs. The initial higher runner RSS led to a comparison
+  of six startup layouts and a second verification run on the chosen one.
 
 ## Next experiment
 
-1. Use the [recovery probes](benchmarks/optimization/README.md#recovery-probes)
-   as the baseline. In both profiles all 1,024 sustained misses exited, yet
-   the first hit after 64 misses ran natively. Keep that immediate recovery.
-2. Measure a selective entry guard on a small multiply before extending to
-   loops or helpers. Route only a fresh invocation to generic execution.
-   Include a loop with zero iterations where the argument is never consumed.
-   Track which formal failed and test alternating arguments and separate loads.
-3. Require explicit dispatch evidence. Check that invalidation still wins,
-   preserve effects on the first miss and bound both state and code growth.
-   Compare the hit cost and image size with this build before generalizing.
+[Recurrent misses](ROADMAP.md#recurrent-misses) remain the next runtime
+objective. The [recovery probes](benchmarks/optimization/README.md#recovery-probes)
+now exercise alternating failing formals and unused arguments after a burst.
+
+1. Compare a selective guard for the verified failing argument on a fresh
+   multiply invocation against the unmodified release. Sustained misses
+   exited 1,024 times. Switching the failing input gave 512 exits per formal
+   in each profile. Keep the first numeric hit after 64 misses native.
+2. Require explicit evidence of generic dispatch, preserve all effects
+   before the first exit, test separate loads and confirm invalidation wins.
+   The zero-iteration loop skipped the bad operand on all 1,024 post-burst
+   calls. Track false positives and hit cost before generalizing.
+3. Bound state and code growth. Compare the resulting throughput, first
+   call, memory and image size with this build.
 
 Use `3c630fc` as the original recovery baseline, `23a4f08` for
 [local recovery](benchmarks/optimization/RECOVERY.md), `e379cec` for
@@ -53,11 +53,13 @@ changes when requesting follow-up review.
 
 ## Unresolved findings
 
-- **Compilation and loading.** A chain of 128 modules produced 8,128
-  binding records. In a separate single-file sweep, doubling helpers from
-  512 to 1,024 raised median load time from about 48 to 257 ms.
-  [Isolate these costs](ROADMAP.md#compilation-and-image-loading) before
-  attributing them to a particular pass.
+- **Large callers.** The [paired sweep](benchmarks/optimization/SCALING.md#marginal-work)
+  reduced the 1,024-helper load from 178.22 to 7.43 ms. The last 512
+  additional native bodies cost 0.22 ms each to compile with fixed source
+  versus 1.65 ms with a growing caller. Repeated calls to one helper
+  reproduced the increase. Most of the extra time was outside the two
+  V8 processes. [Measure checker and query costs](ROADMAP.md#compilation-and-image-loading)
+  independently before revisiting the host.
 - **Recovery eligibility.** Test a mutually recursive cycle that excludes
   the owner and a wrapper that compares a bound before an inlined loop.
   Check for extra boxing and lost hoists. The four-operation budget still

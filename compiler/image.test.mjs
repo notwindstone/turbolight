@@ -1071,6 +1071,39 @@ test("the image writer rejects duplicate entries and mismatched initializers", (
     /function table/);
 });
 
+test("batch emission and installation reject two names for one closure", t => {
+  const { image, run } = compileFixture(t, `
+    export function run() { return 42; }
+    export { run as alias };
+  `, "--module", "run");
+  const dir = path.dirname(image);
+  const duplicate = spawnSync(host, ["--no-enable-lazy-source-positions",
+    "--minimum-invocations-before-optimization=0", "--no-concurrent-recompilation",
+    "-e", 'Turbolight.cacheModule(read("module.mjs"), "duplicate", false, ["run", "alias"])'],
+    { cwd: dir, env: frozenEnv, encoding: "utf8" });
+  assert.equal(duplicate.signal, null);
+  assert.notEqual(duplicate.status, 0);
+  assert.match(duplicate.stdout + duplicate.stderr, /Missing or duplicate closure/);
+
+  // Use the same real native body for both names in an otherwise valid image.
+  const bytes = fs.readFileSync(image);
+  let offset = 8;
+  function section() {
+    const length = bytes.readUInt32LE(offset);
+    offset += 4 + length;
+    return bytes.subarray(offset - length, offset);
+  }
+  const javascript = section(), factory = section(), member = section().toString();
+  const json = section(), bytecode = section(), native = section();
+  assert.equal(bytes[offset++], 1);
+  const initializer = section();
+  fs.writeFileSync(image, encodeImage({ javascript, factory, member, json, bytecode,
+    native, initializer, frozen: true, direct: true, siblings: [{ name: "alias", code: native }] }));
+  const result = run();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Duplicate Turbolight function/);
+});
+
 function enableGcForImage(image, env = frozenEnv) {
   // Change only the bytecode cache for the GC-enabled host. Retain the
   // original native bodies, positions and linked module recipe.

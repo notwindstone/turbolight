@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "include/libplatform/libplatform.h"
@@ -92,6 +93,11 @@ void ImportMeta(Local<Context> context, Local<Module> module, Local<Object> meta
                         reinterpret_cast<i::Isolate*>(isolate));
   meta->CreateDataProperty(context, String::NewFromUtf8Literal(isolate, "url"),
                            Utils::ToLocal(name)).Check();
+}
+
+bool WriteLine(std::FILE* stream, std::string_view text) {
+  return std::fwrite(text.data(), 1, text.size(), stream) == text.size() &&
+         std::fputc('\n', stream) != EOF;
 }
 
 bool Run(Local<Context> context, int argc, char** argv, bool trace,
@@ -236,9 +242,12 @@ bool Run(Local<Context> context, int argc, char** argv, bool trace,
                    !fn.is_null() && fn->has_feedback_vector(),
                    same);
     }
-    String::Utf8Value text(isolate, result);
-    if (!*text) return false;
-    std::puts(*text);
+    // Utf8Value catches conversion errors internally. Let the outer TryCatch
+    // receive any exception from user code before encoding the primitive.
+    Local<String> value;
+    if (!result->ToString(context).ToLocal(&value)) return false;
+    String::Utf8Value text(isolate, value);
+    if (!*text || !WriteLine(stdout, text.as_view())) return false;
   }
   return true;
 }
@@ -300,9 +309,14 @@ int main(int argc, char** argv) {
     if (detailed) Trace::current = &recovery;
     ok = Run(context, argc - first, argv + first, trace, image, read_time);
     Trace::current = nullptr;
+    // Catch buffered errors without forcing a syscall between measured calls.
+    if (std::fflush(stdout) != 0 || std::ferror(stdout)) {
+      std::fputs("Cannot write Turbolight result to stdout\n", stderr);
+      ok = false;
+    }
     if (!ok && caught.HasCaught()) {
       v8::String::Utf8Value exception(isolate, caught.Exception());
-      std::fprintf(stderr, "%s\n", *exception ? *exception : "Application failed");
+      WriteLine(stderr, *exception ? exception.as_view() : "Application failed");
     }
   }
   isolate->Dispose();

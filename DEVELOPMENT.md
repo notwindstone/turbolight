@@ -221,6 +221,7 @@ with the repository toolchain.
 python3 scripts/build.py
 python3 scripts/test_build.py
 python3 benchmarks/optimization/test_run.py
+python3 benchmarks/optimization/test_scaling.py
 node_bin=tools/node-v26.15.0-linux-x64/bin/node
 "$node_bin" compiler/node_modules/typescript/bin/tsc -p compiler --noEmit
 "$node_bin" --test compiler/*.test.mjs
@@ -317,6 +318,7 @@ The runtime suite uses `cc` to build its measurement helper.
 tools/node-v26.15.0-linux-x64/bin/node benchmarks/optimization/recovery.mjs --rounds 7 --json /tmp/recovery.json
 python3 benchmarks/optimization/run.py trees numeric arrays --rounds 1
 python3 benchmarks/optimization/build_times.py --rounds 7 --json /tmp/turbolight-builds.json
+python3 benchmarks/optimization/scaling.py --json /tmp/turbolight-scaling.json
 ```
 
 For compiler changes, compare fresh and reused user caches over increasing source, function and

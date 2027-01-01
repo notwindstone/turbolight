@@ -38,8 +38,10 @@ declaration handles while the session is live and closes it even on errors.
 The frontend batches identifier and operand queries and caches results
 only for the current module. It checks library provenance from the
 declaration's file metadata, avoiding a transfer of the entire library
-syntax tree. Generated JavaScript is parsed separately for
-[site binding](../compiler/sites.ts). Source positions remain UTF-16 offsets.
+syntax tree. After rewriting imports, one additional parser handles all
+generated JavaScript for [site binding](../compiler/sites.ts). Each temporary
+source file is released before parsing the next one. The parser closes
+before either V8 process starts. Source positions remain UTF-16 offsets.
 
 `--module` accepts `.js` and `.mjs` through `allowJs`.
 The checker can infer predictions without annotations. Both frontend modes
@@ -58,8 +60,8 @@ driver deletes it. Application images have an independent format.
 
 V8 compiles Ignition bytecode with source positions before any call to the
 target. It checks the module, function extent, opcode and keys, then binds
-predictions to the live SharedFunctionInfo and instruction offsets for one
-synchronous compilation. An immediate Star instruction links a literal to
+predictions to the live SharedFunctionInfo and instruction offsets for the
+current build. An immediate Star instruction links a literal to
 its receiver register for positionless field definitions. The reducer
 verifies the actual literal producer and ordered boilerplate. Reducers that
 only see feedback slots use a unique slot-to-offset mapping. Ambiguous
@@ -109,13 +111,34 @@ and records its zero-based local export slot and source extent. Several
 bindings can reach one declaration. The closure remains a separate runtime
 value whose identity the caller must guard or prove.
 
-For each cold compilation the host follows module loads transitively,
-visiting each binding once and binding predictions once per declaration.
-It reads the defining module's site table on first use, verifies its source
-and matches sites against the function's bytecode. The `--explain` trace
-shows the root module, binding, declaration, extent and bound prediction
-count. For example, `binding=1:-1 declaration=2:0` means the first import
-of module 1 resolves to the first local export of module 2.
+`TurbolightBindings` lives for one synchronous batch. A linked graph
+shares it across modules. A standalone direct module shares it across its
+initializer and selected exports. The host reads and verifies each script's
+site table on first use. Script ID and SharedFunctionInfo ID identify the
+verified bytecode within this isolate. The initializer and last declaration
+can share an end position, and identical text can belong to different
+scripts. Imported functions use a per-module slot index followed by an
+identity check against the actual linked cell.
+
+| Lifetime | Data |
+| --- | --- |
+| Batch | `TurbolightBytecode` holds verified operations, feedback slots, literal layouts, signed loads and frame eligibility. These records contain no V8 handles. |
+| One emission | `TurbolightFunction` pairs those facts with rooted closures, binding identities and the caller's private signature. |
+| One graph | `TurbolightSites` indexes those functions and owns graph nodes, maps, expansion budgets and backend labels. |
+
+The host considers all direct loads. It follows further loads for potential
+inlinees within a bytecode budget, charging the full caller body before
+queuing its children. Local closed groups have their own size limits.
+With `--no-inline`, imported callees do not trigger a transitive walk.
+A target beyond the budget can still run through an ordinary JS call.
+Factory mode discovers closures individually and uses separate sessions.
+
+In `--explain`, `decoded-module` and `bound-function` count actual table
+decodes and bytecode bindings. Each `root=… binding=…` line records a
+candidate visit for one emission. For example, `binding=1:-1 declaration=2:0`
+means the first import of module 1 resolves to the first local export of
+module 2. These visits can repeat when several graphs inline the same
+helper. See the [scaling experiment](../benchmarks/optimization/SCALING.md).
 
 The [call optimizer](calls.md#linked-calls) separately establishes whether
 a particular binding can change. The [image](images.md#native-references)

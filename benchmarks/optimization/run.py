@@ -22,7 +22,7 @@ PLAIN = RUNNER.parent.parent / "tlrun-plain"
 EXTRA_RUNNERS = {}
 D8 = ROOT / "v8/out/x64.release/d8"
 DRIVER = ROOT / "compiler/compile.mjs"
-INLINE_COUNTS = {"chain-single": 2, "chain-direct": 2, "chain-barrel": 2,
+INLINE_COUNTS = {"chain-single": 2, "chain-direct": 2, "chain-barrel": 2, "inventory": 3,
                  "numeric": 0, "trees": 0, "arrays": 0, "maps": 0, "matrix": 0,
                  "publication": 1, "mutation": 2, "paths": 2, "composition": 3}
 # Frozen expectations from the saved builds. Keep them independent of the
@@ -46,6 +46,9 @@ SAVED_INLINE_COUNTS = {
     # a69b64a, invocation-only deoptimization
     "9b2066e93b36a466afc89aa836eac8082beb31561033cf312fe4c466a121c76a":
         {**RECOVERY_INLINE_COUNTS, "trees": 0},
+    # 624931b, before shared binding and range-based source checks
+    "32ed8bea2b80963e6f91aa173b13ae4061d0711201f91681f5cc3c4e49c60401":
+        {**RECOVERY_INLINE_COUNTS, "trees": 0, "inventory": 3},
 }
 PREVIOUS_INLINE_COUNTS = {}
 FIXTURES = {
@@ -114,6 +117,7 @@ HERE = Path(__file__).resolve().parent
 # matrices use side length. All other fixtures take an iteration or item count.
 DEFAULT_SIZES = (1_000_000, 10_000_000, 1000)
 SIZES = {
+    "inventory": (32768, 262144, 1024),
     "arrays": (32768, 262144, 1000),
     "trees": (10, 14, 8),
     "maps": (4096, 32768, 256),
@@ -389,7 +393,7 @@ def benchmark(name, directory, rounds, builds, depth=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    choices = [*FIXTURES, *LAYOUTS, *KERNELS, "trees-depth"]
+    choices = [*FIXTURES, *LAYOUTS, *KERNELS, "trees-depth", "inventory"]
     parser.add_argument("fixtures", nargs="*", help=", ".join(choices))
     parser.add_argument("--linked", action="store_true", help="Run the linked layout comparisons")
     parser.add_argument("--diagnostics", action="store_true", help="Run kernels and the tree depth sweep")

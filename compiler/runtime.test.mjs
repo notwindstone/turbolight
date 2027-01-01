@@ -9,6 +9,61 @@ import { checkRecovery, invocation, parseTrace } from "./recovery.mjs";
 const root = path.resolve(import.meta.dirname, "..");
 const runtime = path.join(root, "v8/out/x64.release/runtime");
 
+for (const profile of ["frozen", "compat"]) {
+  test(`runner preserves UTF-8 bytes in results and exceptions (${profile})`, t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-output-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const source = path.join(dir, "output.ts");
+    fs.writeFileSync(source, `
+      let conversions = 0;
+      export function run(value: string, mode?: string, amount?: number) {
+        if (mode === "scale") return value + amount! * 2;
+        if (mode === "throw") throw value;
+        if (mode === "reject") return Promise.reject(value);
+        if (mode === "convert") return { toString() {
+          ++conversions;
+          if (!value) throw "empty\\0#" + conversions;
+          return value + conversions;
+        }};
+        return value;
+      }
+    `);
+    const output = path.join(dir, "image");
+    const flags = profile === "compat" ? ["--compat"] : [];
+    execFileSync(process.execPath, [path.join(import.meta.dirname, "compile.mjs"),
+      ...flags, source, "--module", "run", "[]", output]);
+    const run = (calls, { trace = false, ...options } = {}) => spawnSync(path.join(runtime, "dist/tlrun"),
+      [...(trace ? ["--trace"] : []), path.join(output, "app.tli"),
+       ...calls.map(args => JSON.stringify(args))], options);
+
+    // Compare bytes directly. The differential observer escapes zeros in JSON.
+    const values = ["", "\0", "a\0b", "\0é\n🪴\0", "\ud800"];
+    const calls = [...values.map(value => [value]), ["c\0x", "convert"], ["d", "convert"]];
+    const result = run(calls);
+    assert.equal(result.status, 0, result.stderr.toString());
+    assert.deepEqual(result.stdout, Buffer.from([...values, "c\0x1", "d2", ""].join("\n")));
+    const traced = run([["a\0b", "scale", "4"], ["c\0d", "scale", 5]], { trace: true });
+    assert.equal(traced.status, 0, traced.stderr.toString());
+    assert.deepEqual(traced.stdout, Buffer.from("a\0b8\nc\0d10\n"));
+    checkRecovery(parseTrace(traced.stderr.toString(), 2, profile === "frozen" ? "default" : "compat"),
+      { nativePrefix: 2, execution: [invocation(2), "native"] });
+    for (const mode of ["throw", "reject", "convert"]) {
+      const failure = run([["ok"], [mode === "convert" ? "" : "bad\0é", mode], ["unreached"]]);
+      assert.equal(failure.status, 1);
+      assert.deepEqual(failure.stdout, Buffer.from("ok\n"));
+      assert.deepEqual(failure.stderr, Buffer.from(mode === "convert" ? "empty\0#1\n" : "bad\0é\n"));
+    }
+
+    const full = fs.openSync("/dev/full", "w");
+    t.after(() => fs.closeSync(full));
+    for (const value of ["buffered", "x".repeat(16384)]) {
+      const failure = run([[value]], { stdio: ["ignore", full, "pipe"] });
+      assert.equal(failure.status, 1);
+      assert.match(failure.stderr.toString(), /stdout/);
+    }
+  });
+}
+
 test("runtime link excludes compiler implementations and the d8 shell", () => {
   const inputs = fs.readFileSync(path.join(runtime, "tlrun.rsp"), "utf8").split(" ");
   assert.ok(inputs.includes("runtime/image.o"));
@@ -23,7 +78,7 @@ test("runtime link excludes compiler implementations and the d8 shell", () => {
   const linkMap = fs.readFileSync(path.join(runtime, "tlrun.map"), "utf8");
   assert.ok(linkMap.includes("TurbolightAot::Install"));
   const forbidden = [
-    "TurbolightAot::EmitAotArtifact", "BindTurbolightSites", "TurbolightHints::", "PipelineImpl::",
+    "TurbolightBindings::", "TurbolightHints::", "PipelineImpl::",
     "MaglevGraphBuilder::", "BaselineCompiler::GenerateCode",
     "TieringManager::MaybeOptimizeFrame", "LiftoffCompiler::",
     "RegExpMacroAssemblerX64::GetCode", "Shell::ExecuteSource",

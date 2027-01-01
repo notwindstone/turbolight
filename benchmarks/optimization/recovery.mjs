@@ -21,9 +21,9 @@ const rounds = Number(values.rounds);
 if (!Number.isSafeInteger(rounds) || rounds < 1) throw Error("Expected positive --rounds");
 
 const probes = [
-  { name: "mul", hit: "[2,3]", miss: '[2,"4"]',
+  { name: "mul", hit: "[2,3]", miss: '[2,"4"]', missFirst: '["2",4]',
     source: "export function run(x: number, y: number) { return x * y; }" },
-  { name: "loop", hit: "[1000,2]", miss: '[1000,"2"]',
+  { name: "loop", hit: "[1000,2]", miss: '[1000,"2"]', unused: '[0,"2"]',
     source: `export function run(n: number, x: number) {
       let sum = 0;
       for (let i = 0; i < n; ++i) sum += x * i;
@@ -89,21 +89,31 @@ function benchmark(probe, profile) {
   fs.writeFileSync(path.join(work, "reference.mjs"), reference);
   const samples = Array.from({ length: rounds }, () => ({}));
   const paths = {};
-  for (const [name, pattern] of Object.entries(sequences)) {
-    const args = pattern.map(miss => miss ? probe.miss : probe.hit);
+  const inputs = Object.fromEntries(Object.entries(sequences).map(([name, pattern]) =>
+    [name, pattern.map(miss => miss ? probe.miss : probe.hit)]));
+  // Exercise both argument guards, and the same bad argument on a path
+  // that skips the operation after a burst of real misses.
+  if (probe.missFirst) inputs.switchInputs = hits.map((_, i) => i % 2 ? probe.miss : probe.missFirst);
+  if (probe.unused) inputs.unusedAfterBurst = sequences.afterBurst.map(miss => miss ? probe.miss : probe.unused);
+  for (const [name, args] of Object.entries(inputs)) {
     const expected = run(process.execPath, "reference.mjs", ...args).stdout;
     assert.equal(run(bun, "reference.mjs", ...args).stdout, expected);
     const full = run(runner, "--trace", image, ...args);
     assert.equal(full.stdout, expected);
     const trace = parseTrace(full.stderr, args.length, profile);
     checkRecovery(trace, {
-      nativePrefix: pattern.length,
-      execution: pattern.map(miss => miss && !probe.helper ? invocation(1) : "native"),
-      helpers: pattern.map(miss => miss && probe.helper ? [{ name: probe.helper, ...invocation(0) }] : []),
+      nativePrefix: args.length,
+      execution: args.map(input => {
+        if (input === probe.missFirst) return invocation(0);
+        return input === probe.miss && !probe.helper ? invocation(1) : "native";
+      }),
+      helpers: args.map(input => input === probe.miss && probe.helper ? [{ name: probe.helper, ...invocation(0) }] : []),
     });
     assert.equal(trace.outside.length, 0);
     const events = trace.calls.flatMap(call => call.events);
-    paths[name] = { calls: pattern.length, entryExits: events.filter(e => e.owner === "entry").length,
+    paths[name] = { calls: args.length, entryExits: events.filter(e => e.owner === "entry").length,
+      exitsByInput: Object.fromEntries(Object.entries(Object.groupBy(events, e => e.input))
+        .map(([input, exits]) => [input, exits.length])),
       helperExits: events.filter(e => e.owner === "helper").length };
 
     for (const sample of samples) {
@@ -115,7 +125,7 @@ function benchmark(probe, profile) {
         assert.ok(timing, line);
         return Number(timing[1]);
       });
-      assert.equal(ns.length, pattern.length);
+      assert.equal(ns.length, args.length);
       const steady = ns.slice(64);
       if (name === "afterBurst") sample.firstAfterBurstNs = steady[0];
       if (name === "recovered") {
@@ -126,7 +136,7 @@ function benchmark(probe, profile) {
         sample.firstNs = ns[0];
         sample.isolatedMissNs = ns[1];
         const young = [...timed.stderr.matchAll(/^young_bytes=(\d+|unknown)$/gm)];
-        assert.equal(young.length, pattern.length);
+        assert.equal(young.length, args.length);
         sample.recoveredYoungBytes = young.at(-1)[1] === "unknown" ? null : Number(young.at(-1)[1]);
       }
       if (name === "alternating") {

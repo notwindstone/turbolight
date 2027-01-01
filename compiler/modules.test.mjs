@@ -348,6 +348,77 @@ function explainGraph(t, sources, flags = []) {
   return { bindings, diagnostics: result.stderr, image: path.join(output, "app.tli") };
 }
 
+function checkBindingWork(diagnostics, modules, functions) {
+  for (const [pattern, count] of [
+    [/^\[turbolight\] decoded-module=\d+$/gm, modules],
+    [/^\[turbolight\] bound-function=\d+ script=\d+$/gm, functions],
+  ]) {
+    const records = diagnostics.match(pattern) ?? [];
+    assert.equal(records.length, count, diagnostics);
+    assert.equal(new Set(records).size, count, diagnostics);
+  }
+}
+
+for (const shape of ["chain", "star"]) {
+  test(`binding a ${shape} without inlining visits each import once`, t => {
+    const count = 16;
+    const files = {};
+    for (let i = 0; i < count; ++i) {
+      const imports = [], calls = [];
+      const end = shape === "chain" ? Math.min(count, i + 2) : i ? i : count;
+      for (let j = i + 1; j < end; ++j) {
+        imports.push(`import { f${j} } from "./m${j}";`);
+        calls.push(`f${j}(x)`);
+      }
+      files[i ? `m${i}.ts` : "main.ts"] = `${imports.join("\n")}
+        export function ${i ? "f" + i : "run"}(x: number): number {
+          return ${calls.join(" + ") || "x"} + 1;
+        }`;
+    }
+    const { diagnostics, image } = explainGraph(t, files, ["--no-inline"]);
+    checkBindingWork(diagnostics, count, count * 2); // Initializers and exports.
+    const loads = [...diagnostics.matchAll(/root=\d+ binding=(\d+:-?\d+)/g)].map(m => m[1]);
+    assert.equal(loads.length, count - 1, diagnostics);
+    assert.equal(new Set(loads).size, count - 1);
+    const result = run(image, "[0]");
+    assert.equal(result.stdout, count + "\n", result.stderr);
+  });
+}
+
+test("deep inline candidates stop at the bytecode budget and retain the remaining calls", t => {
+  const count = 48;
+  const files = {};
+  for (let i = 0; i < count; ++i) {
+    const leaf = i + 1 === count;
+    files[i ? `m${i}.ts` : "main.ts"] = `
+      ${leaf ? "" : `import { run as next } from "./m${i + 1}";`}
+      export function run(x: number): number {
+        return ${leaf ? "x" : "next(x)"} + 1 + 2 + 3 + 4 + 5 + 6;
+      }`;
+  }
+  const { bindings, diagnostics, image } = explainGraph(t, files);
+  checkBindingWork(diagnostics, count, 2 * count);
+  assert.ok(bindings.length > 1 && bindings.length < count - 1, bindings.length);
+  const result = run(image, "[0]", "[1]");
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /inlinees=[1-9]/);
+  assert.equal(result.stdout, `${count * 21}\n${count * 21 + 1}\n`);
+});
+
+test("direct emissions share verified bytecode and keep each caller's field demand", t => {
+  const { diagnostics, image } = explainGraph(t, {
+    "main.ts": `export function pack(x: number) { return {a:x, b:x+1, c:x+2}; }
+      export function left(x: number) { return pack(x).a; }
+      export function right(x: number) { return pack(x).b; }
+      export function run(x: number) { return [left(x), right(x)].join("/"); }`,
+  }, ["--no-inline"]);
+  checkBindingWork(diagnostics, 1, 5);
+  const masks = [...diagnostics.matchAll(/field-demand=(\d+)/g)].map(m => m[1]);
+  assert.deepEqual(masks.sort(), ["010", "100"], diagnostics);
+  const result = run(image, "[3]", '["x"]', "[5]");
+  assert.equal(result.stdout, "3/4\nx/x1\n5/6\n", result.stderr);
+});
+
 test("linked predictions follow both -1 loads through a barrel and stop on a cycle", t => {
   const { bindings, image } = explainGraph(t, {
     "main.ts": `import { next } from "./barrel";

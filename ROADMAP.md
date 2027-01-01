@@ -17,7 +17,7 @@ in generated code. Use profiling and experiments throughout.
 | Priority | Question | First useful result |
 | --- | --- | --- |
 | [Recovery](#recurrent-misses) | Can repeated misses avoid repeated deoptimization? | Lower sustained miss cost while preserving native hits after recovery. |
-| [Build scalability](#compilation-and-image-loading) | Which work repeats as a program grows? | Separate transitive binding, growing callers and installation costs. |
+| [Build scalability](#compilation-and-image-loading) | Which work repeats as a program grows? | Isolate the increasing marginal cost of a growing caller. |
 | [Shared analysis](#facts-effects-and-specialization) | Which facts survive branches, effects and calls? | Reuse the same proof across multiple optimizations. |
 | [Allocation](#virtual-arrays-and-tuples) | Which identities or elements can remain virtual? | Remove per-iteration allocation in the tuple probes. |
 | [Representations](#numbers-and-layouts) | Where do conversions and boxes survive? | Keep numbers unboxed across more calls, fields and joins. |
@@ -56,15 +56,22 @@ A full build must at least read inputs and write outputs. Aim for bounded
 extra work per site and function. Incremental builds can skip unchanged
 units. A fresh process with a warm filesystem cache still compiles the program.
 
-- **Deep imports.** Compare a linear import chain with a shallow fan of
-  siblings. Count binding visits, distinct declarations and script scans
-  per emitted body. Test sharing stable module and bytecode facts within
-  one build. Keep caller-specific masks and frame states separate.
-- **Large modules.** The [addition sweep](benchmarks/optimization/RECOVERY.md#larger-single-modules)
-  found rising marginal compilation and load times on both hosts.
-  Vary the size of one caller independently of the number of small native
-  bodies. Time checking, binding, graph optimization, emission, relocation
-  and installation separately. Recheck with [multiplication](benchmarks/optimization/INVOCATION.md#build-scaling).
+- **Large callers.** The [paired sweeps](benchmarks/optimization/SCALING.md)
+  separate selecting extra native bodies in fixed source from growing
+  the source and caller together. With 1,024 helpers selected, the
+  [growing caller](benchmarks/optimization/SCALING.md#growing-the-caller)
+  costs about the same whether it calls one helper or many. Time
+  diagnostics and batched type queries separately at 128, 512 and 1,024
+  calls. Compare a repeatedly assigned accumulator with independent
+  expressions and separate functions. Preserve strict diagnostics and
+  inspect prediction coverage before removing any query.
+- **Deep imports.** [Batch binding](docs/frontend.md#linked-bindings)
+  eliminates repeated table decoding and bytecode binding. With inlining
+  enabled, a bounded lookahead can still prepare more callees than the
+  inliner uses. Compare candidate visits with realized inlinees on deep
+  chains and wide fan-out. Investigate preparing plans when the inliner
+  accepts a body. Keep handle lifetimes, private signatures, recursive
+  groups and frame ownership explicit.
 - **Recovery code size.** At 1,024 addition helpers local recovery added
   about 190 image bytes per helper and 448 KiB to median peak runner RSS.
   Investigate sharing cold code

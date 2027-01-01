@@ -826,7 +826,8 @@ export function compileProgram(input: string) {
       const id = modules.length;
       const unit = analyzeModule(program, file, shapes, path.relative(path.dirname(entry), file));
       modules.push(unit);
-      const js = api.createSourceFile(name(id), unit.javascript).sourceFile;
+      using parsed = api.createSourceFile(name(id), unit.javascript);
+      const js = parsed.sourceFile;
       checkRuntimeImports(js, file);
       const mappings = decode(unit.sourceMap.mappings);
       // Work backwards so each edit still uses the original JS coordinates.
