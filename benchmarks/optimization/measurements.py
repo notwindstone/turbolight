@@ -7,7 +7,11 @@ import os
 from pathlib import Path
 import platform
 import shutil
-from tempfile import NamedTemporaryFile
+import sys
+
+SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+from file_state import InputFiles, checksum, sha256, signature, write_atomic
 
 
 def environment(directory=None):
@@ -21,67 +25,12 @@ def environment(directory=None):
     return env
 
 
-def checksum(value):
-    # Keep order significant. The drivers rotate measurements in input order.
-    content = json.dumps(value, allow_nan=False, separators=(",", ":")).encode()
-    return hashlib.sha256(content).hexdigest()
-
-
-def sha256(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as binary:
-        for chunk in iter(lambda: binary.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def signature(path):
-    status = path.stat()
-    return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns
-
-
-class Inputs:
-    """Hash content once per invocation and check for edits between samples."""
-
-    def __init__(self):
-        self.files = {}
-        self.signatures = {}
-        self.digests = {}
-
-    def digest(self, path):
-        self.signatures[path] = key = signature(path)
-        if key not in self.digests:
-            self.digests[key] = sha256(path)
-        return self.digests[key]
-
-    def file(self, path):
-        self.files[str(path)] = digest = self.digest(path)
-        return digest
-
+class Inputs(InputFiles):
     def tool(self, name):
         path = shutil.which(name)
         if not path:
             raise SystemExit(f"Missing required tool on PATH: {name}")
         self.file(Path(path).resolve())
-
-    def dependencies(self, root):
-        # Saved frontends may have a symlink to another node_modules.
-        entries = {}
-        visited = set()
-        for directory, subdirs, files in os.walk(root, followlinks=True):
-            directory = Path(directory)
-            self.signatures[directory] = key = signature(directory)
-            if key in visited:
-                subdirs.clear()
-                continue
-            visited.add(key)
-            subdirs.sort()
-            for name in files:
-                path = directory / name
-                # Some installers leave dangling .bin links to removed tools.
-                if path.is_file():
-                    entries[str(path.relative_to(root))] = self.digest(path)
-        self.files[str(root)] = checksum(sorted(entries.items()))
 
     def frontend(self, driver):
         self.file(driver)
@@ -91,23 +40,34 @@ class Inputs:
                 self.file(path)
         self.dependencies(driver.parent / "node_modules")
 
-    def native(self, executable, frozen=True):
-        for name in ("snapshot_blob.bin", "icudtl.dat"):
-            self.file(executable.parent / name)
+    def deployment(self, executable, frozen=True):
+        names = ["snapshot_blob.bin", "icudtl.dat"]
         if frozen:
-            self.file(executable.parent / "snapshot_frozen.bin")
-        return self.file(executable)
+            names.append("snapshot_frozen.bin")
+        return (self.file(executable), *(self.file(executable.parent / name) for name in names))
+
+    def native(self, executable, frozen=True):
+        return self.deployment(executable, frozen)[0]
+
+    def comparison_runner(self, current, saved, separate):
+        """Isolate image costs from page residency differences between identical files."""
+        for path in current, saved:
+            if not path.is_file() or not os.access(path, os.X_OK):
+                raise SystemExit(f"Missing executable: {path}")
+        identical = self.deployment(current) == self.deployment(saved)
+        effective = current if identical and not separate else saved
+        return dict(current=str(current), saved=str(saved), effective_saved=str(effective), identical=identical)
 
     def check(self):
-        for path, key in self.signatures.items():
-            if not path.exists() or signature(path) != key:
-                raise SystemExit(f"Benchmark input changed during measurement: {path}")
+        super().check("Benchmark input changed during measurement")
 
 
 def manifest(args, inputs, versions):
     inputs.file(Path(__file__).resolve())
+    inputs.file(SCRIPTS / "file_state.py")
+    # A recheck appends fresh samples without changing the initial experiment.
     options = {key: str(value.resolve()) if isinstance(value, Path) else value
-               for key, value in vars(args).items() if key not in ("json", "resume")}
+               for key, value in vars(args).items() if key not in ("json", "resume", "recheck")}
     cpu = next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                 if line.startswith("model name")), platform.machine())
     flags = {key: os.getenv(key) for key in (
@@ -118,18 +78,6 @@ def manifest(args, inputs, versions):
         "LD_PRELOAD", "LD_LIBRARY_PATH", "TMPDIR")}
     return dict(options=options, versions=versions, cpu=cpu, cpus=sorted(os.sched_getaffinity(0)),
                 python=platform.python_version(), environment_sha256=checksum(flags), files=inputs.files)
-
-
-def write_atomic(path, text):
-    with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False, mode="w", encoding="utf-8") as f:
-        temp = Path(f.name)
-        try:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-            os.replace(temp, path)
-        finally:
-            temp.unlink(missing_ok=True)
 
 
 def report_stamp(source, body):

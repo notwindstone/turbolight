@@ -14,7 +14,7 @@ import sys
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
-from comparison import runtime_rows, write_report
+from comparison import RECHECK_ROUNDS, recheck_targets, runtime_rows, write_report
 from measurements import Inputs, checkpoint, environment
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
@@ -124,7 +124,8 @@ def configurations(args, versions):
         counts = SAVED_INLINE_COUNTS.get(versions["previous_host_sha256"], {})
         variants["previous"] = Native(host, saved_counts=counts)
         if args.previous_driver:
-            variants["saved"] = Native(host, args.previous_driver, args.previous_runner, saved_counts=counts)
+            runner = Path(versions["runners"]["effective_saved"])
+            variants["saved"] = Native(host, args.previous_driver, runner, saved_counts=counts)
     if args.private_buffers:
         variants["managed-buffers"] = Native(("--no-private-buffers",))
         variants["zeroed-buffers"] = Native(("--keep-buffer-zeroing",))
@@ -216,6 +217,17 @@ def deployment_bytes(runner):
     return runner.stat().st_size + sum((runner.parent / f).stat().st_size for f in files)
 
 
+def process_stats(stderr):
+    """Decode wait4 counters from measure.c after the program has exited."""
+    stats = re.search(r"wall_ns=(\d+) peak_kib=(\d+) minor_faults=(\d+) "
+                      r"cpu_us=(\d+) involuntary_switches=(\d+)\n?\Z", stderr)
+    if not stats:
+        raise RuntimeError(f"Missing measurement counters\n{stderr}")
+    wall, peak, faults, cpu, switches = map(int, stats.groups())
+    return dict(wall_ms=wall / 1e6, peak_kib=peak, minor_faults=faults,
+                cpu_ms=cpu / 1e3, involuntary_switches=switches)
+
+
 def build(name, directory, include_d8, variants):
     source = ROOT / "benchmarks" / ("trees" if name == "trees-depth" else name)
     if name in LAYOUTS:
@@ -228,7 +240,7 @@ def build(name, directory, include_d8, variants):
         dest = directory / label
         proc = execute(directory.parent / "measure", NODE, native.driver, "--explain", *native.flags,
                        source / "fixture.ts", "--module", "run", "[]", dest)
-        build_stats = re.search(r"^wall_ns=(\d+) peak_kib=(\d+) ", proc.stderr, re.MULTILINE)
+        build_stats = process_stats(proc.stderr)
         markers = FIXTURES.get(name, ())
         if label == "private" and any(marker not in proc.stderr for marker in markers):
             raise RuntimeError(f"Missing specialization for {name}\n{proc.stderr}")
@@ -239,7 +251,7 @@ def build(name, directory, include_d8, variants):
         if modules != original:
             raise RuntimeError("The configurations changed the source functions")
         size = (dest / "app.tli").stat().st_size
-        artifacts[label] = dict(build_ms=int(build_stats[1]) / 1e6, compiler_peak_kib=int(build_stats[2]),
+        artifacts[label] = dict(build_ms=build_stats["wall_ms"], compiler_peak_kib=build_stats["peak_kib"],
                                 image_bytes=size, deploy_bytes=deployment_bytes(native.runner) + size)
     (directory / "ordinary/measure.mjs").write_text(MEASURE)
     shutil.copy(HERE / "driver.go", directory)
@@ -310,8 +322,7 @@ def native_timings(trace, count, allow_legacy=False):
 def invoke(name, directory, label, calls, native, probe=False):
     command = command_for(directory, label, calls, native, probe)
     proc = execute(directory.parent / "measure", *command)
-    stats = re.search(r"wall_ns=(\d+) peak_kib=(\d+) minor_faults=(\d+)", proc.stderr)
-    record = dict(wall_ms=int(stats[1]) / 1e6, peak_kib=int(stats[2]), minor_faults=int(stats[3]))
+    record = process_stats(proc.stderr)
     if native:
         initialization = re.search(r"isolate_context_us=(\d+)", proc.stderr)
         if not initialization:
@@ -400,6 +411,8 @@ def benchmark(name, directory, rounds, builds, variants, depth=None):
             run = checked(label, "timed", calls)
             run.update(startup_ms=start["wall_ms"], startup_peak_kib=start["peak_kib"],
                        startup_minor_faults=start["minor_faults"],
+                       startup_cpu_ms=start["cpu_ms"],
+                       startup_involuntary_switches=start["involuntary_switches"],
                        first_ms=run["times_ms"][0],
                        steady_ms=median(run["times_ms"][measured]))
             samples[label].append(run)
@@ -458,8 +471,10 @@ def workloads(names):
             if name == "trees-depth" else [(name, None)] for name in names}
 
 
-def run_suite(args, variants, results, save):
+def run_suite(args, variants, results, save, selected=None):
     plan = workloads(args.fixtures)
+    if selected is not None:
+        plan = {name: [entry for entry in entries if entry[0] in selected] for name, entries in plan.items()}
     order = [key for depths in plan.values() for key, _ in depths]
     done = results["fixtures"]
     if list(done) != order[:len(done)] or any(
@@ -503,6 +518,24 @@ def run_suite(args, variants, results, save):
                 save()
 
 
+def compare(args, variants, report, save):
+    run_suite(args, variants, report, save)
+    if not args.json:
+        return
+    runners = report["versions"].get("runners")
+    rows = list(runtime_rows(report["fixtures"]))
+    repeat = None
+    if selected := recheck_targets(args, report, rows):
+        # Fresh compilations and processes. Keep perf output from the first run.
+        extra = report.setdefault("recheck", dict(rounds=RECHECK_ROUNDS, fixtures={}))
+        opts = argparse.Namespace(**vars(args))
+        opts.rounds, opts.perf = RECHECK_ROUNDS, None
+        run_suite(opts, variants, extra, save, selected)
+        repeat = runtime_rows(extra["fixtures"])
+    write_report(args.json, "Runtime measurements", args.rounds, rows,
+                 single_build=True, runners=runners, recheck_rows=repeat)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     choices = [*FIXTURES, *LAYOUTS, *KERNELS, "trees-depth", "inventory"]
@@ -518,16 +551,25 @@ def main():
                         help="Also compile with a saved tlcompile compatible with this frontend and runtime")
     parser.add_argument("--previous-driver", type=Path,
                         help="Also benchmark the saved frontend, host and runner together")
+    parser.add_argument("--separate-runners", action="store_true",
+                        help="Use the saved executable path even when the runtime files match")
     parser.add_argument("--private-buffers", action="store_true", help="Compare default with private buffers disabled")
     parser.add_argument("--perf", type=Path, help="Save separate whole-process perf stat runs in a new directory")
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--recheck", action="store_true",
+                        help="Repeat workloads with Review signals for seven fresh rounds")
     parser.add_argument("--json", type=Path, help="Record each process and write an adjacent Markdown report")
     parser.add_argument("--resume", action="store_true", help="Reuse complete workloads from matching --json")
     args = parser.parse_args()
     if args.resume and not args.json:
         parser.error("--resume requires --json")
+    if args.recheck and (not args.json or args.rounds < 3 or
+                         not (args.previous_host or args.previous_runner or args.compare_layout)):
+        parser.error("--recheck requires --json, at least three rounds and a comparison")
     if args.previous_driver and not (args.previous_host and args.previous_runner):
         parser.error("--previous-driver requires --previous-host and --previous-runner")
+    if args.separate_runners and not args.previous_driver:
+        parser.error("--separate-runners requires a saved build (--previous-driver)")
     for key in ("previous_host", "previous_runner", "previous_driver", "perf"):
         path = getattr(args, key)
         if path:
@@ -555,6 +597,7 @@ def main():
         fixture_inputs(inputs, args.fixtures)
         inputs.file(BUN)
         inputs.file(HERE / "measure.c")
+        inputs.file(HERE / "comparison.py")
         inputs.tool("cc")
         if args.previous_driver:
             inputs.frontend(args.previous_driver)
@@ -568,6 +611,9 @@ def main():
             versions[f"{key}_sha256"] = inputs.native(path)
     if args.d8:
         versions["d8"] = execute(D8, "--version").stdout.strip()
+    if args.previous_runner:
+        versions["runners"] = inputs.comparison_runner(
+            RUNNER, args.previous_runner, args.separate_runners or not args.previous_driver)
     cpu = next(line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                if line.startswith("model name"))
     versions.update(compiler=execute("git", "rev-parse", "HEAD").stdout.strip(),
@@ -577,10 +623,7 @@ def main():
     results = dict(versions=versions, rounds=args.rounds, fixtures={})
     variants = configurations(args, versions)
     with checkpoint(args, inputs, versions, results) as (report, save):
-        run_suite(args, variants, report, save)
-        if args.json:
-            write_report(args.json, "Runtime measurements", args.rounds, runtime_rows(report["fixtures"]),
-                         single_build=True)
+        compare(args, variants, report, save)
 
 
 if __name__ == "__main__":

@@ -13,9 +13,12 @@ from tempfile import TemporaryDirectory
 from xml.etree import ElementTree as ET
 
 from build_times import rotated, sizes, write_module
-from comparison import scaling_rows, write_report
+from comparison import RECHECK_ROUNDS, recheck_targets, scaling_rows, write_report
+from diagnostic_schema import checked_events
 from measurements import Inputs, checkpoint, environment, write_report_file
-from run import BUN, DRIVER, HERE, HOST, NODE, RUNNER, execute
+from run import BUN, DRIVER, HERE, HOST, NODE, RUNNER, execute, process_stats
+
+LOAD_METRICS = ("load_us", "runner_peak_kib", "runner_minor_faults")
 
 
 def fixture(directory, shape, n, fixed):
@@ -24,6 +27,14 @@ def fixture(directory, shape, n, fixed):
     if shape == "single":
         write_module(directory, "Turbolight", n)
         return "run", "[2,0.25]", 2 + n * (n + 1) / 8, n + 1
+    if shape == "layouts":
+        readers = [f"export function read{i}(p: Point) {{ return p.x; }}" for i in range(n)]
+        calls = [f"  read{i}(p);" for i in range(n)]
+        source.write_text("\n".join(["interface Point { x: number; y: number; }", *readers,
+            "export function run(x: number, reverse: boolean) {",
+            "  const p: Point = reverse ? {y: 1, x} : {x, y: 1};", *calls[:-1],
+            "  return " + (calls[-1].strip() if n else "x;"), "}", ""]))
+        return "run", "[2,false]", 2, n + 1
     if shape == "callbacks":
         # Every wrapper specializes its callback to the same exported function.
         # The number of distinct loads and the expected export scan are linear.
@@ -70,13 +81,44 @@ def diagnostics(stderr):
 
 
 def event_counts(report):
-    if report.get("version") != 1:
-        raise ValueError("Unsupported compiler diagnostics")
-    events = report["events"]
+    events = checked_events(report)
     loads = [(event["caller"], event["operand"]) for event in events if event["kind"] == "binding"]
     return dict(bindings=len(loads), distinct_loads=len(set(loads)),
                 decoded_modules=sum(event["kind"] == "decoded-module" for event in events),
                 bound_functions=sum(event["kind"] == "bound-function" for event in events))
+
+
+def work_counts(args, directory, series):
+    try:
+        execute(*args, "--diagnostics", "diagnostic", cwd=directory)
+    except RuntimeError as error:
+        # Previous drivers may predate the CLI option. A saved host can also
+        # predate the event stream when paired with the current driver.
+        unsupported = ("Unknown option '--diagnostics'", "Compiler host did not emit requested diagnostics")
+        if series["variant"] != "previous" or not any(text in str(error) for text in unsupported):
+            raise
+        trace = execute(*args, "--explain", "explain", cwd=directory)
+        counts = diagnostics(trace.stderr)
+        # V8 only prints binding lines for linked graphs. A missing local
+        # counter says nothing about the number of candidate visits.
+        if series["shape"] not in ("chain", "star"):
+            counts.update(bindings=None, distinct_loads=None)
+        return counts
+
+    report = json.loads((directory / "diagnostic/diagnostics.json").read_text())
+    counters = event_counts(report)
+    if series["shape"] == "callbacks":
+        counters["indexed_slots"] = [e["slots"] for e in report["events"] if e["kind"] == "indexed-exports"]
+    return counters
+
+
+def layout_readers(ir):
+    # Check predictions independently of native entry selection and timing.
+    def predicted(site):
+        return (site["kind"] == "load" and site["key"] == "x" and site["prediction"] == "Double"
+                and sorted(site.get("receiverShape", "").split(";")) == ["x,y", "y,x"])
+
+    return sum(any(predicted(site) for site in fn["sites"]) for fn in ir["functions"])
 
 
 def check_work(series, counters):
@@ -85,6 +127,8 @@ def check_work(series, counters):
     if linked and counters["distinct_loads"] != n - 1:
         raise ValueError(f"Missing binding diagnostics for {series['shape']}/{n}: {counters}")
     if series["variant"] == "current":
+        if series["shape"] == "layouts" and counters["layout_readers"] != n:
+            raise ValueError(f"Expected both field orders at all {n} readers: {counters}")
         if series["shape"] == "callbacks" and (
                 counters["indexed_slots"] != ([n + 2] if n else []) or
                 counters["bindings"] != 2 * n + 1 or counters["distinct_loads"] != n + 1):
@@ -100,10 +144,9 @@ def measure(helper, directory, *command):
     # measure.c uses a small parent to keep Python's RSS out of the peak.
     env = environment(directory)
     p = subprocess.run([helper, *command], cwd=directory, env=env, capture_output=True, text=True)
-    stats = re.search(r"^wall_ns=(\d+) peak_kib=(\d+) minor_faults=\d+$", p.stderr, re.M)
-    if p.returncode or not stats:
+    if p.returncode:
         raise RuntimeError(f"{command} failed\n{p.stdout}\n{p.stderr}")
-    return int(stats[1]) / 1e6, int(stats[2]), p
+    return process_stats(p.stderr), p
 
 
 def check_build(output, count):
@@ -128,18 +171,20 @@ def pair(helper, directory, binaries, series, fixed, loads):
     # Each pair has a fresh HOME and two new compiler processes. Keep diagnostics
     # out of both timers and out of the caches until both builds finish.
     for mode in ("cold", "warm"):
-        ms, peak, _ = measure(helper, directory, *args, mode)
+        build, _ = measure(helper, directory, *args, mode)
         output = directory / mode
         image = output / "app.tli"
-        row = dict(mode=mode, build_ms=ms, compiler_peak_kib=peak,
-                   image_bytes=image.stat().st_size, load_us=[], runner_peak_kib=[])
+        row = dict(mode=mode, build_ms=build["wall_ms"], compiler_peak_kib=build["peak_kib"],
+                   compiler_cpu_ms=build["cpu_ms"], compiler_involuntary_switches=build["involuntary_switches"],
+                   image_bytes=image.stat().st_size, **{key: [] for key in LOAD_METRICS})
         for _ in range(loads):
-            _, rss, p = measure(helper, directory, runner, "--timing", image, inputs)
+            run, p = measure(helper, directory, runner, "--timing", image, inputs)
             load = re.search(r"^load_us=(\d+) native=1$", p.stderr, re.M)
             if not load or "initializer_native=1\n" not in p.stderr or float(p.stdout) != expected:
                 raise ValueError(f"Unexpected runner result\n{p.stdout}\n{p.stderr}")
             row["load_us"].append(int(load[1]))
-            row["runner_peak_kib"].append(rss)
+            row["runner_peak_kib"].append(run["peak_kib"])
+            row["runner_minor_faults"].append(run["minor_faults"])
         digest = check_build(output, count)
         if series.setdefault("js_sha256", digest) != digest:
             raise ValueError("Repeated builds emitted different JavaScript")
@@ -153,24 +198,19 @@ def pair(helper, directory, binaries, series, fixed, loads):
         series["emitted_bytes"] = sum(f.stat().st_size for f in output.glob("module*.mjs"))
         if shape == "padding" and n and "a" * (1024 * n) not in (output / "module.mjs").read_text():
             raise ValueError("JS emission discarded the requested padding")
-        if series["variant"] == "current":
-            execute(*args, "--diagnostics", "diagnostic", cwd=directory)
-            report = json.loads((directory / "diagnostic/diagnostics.json").read_text())
-            counters = event_counts(report)
-            if shape == "callbacks":
-                counters["indexed_slots"] = [e["slots"] for e in report["events"] if e["kind"] == "indexed-exports"]
-        else:
-            trace = execute(*args, "--explain", "explain", cwd=directory)
-            counters = diagnostics(trace.stderr)
+        counters = work_counts(args, directory, series)
+        if shape == "layouts":
+            counters["layout_readers"] = layout_readers(json.loads((output / "module.ir.json").read_text()))
         check_work(series, counters)
         series["diagnostics"] = counters
 
 
 def samples_for(series):
     rows = series["builds"]
-    samples = {f"{mode}_ms": [row["build_ms"] for row in rows if row["mode"] == mode]
-               for mode in ("cold", "warm")}
-    for metric in ("load_us", "runner_peak_kib"):
+    samples = {f"{mode}_{suffix}": [row[key] for row in rows if row["mode"] == mode]
+               for mode in ("cold", "warm")
+               for suffix, key in (("ms", "build_ms"), ("cpu_ms", "compiler_cpu_ms"))}
+    for metric in LOAD_METRICS:
         samples[metric] = [x for row in rows for x in row[metric]]
     for metric in ("compiler_peak_kib", "image_bytes"):
         samples[metric] = [row[metric] for row in rows]
@@ -194,7 +234,7 @@ def summarize(series, previous):
 
 COLORS = {"previous": "#a54b20", "current": "#006875"}
 AXES = {"single": "Growing caller · helpers", "exports": "Fixed source · native helpers",
-        "callbacks": "Callback wrappers", "chain": "Chain · modules",
+        "callbacks": "Callback wrappers", "layouts": "Field readers", "chain": "Chain · modules",
         "star": "Star · modules", "padding": "Comment · KiB"}
 
 
@@ -285,7 +325,7 @@ def pending_points(report, points, variants):
         rows = series["builds"]
         for i, row in enumerate(rows):
             if (row["mode"] != ("cold", "warm")[i % 2] or
-                    any(len(row[k]) != report["loads_per_build"] for k in ("load_us", "runner_peak_kib"))):
+                    any(len(row[k]) != report["loads_per_build"] for k in LOAD_METRICS)):
                 raise SystemExit("Incomplete build in scaling checkpoint")
         if rows:
             check_work(series, series["diagnostics"])
@@ -305,7 +345,7 @@ def pending_points(report, points, variants):
     return data, pending
 
 
-def run_pairs(args, variants, points, report, save):
+def measure_points(args, variants, points, report, save, reference=None):
     data, pending = pending_points(report, points, variants)
     if pending:
         with TemporaryDirectory() as tmp:
@@ -317,23 +357,45 @@ def run_pairs(args, variants, points, report, save):
                     with TemporaryDirectory() as work:
                         fixed = max(args.helpers) if shape == "exports" else args.fixed_helpers
                         pair(helper, Path(work), variants[v], series, fixed, args.loads)
-                    if shape == "exports" and series["js_sha256"] != data[shape, args.helpers[0], v]["js_sha256"]:
+                    if reference and series["js_sha256"] != reference[shape, n, v]["js_sha256"]:
+                        raise ValueError("Recheck changed the emitted source")
+                    if (not reference and shape == "exports" and
+                            series["js_sha256"] != data[shape, args.helpers[0], v]["js_sha256"]):
                         raise ValueError("Changing the native selection changed the emitted source")
                     print(r + 1, shape, n, v, *(round(b["build_ms"], 2) for b in series["builds"][-2:]),
                           flush=True)
                 if len({data[shape, n, v]["js_sha256"] for v in variants}) != 1:
                     raise ValueError(f"Different JavaScript across compilers for {shape}/{n}")
                 save()
-    groups = {shape: [] for shape in args.cases}
+    groups = {}
     previous = {}
     for series in data.values():
         key = series["shape"], series["variant"]
         series["stats"] = summarize(series, previous.get(key))
         previous[key] = series
-        groups[series["shape"]].append(series)
+        groups.setdefault(series["shape"], []).append(series)
     save()
+    return data, groups
+
+
+def new_series(points, variants):
+    return [dict(shape=shape, size=n, variant=v, builds=[])
+            for shape, n in points for v in variants]
+
+
+def run_pairs(args, variants, points, report, save):
+    data, groups = measure_points(args, variants, points, report, save)
+    rows = list(scaling_rows(groups, samples_for))
+    runners = report.get("versions", {}).get("runners")
+    repeat = None
+    if selected := recheck_targets(args, report, rows):
+        subset = [(shape, n) for shape, n in points if f"{shape} {n}" in selected]
+        extra = report.setdefault("recheck", dict(rounds=RECHECK_ROUNDS, loads_per_build=args.loads,
+                                                  series=new_series(subset, variants)))
+        _, observations = measure_points(args, variants, subset, extra, save, data)
+        repeat = scaling_rows(observations, samples_for)
     plot(args.json, groups, variants)
-    write_report(args.json, "Build and image loading", args.rounds, scaling_rows(groups, samples_for))
+    write_report(args.json, "Build and image loading", args.rounds, rows, runners=runners, recheck_rows=repeat)
 
 
 def main():
@@ -341,9 +403,13 @@ def main():
                                      formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("--previous-host", type=Path, help="Saved tlcompile for paired comparisons")
     parser.add_argument("--previous-runner", type=Path, help="Matching tlrun next to its data files")
+    parser.add_argument("--separate-runners", action="store_true",
+                        help="Use the saved executable path even when the runtime files match")
     parser.add_argument("--previous-driver", type=Path, help="Defaults to the current frontend")
-    parser.add_argument("--cases", choices=AXES, nargs="+", default=list(AXES))
+    parser.add_argument("--cases", choices=AXES, nargs="+", default=[case for case in AXES if case != "layouts"])
     parser.add_argument("--rounds", type=int, default=3, help="Cold/warm build pairs per point")
+    parser.add_argument("--recheck", action="store_true",
+                        help="Repeat points with Review signals for seven fresh rounds")
     parser.add_argument("--loads", type=int, default=3, help="Fresh runner processes per image")
     parser.add_argument("--helpers", type=sizes, default="32,128,512", help="Single-file helper counts")
     parser.add_argument("--modules", type=sizes, default="16,64,128", help="Module counts including the root")
@@ -356,8 +422,10 @@ def main():
         parser.error("Use positive rounds, loads and modules and nonnegative fixed helpers")
     if len(set(args.cases)) != len(args.cases):
         parser.error("Choose each case once and a distinct JSON output")
+    if args.recheck and (not args.previous_host or args.rounds < 3):
+        parser.error("--recheck requires a comparison and at least three rounds")
     variants = {}
-    if args.previous_host or args.previous_runner or args.previous_driver:
+    if args.previous_host or args.previous_runner or args.previous_driver or args.separate_runners:
         if not args.previous_host or not args.previous_runner:
             parser.error("Supply a matching --previous-host and --previous-runner")
         variants["previous"] = ((args.previous_driver or DRIVER).resolve(),
@@ -368,21 +436,25 @@ def main():
                     node=execute(NODE, "-v").stdout.strip(), bun=execute(BUN, "-v").stdout.strip(),
                     os=platform.platform(), cpus=sorted(os.sched_getaffinity(0)))
     inputs = Inputs()
-    for path in (HERE / "scaling.py", HERE / "run.py", HERE / "build_times.py",
-                 HERE / "measure.c", NODE, BUN):
+    for path in (HERE / "scaling.py", HERE / "diagnostic_schema.py", HERE / "run.py", HERE / "build_times.py",
+                 HERE / "measure.c", HERE / "comparison.py", NODE, BUN):
         inputs.file(path)
     inputs.tool("cc")
     for name, (driver, host, runner) in variants.items():
         inputs.frontend(driver)
         versions[name] = dict(driver=str(driver), host_sha256=inputs.native(host),
                               runner_sha256=inputs.native(runner))
-    counts = dict(single=args.helpers, exports=args.helpers, callbacks=args.helpers, chain=args.modules,
-                  star=args.modules, padding=args.padding)
+    if "previous" in variants:
+        driver, host, saved = variants["previous"]
+        runners = inputs.comparison_runner(RUNNER, saved, args.separate_runners)
+        variants["previous"] = driver, host, Path(runners["effective_saved"])
+        versions["runners"] = runners
+        print("Runner paths:", runners, flush=True)
+    counts = dict(single=args.helpers, exports=args.helpers, callbacks=args.helpers, layouts=args.helpers,
+                  chain=args.modules, star=args.modules, padding=args.padding)
     points = [(shape, n) for shape in args.cases for n in counts[shape]]
-    data = {(shape, n, v): dict(shape=shape, size=n, variant=v, builds=[])
-            for shape, n in points for v in variants}
     report = dict(versions=versions, rounds=args.rounds, loads_per_build=args.loads,
-                  fixed_helpers=args.fixed_helpers, series=list(data.values()))
+                  fixed_helpers=args.fixed_helpers, series=new_series(points, variants))
     with checkpoint(args, inputs, versions, report, reports=(".md", ".svg")) as (report, save):
         run_pairs(args, variants, points, report, save)
 

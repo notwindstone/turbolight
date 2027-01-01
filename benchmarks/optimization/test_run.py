@@ -1,10 +1,17 @@
 """Execution evidence required by both throughput benchmarks."""
 import unittest
 
-from run import native_timings
+from run import native_timings, process_stats
 
 
 class NativeTimings(unittest.TestCase):
+    def test_uses_final_wait4_observation_and_converts_units(self):
+        output = "wall_ns=1234000 peak_kib=100 minor_faults=30 cpu_us=2000 involuntary_switches=5\n"
+        self.assertEqual(process_stats(output.replace("100", "200") + output),
+                         dict(wall_ms=1.234, peak_kib=100, minor_faults=30, cpu_ms=2, involuntary_switches=5))
+        with self.assertRaisesRegex(RuntimeError, "Missing measurement counters"):
+            process_stats(output[:-2])
+
     def test_execution(self):
         end = "call_ns=1000 native=1 feedback=0 unchanged=1\n"
         first = "call=1 dispatch=turbofan deopts=0\n" + end

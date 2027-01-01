@@ -11,7 +11,7 @@ from unittest.mock import patch
 from xml.etree import ElementTree as ET
 
 import build_times
-from comparison import difference, runtime_rows, write_report
+from comparison import RECHECK_ROUNDS, assess, difference, recheck_targets, runtime_rows, write_report
 from measurements import Inputs, checkpoint, environment, write_report_file
 import run
 import scaling
@@ -116,7 +116,7 @@ class Checkpoint(unittest.TestCase):
                         pass
 
     def test_no_reuse_after_input_changes(self):
-        files = ["compile.mjs", "compiler.ts", "bun.lock", "node_modules/typescript/bin/tsc",
+        files = ["compile.mjs", "compiler.ts", "bun.lock", "diagnostic-schema.json", "node_modules/typescript/bin/tsc",
                  "tlcompile", "snapshot_blob.bin", "snapshot_frozen.bin", "icudtl.dat",
                  "benchmarks/chain-barrel/index.ts", "benchmarks/chain-direct/geometry.ts",
                  "benchmarks/chain-single/fixture.go"]
@@ -187,7 +187,8 @@ class Checkpoint(unittest.TestCase):
         self.assertEqual(built, ["trees", "trees-depth", "trees-depth", "inventory"])
 
     def test_scaling_retries_the_entire_matched_point_in_rotated_order(self):
-        args = Namespace(json=self.path, resume=True, rounds=2, cases=["single"], fixed_helpers=1, loads=1)
+        args = Namespace(json=self.path, resume=True, rounds=2, cases=["single"], fixed_helpers=1, loads=1,
+                         recheck=False)
         variants = {"previous": None, "current": None}
         points = [("single", 1), ("single", 2)]
         order = []
@@ -198,8 +199,8 @@ class Checkpoint(unittest.TestCase):
                 raise KeyboardInterrupt
             series.update(js_sha256="js", native_exports=1, diagnostics=dict(decoded_modules=1, bound_functions=2))
             for mode in ("cold", "warm"):
-                series["builds"].append(dict(mode=mode, build_ms=1, compiler_peak_kib=2,
-                                             image_bytes=3, load_us=[4], runner_peak_kib=[5]))
+                series["builds"].append(dict(mode=mode, build_ms=1, compiler_cpu_ms=1, compiler_peak_kib=2,
+                                             image_bytes=3, load_us=[4], runner_peak_kib=[5], runner_minor_faults=[6]))
 
         def invoke():
             initial = dict(rounds=2, loads_per_build=1,
@@ -251,6 +252,67 @@ class Checkpoint(unittest.TestCase):
         self.assertEqual(seen, ["Turbolight"] * 2 + ["Go"] * 4)
         self.assertEqual(json.loads(self.path.read_text())["trees_ms"]["Go"], dict(cold=[100], warm=[100]))
 
+    def test_recheck_keeps_export_shape_and_resumes_only_the_flagged_point(self):
+        args = Namespace(json=self.path, resume=True, rounds=3, helpers=[1, 2, 4], loads=1, recheck=True)
+        points = [("exports", n) for n in args.helpers]
+        variants = {"previous": None, "current": None}
+        observed = []
+
+        def measure(helper, directory, binaries, series, fixed, loads):
+            self.assertEqual(fixed, 4)
+            n = series["size"]
+            observed.append(n)
+            if len(observed) == 22:
+                raise KeyboardInterrupt
+            series.update(js_sha256="js", native_exports=1, diagnostics=dict(decoded_modules=1, bound_functions=2))
+            current = series["variant"] == "current"
+            for mode in ("cold", "warm"):
+                slow = current and n == 2 and (len(observed) <= 18 or mode == "warm")
+                series["builds"].append(dict(mode=mode, build_ms=125 if slow else 100,
+                                             compiler_cpu_ms=101, compiler_peak_kib=2, image_bytes=3,
+                                             load_us=[4], runner_peak_kib=[5], runner_minor_faults=[6]))
+
+        def invoke():
+            initial = dict(rounds=3, loads_per_build=1, series=scaling.new_series(points, variants))
+            with checkpoint(args, Inputs(), {}, initial, reports=(".md", ".svg")) as (data, save):
+                scaling.run_pairs(args, variants, points, data, save)
+
+        with patch.object(scaling, "pair", measure), patch.object(scaling, "execute"):
+            with self.assertRaises(KeyboardInterrupt):
+                invoke()
+            data = json.loads(self.path.read_text())
+            self.assertEqual([len(s["builds"]) for s in data["recheck"]["series"]], [2, 2])
+            invoke()
+            invoke()
+        self.assertEqual(observed[18:], [2] * (2 * RECHECK_ROUNDS + 2))
+        output = self.path.with_suffix(".md").read_text()
+        self.assertIn("| +25.00% | Review |", output)
+        self.assertIn("| +0.00% | No |", output)
+        self.assertIn("| +25.00% | Yes |", output)
+
+    def test_runtime_rechecks_only_one_depth_with_new_builds(self):
+        args = Namespace(json=self.path, resume=True, rounds=3, fixtures=["trees-depth"], perf=None,
+                         recheck=True, d8=False)
+        observed = []
+
+        def measure(name, directory, rounds, builds, variants, depth):
+            observed.append((rounds, depth))
+            def engine(first):
+                return dict(samples=[dict(steady_ms=1, first_ms=first, startup_ms=1, load_us=1, peak_kib=1,
+                                          minor_faults=1)] * rounds)
+            return dict(engines=dict(default=engine(2 if depth == 10 else 1), saved=engine(1)))
+
+        with (patch.object(run, "DEPTHS", (8, 10)), patch.object(run, "benchmark", measure),
+              patch.object(run, "build", return_value={}) as build, patch.object(run, "build_scriptc"),
+              patch.object(run, "execute")):
+            for recheck in (False, True, False):
+                args.recheck = recheck
+                with checkpoint(args, Inputs(), {}, dict(versions={}, fixtures={})) as (data, save):
+                    run.compare(args, {}, data, save)
+        self.assertEqual(build.call_count, 2)
+        self.assertEqual(observed, [(3, 8), (3, 10), (RECHECK_ROUNDS, 10)])
+        self.assertIn("| +100.00% | Yes |", self.path.with_suffix(".md").read_text())
+
     def test_build_scaling_retries_the_whole_size_after_an_interruption(self):
         helpers = build_times.sizes("4,1")
         self.assertEqual(helpers, [1, 4])
@@ -285,7 +347,8 @@ class Comparison(unittest.TestCase):
     def test_previous_release_uses_its_own_driver_image_and_runner(self):
         args = Namespace(previous_host=Path("host"), previous_runner=Path("runner"), previous_driver=Path("driver"),
                          private_buffers=False, compare_layout=False)
-        variants = run.configurations(args, {"previous_host_sha256": "unknown"})
+        versions = dict(previous_host_sha256="unknown", runners=dict(effective_saved=str(args.previous_runner)))
+        variants = run.configurations(args, versions)
         self.assertEqual(variants["saved"].driver, args.previous_driver)
         self.assertEqual(variants["saved"].saved_counts, {})
         self.assertEqual(variants["previous"].driver, run.DRIVER)
@@ -294,6 +357,34 @@ class Comparison(unittest.TestCase):
                                      ("previous", run.RUNNER, "previous")]:
             command = run.command_for(Path("work"), label, [], variants[label])
             self.assertEqual(command, [runner, "--trace", Path("work") / image / "app.tli"])
+        versions["runners"]["effective_saved"] = str(run.RUNNER)
+        variants = run.configurations(args, versions)
+        self.assertEqual(variants["saved"].runner, run.RUNNER)
+        self.assertEqual(variants["old-runner"].runner, args.previous_runner)
+
+    def test_shared_path_requires_identical_executable_snapshots_and_icu(self):
+        with TemporaryDirectory() as tmp:
+            current, saved = [Path(tmp) / name / "tlrun" for name in ("current", "saved")]
+            files = ["tlrun", "snapshot_blob.bin", "snapshot_frozen.bin", "icudtl.dat"]
+            for runner in (current, saved):
+                runner.parent.mkdir()
+                for name in files:
+                    (runner.parent / name).write_text(name)
+                runner.chmod(0o755)
+            inputs = Inputs()
+            info = inputs.comparison_runner(current, saved, False)
+            self.assertTrue(info["identical"])
+            self.assertEqual(info["effective_saved"], str(current))
+            self.assertEqual(inputs.comparison_runner(current, saved, True)["effective_saved"], str(saved))
+            for name in files:
+                with self.subTest(name=name):
+                    (saved.parent / name).write_text("changed")
+                    with self.assertRaisesRegex(SystemExit, "changed during measurement"):
+                        inputs.check()
+                    info = Inputs().comparison_runner(current, saved, False)
+                    self.assertFalse(info["identical"])
+                    self.assertEqual(info["effective_saved"], str(saved))
+                    (saved.parent / name).write_text(name)
 
     def test_no_inference_from_single_observations_overlapping_ranges_or_small_deltas(self):
         for sample, baseline, rounds in (([200], [100], 5), ([200] * 4, [100] * 4, 1),
@@ -304,10 +395,22 @@ class Comparison(unittest.TestCase):
         self.assertEqual(difference([90] * 3, [100] * 3, 3, throughput=True)[1], "Review")
         self.assertEqual(difference([101], [100], 1, image=True), ("+1.00%", "Larger"))
 
+    def test_diagnostic_counters_and_identical_copy_controls_do_not_trigger_rechecks(self):
+        rows = [(name, "saved", metric, [125] * 3, [100] * 3) for name, metric in (
+            ("cpu", "Cold CPU ms"), ("faults", "Minor faults"), ("image", "Image bytes"))]
+        rows.append(("copy", "old-runner", "Runner peak KiB", [125] * 3, [100] * 3))
+        self.assertEqual(assess(rows[-1], 3, dict(identical=True))[1], "Copy")
+        args = Namespace(rounds=3, recheck=True)
+        report = dict(versions=dict(runners=dict(identical=True)))
+        self.assertEqual(recheck_targets(args, report, rows), set())
+        report["versions"]["runners"]["identical"] = False
+        with redirect_stdout(StringIO()):
+            self.assertEqual(recheck_targets(args, report, rows), {"copy"})
+
     def test_runtime_comparison_metrics_and_ranges(self):
         def engine(steady, size):
             return dict(image_bytes=size, build_ms=size, compiler_peak_kib=10,
-                        samples=[dict(steady_ms=x, first_ms=1, startup_ms=1, load_us=2, peak_kib=3)
+                        samples=[dict(steady_ms=x, first_ms=1, startup_ms=1, load_us=2, peak_kib=3, minor_faults=4)
                                  for x in steady])
 
         fixtures = {"trees": dict(engines=dict(default=engine([2, 3, 4], 101), saved=engine([1] * 3, 100)))}

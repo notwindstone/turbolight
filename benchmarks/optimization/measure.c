@@ -25,7 +25,9 @@ int main(int argc, char **argv) {
   int status;
   struct rusage usage;
   if (wait4(child, &status, 0, &usage) < 0) return 1;
-  fprintf(stderr, "wall_ns=%lld peak_kib=%ld minor_faults=%ld\n",
-          now_ns() - start, usage.ru_maxrss, usage.ru_minflt);
+  long long cpu_us = (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000000LL +
+                     usage.ru_utime.tv_usec + usage.ru_stime.tv_usec;
+  fprintf(stderr, "wall_ns=%lld peak_kib=%ld minor_faults=%ld cpu_us=%lld involuntary_switches=%ld\n",
+          now_ns() - start, usage.ru_maxrss, usage.ru_minflt, cpu_us, usage.ru_nivcsw);
   return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }

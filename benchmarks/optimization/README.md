@@ -133,6 +133,15 @@ Use the latter for repeated build timings. Runtime rounds reuse each
 image, so build time, compiler peak RSS and image bytes are single
 observations in the runtime summary.
 
+Both drivers compare the executable, two snapshots and ICU data by
+SHA-256. If all four match, they run both builds' images on the current
+runner path. This controls for [different resident pages in identical
+copies](RESIDENCY.md). The JSON records the paths and selection in
+`versions.runners`. Pass `--separate-runners` with a saved build to test
+the two copies explicitly. Different runtime files always use their own
+paths. The `old-runner` control always runs the current image on the saved
+path. If the files match, a signal on that control is labeled **Copy**.
+
 The report shows medians, observed ranges and percentage changes.
 Throughput in calls per second uses the reciprocal of each process's
 steady call time. **Review** identifies a worsening of at least 5% with
@@ -140,6 +149,35 @@ disjoint observed ranges and at least three rounds and samples per side.
 Treat it as a reason to repeat the experiment on an idle machine.
 **Larger** identifies an image size increase when every new image is
 larger than every matching baseline image. Neither signal fails the run.
+
+### Repeating flagged comparisons
+
+Add `--recheck` to a runtime or scaling comparison with at least three
+rounds and a JSON output. You can also add it when resuming a completed
+run. Keep the original measurement options and checkpoint.
+
+```sh
+./tl benchmark scaling --against baseline --cases chain star --rounds 3 \
+  --json build-results/graphs.json --resume --recheck
+./tl benchmark runtime numeric trees --against baseline --rounds 3 \
+  --json build-results/runtime.json --resume --recheck
+```
+
+Only workloads with **Review** signals receive seven fresh rounds. A
+single flagged size or tree depth repeats independently, keeping fixed
+source sizes intact. The drivers rebuild and validate the same controls.
+The first run retains its own samples, plot and any perf output. The JSON
+stores additional observations under `recheck` and the Markdown report
+shows which original signals recurred. A later `--resume` continues any
+saved recheck. A repeated signal can still reflect systematic bias such
+as a runner path difference.
+
+The scaling comparison reports cold and warm compiler CPU time alongside
+wall time. The runtime JSON records CPU time and involuntary context
+switches for the timed batch and one-call process. Both drivers report
+runner minor faults. These Linux `wait4` counters help diagnose variation
+and never trigger a recheck themselves. CPU time includes user and kernel
+work across threads and waited-for children, so it can exceed wall time.
 
 ## Application build times
 
@@ -188,19 +226,24 @@ Omit all three previous paths to measure the current build alone. Omit
 only `--previous-driver` to compare hosts with the same frontend.
 The script checks the emitted JavaScript across builds, runs it in Node
 and Bun, and checks each image result. A separate `--diagnostics` pass
-counts binding events for the current compiler. Earlier hosts use
-`--explain` for compatibility. All runs disable inlining so the set of
+counts binding events for both compilers. Saved builds without structured
+diagnostics use `--explain` for compatibility. Their local binding counts
+are unavailable because the host prints binding lines only for linked
+graphs. All runs disable inlining so the set of
 direct edges is known.
 
 | Case | Variable | Held constant |
 | --- | --- | --- |
 | `single` | Helpers and calls in one growing entry | Work per helper |
 | `callbacks` | Wrappers calling a shared exported callback | One export index per linked script with callback hints |
+| `layouts` (opt-in) | Readers of one field | Two possible field offsets, one declared type |
 | `exports` | Number of native helpers selected | Source with the largest requested helper count and a constant entry |
 | `chain`, `star` | Number of modules | One export per module and one edge per additional module |
 | `padding` | Trailing comment length in KiB | Native selection and function bodies |
 
-Use `--cases chain star` to select a subset. The JSON includes individual
+Use `--cases chain star` to select a subset. Use `--cases layouts` with
+`--helpers` to vary the number of readers. The driver checks both field
+orders on every reader in the current frontend IR. The JSON includes individual
 observations, peaks, medians, ranges, cost per unit and marginal costs.
 The adjacent SVG plots the times. See the [review measurements](SCALING.md)
 for timing boundaries and interpretation.
@@ -525,6 +568,7 @@ means private-call alternatives.
 
 | Report | What changed or was measured |
 | --- | --- |
+| [Runner residency and repeated comparisons](RESIDENCY.md) | File-backed pages, anonymous memory and the effect of sharing a runner path |
 | [Compiler scaling and development workflow](ENGINEERING.md) | TypeScript queries, strict checking, callback lookup and repeated build comparisons |
 | [Binding and image loading](SCALING.md) | Shared bytecode facts, source checks and runner startup layout |
 | [Recovery tracing and timing](OBSERVABILITY.md) | Entry and helper exits, numeric recovery after a burst, timing interference and runtime controls |
