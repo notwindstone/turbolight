@@ -589,6 +589,7 @@ means private-call alternatives.
 
 | Report | What changed or was measured |
 | --- | --- |
+| [Cold builds and native memory](COLD_BUILDS.md) | End-to-end latency, scaling, runner RSS and execution speed against `11ccbe7` |
 | [Strict TypeScript checking](CHECKER.md) | Compound assignment costs and the TS2563 boundary |
 | [Runner residency and repeated comparisons](RESIDENCY.md) | File-backed pages, anonymous memory and the effect of sharing a runner path |
 | [Strict checker implementation](CHECKER_FLOW.md) | The optional assignment summary, compatibility checks and TS2563 boundary |

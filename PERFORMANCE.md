@@ -9,7 +9,8 @@ was separate.
 The [22 December results](https://github.com/notwindstone/turbolight/blob/16a785703a12cd1a631667c3568c4a92deaa55e5/PERFORMANCE.md)
 used earlier versions of all five tools. Compare engines within this run.
 For compiler changes with fixed reference engines, see the
-[engineering comparison](benchmarks/optimization/ENGINEERING.md).
+[cold build and residency study](benchmarks/optimization/COLD_BUILDS.md)
+and the [earlier engineering comparison](benchmarks/optimization/ENGINEERING.md).
 
 [Steady state](#steady-state) · [Memory](#peak-memory) · [First call and launch](#first-call-and-launch) · [Builds](#compilation-and-loading) · [Reproduce](#reproduction)
 

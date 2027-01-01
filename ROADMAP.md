@@ -16,8 +16,8 @@ in generated code. Use profiling and experiments throughout.
 
 | Priority | Question | First useful result |
 | --- | --- | --- |
+| [Build scalability](#compilation-and-image-loading) | How much work can stay inside the native checker? | Return a compact table of bindings and operand types while preserving diagnostics and generated code. |
 | [Recovery](#recurrent-misses) | Can repeated misses avoid repeated deoptimization? | Lower sustained miss cost while preserving native hits after recovery. |
-| [Build scalability](#compilation-and-image-loading) | Which work repeats as a program grows? | Reduce the cost of strict checking for repeated assignments. |
 | [Shared analysis](#facts-effects-and-specialization) | Which facts survive branches, effects and calls? | Reuse the same proof across multiple optimizations. |
 | [Allocation](#virtual-arrays-and-tuples) | Which identities or elements can remain virtual? | Remove per-iteration allocation in the tuple probes. |
 | [Representations](#numbers-and-layouts) | Where do conversions and boxes survive? | Keep numbers unboxed across more calls, fields and joins. |
@@ -52,25 +52,46 @@ Measure isolated miss latency separately from steady cost and tracing I/O.
 
 ## Compilation and image loading
 
-A full build must at least read inputs and write outputs. Aim for bounded
-extra work per site and function. Incremental builds can skip unchanged
-units. A fresh process with a warm filesystem cache still compiles the program.
+A fresh process with a warm filesystem still needs to build the whole
+application. Keep [cold builds](benchmarks/optimization/COLD_BUILDS.md)
+as the primary control. Incremental compilation is a separate project.
+The current changes remove repeated work, including a cubic checker
+walk, but leave a substantial fixed cost and large per-module costs.
 
-- **Large callers.** [Phase measurements](benchmarks/optimization/ENGINEERING.md)
-  separate TypeScript diagnostics from the frontend's own location queries.
-  The compiler now batches type display requests and reuses primitive
-  declarations for update predictions. A [native checker experiment](benchmarks/optimization/CHECKER.md)
-  found cubic reachability work for adjacent compound writes to a single
-  binding on the pin. TypeScript 7.1.2 has the same flow implementation
-  and reproduces the same failure boundary. An isolated prototype
-  summarizes a run of writes, preserving literal widening and the lookup
-  at the first shared predecessor. The measured work grew linearly for
-  the three compound cases through 16,384 updates. Measure ordinary
-  and generated projects without instrumentation before considering an
-  upstream change. Test alternating targets, branch joins and reduced flow
-  labels. Check whether the same summary can skip unrelated reads across
-  simple writes while retaining the last assigned type. Keep strict
-  diagnostics and the [paired build controls](DEVELOPMENT.md#performance-checks).
+- **Checker communication.** A [four-function probe](ONGOING.md#next-experiment)
+  received 7.5 MB for 16,029 symbol lookups with only 16 distinct results.
+  The API returns complete descriptors for repeated identities, and the
+  Node driver materializes both source trees and emitted JS trees.
+  Prototype dictionaries local to a single response, preserving checker
+  identity, declaration ownership and query order. Compare with doing
+  more of the analysis inside the pinned Go server. For import graphs,
+  batch emit and resolution while retaining the runtime graph determined
+  by emitted ESM, including erased imports and cycles. Require identical
+  JS, source maps, diagnostics and specialization on the two paths.
+- **Fixed cost.** The [smaller declaration set](docs/frontend.md#program-identity)
+  still reads the full library to verify it. Programs that use browser
+  globals can create two programs. Compare a lazy binder for the exact
+  platform libraries with this scope check and measure projects that
+  force a retry. The separate eager bytecode host uses deployment flags.
+  Overlap it with site preparation if the benefit warrants concurrent
+  error handling. Keep the bytecode tag and output cleanup intact.
+- **Native emission.** [Partitioning](docs/frontend.md#parallel-native-emission)
+  shortens large builds but each isolate links the program. Vary operation
+  count independently of body count, including a few very large functions.
+  Measure duplicated preparation, worker memory and load imbalance before
+  adjusting thresholds. Compare batched output with one file per body.
+  Keep worker results isolated and validate every entry before publishing.
+- **Strict checking.** The [optional checker](benchmarks/optimization/CHECKER_FLOW.md)
+  summarizes consecutive assignments to plain identifiers. It preserves
+  TS2563 at the original boundary and still uses the general implementation
+  at shared nodes. Investigate property writes and interleaved nested
+  queries. Check reduced labels and diagnostic equivalence in ordinary
+  projects before extending the summary or proposing an upstream change.
+- **Runtime residency.** The [startup order](benchmarks/optimization/RESIDENCY.md)
+  reduces file-backed code pages. Separate install-time buffers and
+  retained heap objects from shared pages. Profile larger graphs after
+  installation and during sustained work. Check relocation packing only
+  against the supported dynamic loaders.
 - **Higher-order calls.** Named callback hints now reuse a per-script
   index while the module is linked. Keep the `callbacks` regression
   check at one scan per linked script. The evaluated case re-reads
@@ -264,7 +285,7 @@ and diagnostic text. A validator's type predicate is advisory. Reuse an
 actual check only if it implies the needed fact and still dominates the use.
 
 [`moduleQueries`](compiler/typescript.ts) caches `typeToString` per type
-within a module. [`isString`](compiler/frontend.ts) can still revisit every
+within a batch of modules. [`isString`](compiler/frontend.ts) can still revisit every
 union member at each use. Binary and comparison sites also write operand
 descriptions to `module.ir.json`.
 
