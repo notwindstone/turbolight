@@ -9,6 +9,7 @@ HELP = """Usage: ./tl COMMAND [options]
 
   checkpoint [NAME]      Save a validated compiler, runner, sources and V8 patch
   diff [NAME]            Show V8 changes since a checkpoint or the committed patch
+  patch [--check]        Show V8 edits, export and verify, or only check the patch
   build [TARGET ...]     Update the compiler and runner with the pinned Ninja
   compile ...            Compile with the pinned Node executable
   verify [LEVEL]         Run quick (default), full or release verification
@@ -56,6 +57,11 @@ def command(argv):
         print(HELP, end="")
         return
     name, *args = argv
+    if name == "patch":
+        parser = argparse.ArgumentParser(prog="./tl patch", allow_abbrev=False,
+            description="Show changes since the last export and replace patches/v8.patch after verifying it.")
+        parser.add_argument("--check", action="store_true", help="check the current patch without writing it")
+        return [ROOT / "scripts/export_v8_patch.sh", "--check" if parser.parse_args(args).check else "--review"]
     if name == "compile":
         return [NODE, ROOT / "compiler/compile.mjs", *args]
     if name in ("build", "verify", "checkpoint", "diff"):

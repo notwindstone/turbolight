@@ -23,9 +23,9 @@ host, runner and snapshots later.
 ```
 
 For V8 changes, [export and review the patch](#exporting-v8-changes)
-before running `./tl verify full`. The [verification guide](docs/verification.md)
-explains how to select suites, replay individual cases and run the complete
-release workflow. Run measurements separately on an idle machine.
+with `./tl patch` before running `./tl verify full`. The [verification guide](docs/verification.md)
+explains how to select suites, reuse verified results, replay individual cases
+and run the complete release workflow. Run measurements separately on an idle machine.
 
 ```sh
 ./tl profile --resume
@@ -254,19 +254,23 @@ compatibility. Use an ordinary build for execution.
 ## Verification
 
 All levels build first. See the [verification guide](docs/verification.md)
-for coverage and release prerequisites. Print the exact underlying commands
-with `--dry-run`.
+for coverage and release prerequisites. Use `--dry-run` to preview the full
+plan before any reuse decisions.
 
 ```sh
 ./tl verify
 ./tl verify --test invocation --case inventory-ledger
 ./tl verify full
+./tl verify full --resume
 ./tl verify release --against baseline --resume
 ```
 
 Full verification checks the startup order, exported patch, Python tools,
 TypeScript types, compiler tests, native artifacts and both execution
-profiles against Node and Bun. Release adds performance comparisons.
+profiles against Node and Bun. Full and release runs save successful
+compiler suites and differential shards. Add `--resume` to [reuse results
+whose inputs match](docs/verification.md#incremental-verification). Release
+adds performance comparisons.
 The artifact test crosses the host and runtime process boundary.
 `compiler/legacy/verify_milestone1.sh` and `compiler/legacy/verify_outer_value.sh`
 provide focused code-generation checks. Check engine changes against the [exported patch](#exporting-v8-changes).
@@ -429,21 +433,27 @@ it against the pinned tree without changing the engine's working files
 or real index.
 
 ```sh
-./tl diff
-bash scripts/export_v8_patch.sh
+./tl patch
 git diff -- patches/v8.patch
-bash scripts/export_v8_patch.sh --check
 ```
+
+`./tl patch` shows the source changes since the last export. It generates
+a candidate in the parent checkout, applies it to a temporary index at the
+pin and checks that the result matches the V8 files captured for export.
+Only then does it replace `patches/v8.patch`. An unchanged export leaves
+the file untouched. `./tl patch --check` runs the read-only check used by
+full verification. Use `bash scripts/export_v8_patch.sh` for a first export
+or after changing the pin if the old patch no longer applies. It also
+checks the candidate before publishing it.
 
 `./tl diff` compares the working engine against the patch at the parent
 repository's HEAD. It keeps working after export. Pass a checkpoint name
 to compare with its captured engine instead.
 
 The exporter includes tracked changes to `BUILD.gn` and `src` and new
-`src/compiler/turbolight-*.cc` and `.h` files. With `--check` it applies the
-patch to a temporary index at the pin and compares the resulting tree with
-the build checkout. Both commands reject unsupported changes throughout the
-V8 repository, including new non-ignored files. Nested dependency checkouts
+`src/compiler/turbolight-*.cc` and `.h` files. Export and verification
+reject unsupported changes throughout the V8 repository, including new
+non-ignored files. Nested dependency checkouts
 have separate Git histories.
 
 V8 pins Abseil separately in DEPS. The runtime build patches private copies of

@@ -12,6 +12,8 @@ class Workflow(unittest.TestCase):
     def test_pass_through(self):
         args = ["--diagnostics", "a b.ts", "make", "run", '["$HOME"]', "out"]
         self.assertEqual(command(["compile", *args]), [NODE, ROOT / "compiler/compile.mjs", *args])
+        self.assertEqual(command(["patch"]), [ROOT / "scripts/export_v8_patch.sh", "--review"])
+        self.assertEqual(command(["patch", "--check"]), [ROOT / "scripts/export_v8_patch.sh", "--check"])
         self.assertEqual(command(["diff", "base"])[1:], [ROOT / "scripts/checkpoint.py", "--diff", "base"])
         self.assertEqual(command(["verify", "release", "--smoke"])[1:],
                          [ROOT / "scripts/verify.py", "release", "--smoke"])

@@ -51,20 +51,36 @@ class V8Patch(unittest.TestCase):
             source.write_text("built\n")
             (src / "turbolight-test.cc").write_text("new\n")
             (src / "turbolight-test.h").write_text("header\n")
-            export()
+            self.assertIn(pin, export())
             self.assertIn(pin, export("--check"))
             patch = root / "patches/v8.patch"
             saved = patch.read_bytes()
             source.write_text("changed again\n")
-            export("--check", fails=True)
+            self.assertIn("./tl patch", export("--check", fails=True))
+            self.assertEqual(patch.read_bytes(), saved)
+            self.assertIn("changed again", export("--review"))
+            self.assertIn(pin, export("--check"))
+            stamp = patch.stat().st_mtime_ns
+            self.assertIn("No V8 edits", export("--review"))
+            self.assertEqual(patch.stat().st_mtime_ns, stamp)
+            source.write_text("built\n")
+            export("--review")
+            self.assertEqual(patch.read_bytes(), saved)
+            # Simulate a partial export that applies cleanly. Never publish it.
+            original = script.read_text()
+            script.write_text(original.replace('write_patch >', 'true >'))
+            source.write_text("edit\n")
+            export("--review", fails=True)
+            self.assertEqual(patch.read_bytes(), saved)
+            script.write_text(original)
             source.write_text("built\n")
             (src / "uncovered.cc").touch()
-            for args in [(), ("--check",)]:
+            for args in [(), ("--check",), ("--review",)]:
                 self.assertIn("uncovered.cc", export(*args, fails=True))
             (src / "uncovered.cc").unlink()
             outside.write_text("edited\n")
             (checkout / "new file").touch()
-            for args in [(), ("--check",)]:
+            for args in [(), ("--check",), ("--review",)]:
                 message = export(*args, fails=True)
                 self.assertIn("DEPS", message)
                 self.assertIn("new file", message)
@@ -302,7 +318,8 @@ class IncrementalBuild(unittest.TestCase):
         self.assertEqual((before / "tlcompile").read_bytes(), b"")
         self.assertIn("-saved\n+later", self.checkpoint("--diff", "before"))
         # A local re-export must not hide engine edits relative to parent HEAD.
-        subprocess.run(["bash", self.scripts / "export_v8_patch.sh"], cwd=self.root, check=True)
+        subprocess.run(["bash", self.scripts / "export_v8_patch.sh"], cwd=self.root, check=True,
+                       stdout=subprocess.PIPE)
         self.assertIn("+later", self.checkpoint("--diff"))
         source.unlink()
         self.assertIn("deleted file", self.checkpoint("--diff", "before"))

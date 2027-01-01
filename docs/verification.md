@@ -2,7 +2,8 @@
 
 After [setting up the checkout](../DEVELOPMENT.md), run `./tl verify` from
 the repository root. The driver prints each command and stops at the first
-failure. Use `--dry-run` to inspect the plan without a build or a checkpoint.
+failure. Use `--dry-run` to inspect the complete plan without a build, a
+checkpoint or a lookup of cached results.
 Builds and Node tests each use up to two workers by default. Adjust both
 with `-j N`.
 
@@ -41,9 +42,47 @@ working checkout, then runs Python tests under `scripts/` and
 suite, native artifact verification and the complete differential suite.
 Full and release runs reject focus selectors to keep their coverage consistent.
 
-If the patch check reports intentional V8 edits, follow the
-[export and review steps](../DEVELOPMENT.md#exporting-v8-changes) and
-rerun verification. Verification never rewrites the patch or startup order.
+If the patch check reports intentional V8 edits, use [`./tl patch`](../DEVELOPMENT.md#exporting-v8-changes)
+to review, export and verify them. Verification never rewrites the patch
+or startup order.
+
+## Incremental verification
+
+```sh
+./tl verify full --resume
+./tl verify release --against baseline --resume
+```
+
+Both commands share `build-verification/correctness.json` by default.
+Use the same `--output DIR` to share a different directory. A missing
+file starts a fresh run. Omit `--resume` to force fresh checks and record
+their results. Quick and focused runs always execute their selections
+and leave the full verification state alone.
+
+The build, startup order, V8 patch, Python tests, type check and native
+artifact check always run. The driver lists each reused result. It runs
+the remaining compiler test files together under Node's process isolation
+and saves their results only if the whole command succeeds. It runs the
+differential suite in eight [shards](../DEVELOPMENT.md#differential-testing)
+and saves each successful shard independently. A shard always includes
+both profiles and both reference engines. An interruption during a shard
+requires repeating that shard.
+
+| Changed input | Work repeated in addition to the checks above |
+| --- | --- |
+| A compiler test file | That suite |
+| Shared test helper, d8, its data or link records | Compiler suites |
+| Differential programs, runner, observer or Bun | Differential unit tests and all differential shards |
+| Compiler implementation, installed packages, Node, V8 patch, host, deployment, snapshots or fixture sources | All compiler suites and differential shards |
+| Documentation or benchmark driver | No extra compiler suites or shards |
+
+The [input list](../scripts/verification_state.py) tracks file contents
+including new and ignored inputs, the command and relevant environment
+settings. Update it when a test starts reading a new dependency. External
+host overrides and code injection options such as `NODE_OPTIONS` disable
+reuse and recording. The driver checks for edits while tests run, locks
+the directory and writes checksummed results atomically. Keep this state
+local to a trusted checkout. Move a damaged file aside to start fresh.
 
 ## Release measurements
 
@@ -63,12 +102,13 @@ Application build measurements compare Turbolight, Go and scriptc.
 Replace `baseline` with a saved checkpoint name. By default, the drivers
 write `runtime.json`, `scaling.json` and `builds.json` under
 `build-verification/`, with adjacent Markdown reports and an SVG scaling plot.
-Use a new output directory to preserve previous measurements. `--resume`
-reruns all correctness checks and reuses only complete measurements whose
-[inputs still match](../benchmarks/optimization/README.md#resume-and-compare).
+Use a new output directory to preserve previous measurements. With
+`--resume`, each benchmark driver validates its own [measurement inputs](../benchmarks/optimization/README.md#resume-and-compare)
+independently of the correctness results. A changed experiment needs a
+fresh measurement path.
 
 `--smoke` keeps the full correctness suite. It runs one round of the
 numeric runtime workload, single-file scaling and generated application
-builds with one and four helpers. It writes under `smoke/` inside the
-chosen output directory. Use this mode to check the workflow. Use repeated
+builds with one and four helpers. It writes benchmark reports under
+`smoke/` and shares correctness results in the chosen output directory. Use this mode to check the workflow. Use repeated
 measurements on an idle machine to assess performance.
